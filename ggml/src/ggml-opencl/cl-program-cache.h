@@ -48,7 +48,9 @@
 // clCompileProgram + clLinkProgram, or changing how multiple sources
 // are concatenated). Most commits — including kernel changes — do NOT
 // require bumping this; the source bytes already capture those.
-#define CL_PROGRAM_CACHE_FORMAT_VERSION 1u
+// 2: binaries built by the Adreno 850 (E17) compiler after a program with a
+//    printf carry a per-dispatch printf buffer; drop every older entry.
+#define CL_PROGRAM_CACHE_FORMAT_VERSION 2u
 
 struct cl_program_cache_state {
     // Empty string means cache is disabled.
