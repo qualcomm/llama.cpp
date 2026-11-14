@@ -71,6 +71,7 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
 #include "opencl_profiling_info.h"
 #if defined(GGML_OPENCL_USE_ADRENO_KERNELS) && defined(GGML_OPENCL_USE_ADRENO_BIN_KERNELS) && GGML_OPENCL_TARGET_VERSION >= 300
 #include "Conv3D_GMEM.h"
+#include "MM_GMEM.h"
 #endif
 
 //------------------------------------------------------------------------------
@@ -742,6 +743,8 @@ struct ggml_backend_opencl_context {
 #if defined(GGML_OPENCL_USE_ADRENO_KERNELS) && defined(GGML_OPENCL_USE_ADRENO_BIN_KERNELS) && GGML_OPENCL_TARGET_VERSION >= 300
     std::map<std::string, cl_program> conv3d_gmem_programs;
     std::map<size_t, Conv3D_GMEM *> conv3d_gmem_cache;
+    std::map<std::string, cl_program> mm_gmem_programs;
+    std::map<std::tuple<std::string, cl_uint, cl_uint, cl_uint>, MM_GMEM *> mm_gmem_cache;
 #endif
 
     size_t get_kernel_workgroup_size(cl_kernel kernel) const {
@@ -926,6 +929,15 @@ struct ggml_backend_opencl_context {
                 }
             }
             conv3d_gmem_programs.clear();
+            for (auto & entry : mm_gmem_cache) {
+                delete entry.second;
+            }
+            mm_gmem_cache.clear();
+            MM_GMEM::cleanup(context);
+            for (auto & entry : mm_gmem_programs) {
+                if (entry.second) { CL_CHECK(clReleaseProgram(entry.second)); }
+            }
+            mm_gmem_programs.clear();
 #endif
         }
     }
@@ -1288,6 +1300,8 @@ struct ggml_tensor_extra_cl_q8_0 {
     size_t size_q = 0;
     size_t size_d = 0;
 
+    bool transposed = false;
+
     ~ggml_tensor_extra_cl_q8_0() {
         reset();
     }
@@ -1314,6 +1328,7 @@ struct ggml_tensor_extra_cl_q8_0 {
         d_img = nullptr;
         size_q = 0;
         size_d = 0;
+        transposed = false;
     }
 };
 
