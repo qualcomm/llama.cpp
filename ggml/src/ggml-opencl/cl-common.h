@@ -311,6 +311,8 @@ struct ggml_opencl_fa_kernels {
     struct fa_coopmat_kernels {
         cl_kernel plain   = nullptr;
         cl_kernel sb      = nullptr;   // small-batch build (FA_STREAM_P)
+        cl_kernel rows    = nullptr;   // K/V row lists (ggml_flash_attn_ext_rows)
+        cl_kernel sb_rows = nullptr;
         cl_kernel reduce  = nullptr;
         cl_kernel prefill = nullptr;   // DV = 256 prefill: O dims split over two waves (FA_DV_SPLIT)
     } fa_coopmat[3];

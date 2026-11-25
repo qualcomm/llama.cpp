@@ -2006,9 +2006,16 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
         case GGML_OP_MEAN:
             return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_FLASH_ATTN_EXT: {
-            // K/V row lists and bias are not supported
-            if (op->src[5] != nullptr || ggml_flash_attn_ext_has_bias(op)) {
+            // bias (ggml_flash_attn_ext_set_bias) is not supported
+            if (ggml_flash_attn_ext_has_bias(op)) {
                 return false;
+            }
+            // K/V row lists only on the coopmat kernel, opt-in: GGML_OPENCL_FA_KV_ROWS=1. With one
+            // sequence they cost 10-14% in llama-server on the 850 (the row-list build is slower even
+            // on contiguous rows), so by default llama falls back to attention over the whole cache.
+            if (op->src[5] != nullptr) {
+                static const bool kv_rows_on = [] { const char * e = getenv("GGML_OPENCL_FA_KV_ROWS"); return e && atoi(e) != 0; }();
+                return kv_rows_on && ggml_cl_fa_coopmat_can_use(backend_ctx, op);
             }
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
             if (use_fa_bin_kernels_prefill(backend_ctx, op->src[0], op->src[1], op->src[2])) {

@@ -428,6 +428,9 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
             build("", &fk.plain, &fk.reduce);
             // small-batch build (decode / spec verify): P streamed one chunk at a time into P.V
             build(" -DFA_STREAM_P", &fk.sb, nullptr);
+            // K/V row lists (llama-server's unified KV cache): K and V rows gathered through kv_rows
+            build(" -DFA_KV_ROWS", &fk.rows, nullptr);
+            build(" -DFA_STREAM_P -DFA_KV_ROWS", &fk.sb_rows, nullptr);
             if (hd == 256) {
                 build(" -DFA_DV_SPLIT", &fk.prefill, nullptr);
             }
