@@ -1061,6 +1061,7 @@ struct ggml_backend_opencl_context {
         for (cl_kernel kernel : {
                 mul_mat.kernel_gemv_f32_f32_mcr,
                 mul.kernel_mul_mat_scale,
+                mul_mat.kernel_gemv_f16_f32_mcr,
                 xielu.kernel_xielu_f32,
                 xielu.kernel_xielu_f16,
                 fa.kernel_mul_mm_f16_f32_kq_p8,
