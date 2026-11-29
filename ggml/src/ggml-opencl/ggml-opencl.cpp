@@ -2139,6 +2139,8 @@ struct ggml_backend_opencl_context {
     cl_kernel kernel_gemv_noshuffle_q4_0_f32_mc3_splitk;  // ... with the K-split across WGs
     cl_kernel kernel_gemv_noshuffle_q4_0_f32_splitk;  // split-K across WGs (small-M decode)
     cl_kernel kernel_gemv_noshuffle_q4_0_f32_glu;     // fused gate+up GEMV + GLU (q4_0 FFN)
+    cl_kernel kernel_gemv_noshuffle_q4_0_f32_rp2     = nullptr;  // decode GEMV, two row pairs per work-item
+    cl_kernel kernel_gemv_noshuffle_q4_0_f32_rp2_glu = nullptr;  // same, fused gate+up + GLU
     cl_kernel kernel_gemm_noshuffle_q4_0_f32_32b_trans_ila_a8_bin;
     cl_kernel kernel_gemm_noshuffle_q4_0_f32_32b_trans_ila_a7_bin = nullptr;
     cl_kernel kernel_gemv_noshuffle_q4_0_f32_32b_trans_splitk = nullptr; // bin GEMV, K split over workgroups
@@ -10051,6 +10053,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         CL_CHECK((backend_ctx->kernel_gemv_noshuffle_q4_0_f32_mc3_splitk = clCreateKernel(prog, "kernel_gemv_noshuffle_q4_0_f32_mc3_splitk", &err), err));
         CL_CHECK((backend_ctx->kernel_gemv_noshuffle_q4_0_f32_splitk = clCreateKernel(prog, "kernel_gemv_noshuffle_q4_0_f32_splitk", &err), err));
         CL_CHECK((backend_ctx->kernel_gemv_noshuffle_q4_0_f32_glu = clCreateKernel(prog, "kernel_gemv_noshuffle_q4_0_f32_glu", &err), err));
+        CL_CHECK((backend_ctx->kernel_gemv_noshuffle_q4_0_f32_rp2 = clCreateKernel(prog, "kernel_gemv_noshuffle_q4_0_f32_rp2", &err), err));
+        CL_CHECK((backend_ctx->kernel_gemv_noshuffle_q4_0_f32_rp2_glu = clCreateKernel(prog, "kernel_gemv_noshuffle_q4_0_f32_rp2_glu", &err), err));
         CL_CHECK(clReleaseProgram(prog));
 
         // The same kernels over the bin (32b-transposed) plane that a QPM kernel library's
@@ -16293,6 +16297,26 @@ struct ggml_tensor_extra_cl_q4_0 {
         size_d = 0;
     }
 };
+
+// q4_0 decode GEMV with two row pairs per work-item (kernel_gemv_noshuffle_q4_0_f32_rp2).
+// Each wave load covers 512 contiguous bytes of the noshuffle layout instead of 256, and the
+// shared activations need no sub-group broadcast. Adreno 850, standalone over fresh weights,
+// base -> rp2 GB/s: M=2048 59 -> 79..83, M=3072 76..81 -> 88..97, M=8192 77 -> 89..96,
+// M=4096/6144/14336 within -1..+4%. Both kernels dip at some M that is not a multiple of
+// 1024 (rp2 loses 11..13% at M=3584 and 3..7% at M=6680), so the route is limited to
+// M % 1024 == 0, where none of 26 measured shapes (M 2048..14336, K 1024..8192) lost.
+// Default on for the 850 only, where it was measured. GGML_OPENCL_Q40_GEMV_RP2=1 forces it
+// on (still M % 4 == 0), =0 off.
+static bool ggml_cl_q40_gemv_rp2_on(const ggml_backend_opencl_context * ctx, int64_t M) {
+    static const int env = []{
+        const char * e = std::getenv("GGML_OPENCL_Q40_GEMV_RP2");
+        return (e && e[0] != '\0') ? (e[0] != '0' ? 1 : 0) : -1;
+    }();
+    if (ctx->kernel_gemv_noshuffle_q4_0_f32_rp2 == nullptr || M % 4 != 0) {
+        return false;
+    }
+    return env < 0 ? (ctx->adreno_850 && M % 1024 == 0) : env == 1;
+}
 
 struct ggml_tensor_extra_cl_q4_1 {
     // Quantized values.
@@ -31294,6 +31318,28 @@ static void ggml_cl_mul_mat_q4_0_glu_fused(ggml_backend_t backend, ggml_tensor *
     img_desc.buffer      = b_sub_buf;
     CL_CHECK((b_img = clCreateImage(context, CL_MEM_READ_ONLY, &img_fmt, &img_desc, NULL, &err), err));
 
+    if (!use_q4_0_bin_kernels(backend_ctx, Wg) && K % 32 == 0 && ggml_cl_q40_gemv_rp2_on(backend_ctx, M)) {
+        cl_kernel kr = backend_ctx->kernel_gemv_noshuffle_q4_0_f32_rp2_glu;
+        CL_CHECK(clSetKernelArg(kr, 0, sizeof(cl_mem),   &extra_g->q));
+        CL_CHECK(clSetKernelArg(kr, 1, sizeof(cl_mem),   &extra_g->d));
+        CL_CHECK(clSetKernelArg(kr, 2, sizeof(cl_mem),   &extra_u->q));
+        CL_CHECK(clSetKernelArg(kr, 3, sizeof(cl_mem),   &extra_u->d));
+        CL_CHECK(clSetKernelArg(kr, 4, sizeof(cl_mem),   &b_img));
+        CL_CHECK(clSetKernelArg(kr, 5, sizeof(cl_mem),   &extrad->data_device));
+        CL_CHECK(clSetKernelArg(kr, 6, sizeof(cl_ulong), &offsetd));
+        CL_CHECK(clSetKernelArg(kr, 7, sizeof(cl_int),   &K));
+        CL_CHECK(clSetKernelArg(kr, 8, sizeof(cl_int),   &M));
+        CL_CHECK(clSetKernelArg(kr, 9, sizeof(cl_int),   &glu_op));
+        size_t lw[3] = {64, 4, 1};
+        size_t gw[3] = {(size_t)CEIL_DIV(M / 4, 64) * 64, 4, 1};
+        backend_ctx->enqueue_ndrange_kernel(kr, 3, gw, lw, dst);
+        CL_CHECK(clReleaseMemObject(qg_img));
+        CL_CHECK(clReleaseMemObject(qu_img));
+        CL_CHECK(clReleaseMemObject(b_img));
+        CL_CHECK(clReleaseMemObject(b_sub_buf));
+        return;
+    }
+
     // Same R32UI view either way: the bin plane has the same texel count (M*K/8).
     cl_kernel kernel = use_q4_0_bin_kernels(backend_ctx, Wg)
                      ? backend_ctx->kernel_gemv_noshuffle_q4_0_f32_glu_bin
@@ -40539,6 +40585,22 @@ static void ggml_cl_mul_mat_q4_0_f32_adreno(ggml_backend_t backend, const ggml_t
             CL_CHECK(clSetKernelArg(kernel, 5, sizeof(int),      &ne00));
             CL_CHECK(clSetKernelArg(kernel, 6, sizeof(int),      &ne01));
             CL_CHECK(clSetKernelArg(kernel, 7, sizeof(int),      &ne1));
+        } else if (ne1 == 1 && ne00 % 32 == 0 && ggml_cl_q40_gemv_rp2_on(backend_ctx, ne01)) {
+            cl_kernel kr = backend_ctx->kernel_gemv_noshuffle_q4_0_f32_rp2;
+            CL_CHECK(clSetKernelArg(kr, 0, sizeof(cl_mem),   &extra0_q4_0->q));
+            CL_CHECK(clSetKernelArg(kr, 1, sizeof(cl_mem),   &extra0_q4_0->d));
+            CL_CHECK(clSetKernelArg(kr, 2, sizeof(cl_mem),   &b_img));
+            CL_CHECK(clSetKernelArg(kr, 3, sizeof(cl_mem),   &extrad->data_device));
+            CL_CHECK(clSetKernelArg(kr, 4, sizeof(cl_ulong), &offsetd));
+            CL_CHECK(clSetKernelArg(kr, 5, sizeof(int),      &ne00));
+            CL_CHECK(clSetKernelArg(kr, 6, sizeof(int),      &ne01));
+            size_t lw[3] = {64, 4, 1};
+            size_t gw[3] = {(size_t)CEIL_DIV(ne01/4, 64)*64, 4, 1};
+            backend_ctx->enqueue_ndrange_kernel(kr, 3, gw, lw, dst);
+            CL_CHECK(clReleaseMemObject(q_img));
+            CL_CHECK(clReleaseMemObject(b_sub_buf));
+            CL_CHECK(clReleaseMemObject(b_img));
+            return;
         } else {
             kernel = backend_ctx->kernel_gemv_noshuffle_q4_0_f32;
             if (M == 4096 && K == 4096) {

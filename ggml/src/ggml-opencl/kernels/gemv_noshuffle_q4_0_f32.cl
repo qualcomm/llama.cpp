@@ -721,3 +721,107 @@ __kernel void kernel_gemv_noshuffle_q4_0_f32_glu(
         if (gid * 2 + 1 < M) dst[gid * 2 + 1] = q40_glu_apply(glu_op, gateSum.s1, upSum.s1);
     }
 }
+
+// --- Decode GEMV (N = 1), two row pairs per work-item ----------------------------------
+// In the noshuffle layout uint q[r + k*4*M + (M/2)*J] holds row pair r (rows 2r and 2r+1,
+// low and high 16 bits), K-block k and K sub-step J (four K). For a fixed (k, J) adjacent row
+// pairs are adjacent words, so a work-item that owns two pairs reads them with one 8-byte
+// load and a 64-wide wave reads 512 contiguous bytes per load; the base kernel's one word
+// per work-item gives 256. Every work-item of a wave needs the same activations, so there
+// is no sub-group broadcast. The eight sub-steps are loaded and consumed in two halves,
+// which bounds register use.
+// Launch: global {CEIL_DIV(M/4, 64)*64, 4}, local {64, 4}; the 4 waves split the K-blocks.
+// Requires M % 4 == 0 and K % 32 == 0.
+#define RP2_T(x, y4) ((float2)(                                                                 \
+    dot(convert_float4((uint4)((x), (x) >> 4, (x) >> 8, (x) >> 12) & 15u) - 8.0f, (y4)),          \
+    dot(convert_float4((uint4)((x) >> 16, (x) >> 20, (x) >> 24, (x) >> 28) & 15u) - 8.0f, (y4))))
+
+#define RP2_ACC(acc, w, j)                                                                      \
+    { const float4 y_ = read_imagef(src1, (int)(k * 8 + (j)));                                  \
+      acc.s01 += RP2_T((w).s0, y_); acc.s23 += RP2_T((w).s1, y_); }
+
+// one K-block of one weight matrix into acc (float4: rows 2*r0 .. 2*r0+3)
+#define RP2_BLOCK(acc, Q, D) {                                                                  \
+    const half4 s_ = *(global const half4 *)((D) + (size_t)k * LS + r0);                       \
+    global const uint * b_ = (Q) + (size_t)k * 4 * M + r0;                                     \
+    float4 blk_ = (float4)(0.0f);                                                               \
+    uint2 w0_ = *(global const uint2 *)(b_);                                                    \
+    uint2 w1_ = *(global const uint2 *)(b_ + LS);                                               \
+    uint2 w2_ = *(global const uint2 *)(b_ + 2 * LS);                                           \
+    uint2 w3_ = *(global const uint2 *)(b_ + 3 * LS);                                           \
+    RP2_ACC(blk_, w0_, 0) RP2_ACC(blk_, w1_, 1) RP2_ACC(blk_, w2_, 2) RP2_ACC(blk_, w3_, 3)     \
+    w0_ = *(global const uint2 *)(b_ + 4 * LS);                                                 \
+    w1_ = *(global const uint2 *)(b_ + 5 * LS);                                                 \
+    w2_ = *(global const uint2 *)(b_ + 6 * LS);                                                 \
+    w3_ = *(global const uint2 *)(b_ + 7 * LS);                                                 \
+    RP2_ACC(blk_, w0_, 4) RP2_ACC(blk_, w1_, 5) RP2_ACC(blk_, w2_, 6) RP2_ACC(blk_, w3_, 7)     \
+    acc += blk_ * convert_float4(s_); }
+
+__kernel void kernel_gemv_noshuffle_q4_0_f32_rp2(
+        global const uint  * src0_q,  // quantized A, noshuffle layout
+        global const half2 * src0_d,  // A scales
+        __read_only image1d_buffer_t src1,  // B
+        global float * dst,
+        ulong offsetd,
+        int ne00,                     // K
+        int ne01)                     // M
+{
+    const uint lid = get_local_id(0);
+    const uint kw  = get_local_id(1);
+    const uint M = ne01, LS = M / 2, nb = ne00 / QK4_0;
+    const uint nl = LS / 2;
+    const uint lane = get_global_id(0);
+    const uint r0 = min(lane, nl - 1) * 2;
+
+    float4 tot = (float4)(0.0f);
+    for (uint k = kw; k < nb; k += 4) {
+        RP2_BLOCK(tot, src0_q, src0_d)
+    }
+
+    __local float4 reduceRP2[64 * 3];
+    if (kw > 0) reduceRP2[64 * (kw - 1) + lid] = tot;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (kw == 0 && lane < nl) {
+        tot += reduceRP2[lid] + reduceRP2[64 + lid] + reduceRP2[128 + lid];
+        vstore4(tot, 0, (global float *)((global char *)dst + offsetd) + 2 * r0);
+    }
+}
+
+// Fused gate+up decode GEMV + GLU on the same two-row-pair scheme.
+__kernel void kernel_gemv_noshuffle_q4_0_f32_rp2_glu(
+        global const uint  * src0g_q,
+        global const half2 * src0g_d,
+        global const uint  * src0u_q,
+        global const half2 * src0u_d,
+        __read_only image1d_buffer_t src1,
+        global float * dst,
+        ulong offsetd,
+        int ne00,
+        int ne01,
+        int glu_op)
+{
+    const uint lid = get_local_id(0);
+    const uint kw  = get_local_id(1);
+    const uint M = ne01, LS = M / 2, nb = ne00 / QK4_0;
+    const uint nl = LS / 2;
+    const uint lane = get_global_id(0);
+    const uint r0 = min(lane, nl - 1) * 2;
+
+    float4 gs = (float4)(0.0f), us = (float4)(0.0f);
+    for (uint k = kw; k < nb; k += 4) {
+        RP2_BLOCK(gs, src0g_q, src0g_d)
+        RP2_BLOCK(us, src0u_q, src0u_d)
+    }
+
+    __local float8 reduceRP2g[64 * 3];
+    if (kw > 0) reduceRP2g[64 * (kw - 1) + lid] = (float8)(gs, us);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (kw == 0 && lane < nl) {
+        for (uint i = 0; i < 3; ++i) { const float8 p = reduceRP2g[64 * i + lid]; gs += p.lo; us += p.hi; }
+        global float * o = (global float *)((global char *)dst + offsetd) + 2 * r0;
+        o[0] = q40_glu_apply(glu_op, gs.s0, us.s0);
+        o[1] = q40_glu_apply(glu_op, gs.s1, us.s1);
+        o[2] = q40_glu_apply(glu_op, gs.s2, us.s2);
+        o[3] = q40_glu_apply(glu_op, gs.s3, us.s3);
+    }
+}
