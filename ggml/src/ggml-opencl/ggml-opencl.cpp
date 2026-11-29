@@ -20984,17 +20984,17 @@ inline bool use_q4_k_bin_kernels(const ggml_backend_opencl_context *backend_ctx,
 
 inline bool use_q5_k_bin_kernels(const ggml_backend_opencl_context *backend_ctx, const ggml_tensor *tensor) {
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
-    // Opt-in (GGML_OPENCL_Q5_K_BIN=1): the bin layout sends every width, spec/MTP verify
-    // included, to the ILA kernels instead of the cooperative-K / mc3 kernels below.
-    // Default on where the 850's coopmat GEMM loaded (it reads the bin layout).
-    static const bool enabled = [backend_ctx] {
-        const char * e = getenv("GGML_OPENCL_Q5_K_BIN");
-        if (e != nullptr && e[0] != '\0') {
-            return atoi(e) != 0;
-        }
-        return backend_ctx->kernel_gemm_noshuffle_q5_k_f32_coopmat != nullptr;
-    }();
+    // Default ON on the X2E where the bin kernels load (see ggml_cl_bin_layout_on), and where
+    // the 850's coopmat GEMM loaded (it reads the bin layout); =0 keeps the noshuffle layout.
+    // The bin GEMM wins prefill (Qwen3.5-4B Q4_K_M pp512 +18% on the X2-90); the verify widths
+    // run this backend's eight-column cooperative-K kernel over the bin plane.
+    // Read once: set_tensor and the dispatch must agree.
+    static const bool enabled = ggml_cl_bin_layout_on(backend_ctx, "GGML_OPENCL_Q5_K_BIN",
+        backend_ctx->kernel_gemm_noshuffle_q5_k_f32_coopmat != nullptr);
     if (!enabled) {
+        return false;
+    }
+    if (tensor->type != GGML_TYPE_Q5_K) {
         return false;
     }
     if (!backend_ctx->kernel_gemv_noshuffle_q5_k_f32_32b_trans ||
