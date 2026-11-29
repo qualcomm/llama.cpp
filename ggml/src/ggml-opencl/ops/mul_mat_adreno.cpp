@@ -2347,6 +2347,8 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
             build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
         CL_CHECK((backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_k_f32_tiled =
             clCreateKernel(prog, "kernel_gemv_noshuffle_q4_k_f32_tiled", &err), err));
+        CL_CHECK((backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_k_f32_tiled2 =
+            clCreateKernel(prog, "kernel_gemv_noshuffle_q4_k_f32_tiled2", &err), err));
         CL_CHECK((backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_K_f32_tiled_dp4a =
             clCreateKernel(prog, "kernel_gemm_noshuffle_q4_K_f32_tiled_dp4a", &err), err));
         CL_CHECK(clReleaseProgram(prog));
@@ -8855,6 +8857,21 @@ static bool ggml_cl_cok_have_q4k_nsg_alt(ggml_backend_opencl_context * backend_c
     }
     return backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_cok_r4_wimg_nr_alt != nullptr;
 }
+
+// Tiled q4_K head GEMV: kernel_gemv_noshuffle_q4_k_f32_tiled2 does the same work with the
+// per-sub-block form s*sum(code*y) - m*sum(y). Adreno 850, gemma-4-E4B 262144 x 2560 head:
+// 5.60 -> 3.88 ms per call (68 -> 97 GB/s). Default on for the 850 only, where it was
+// measured. GGML_OPENCL_Q4K_TILED_V2=1 forces it on, =0 off.
+static cl_kernel ggml_cl_q4k_tiled2_pick(const ggml_backend_opencl_context * ctx) {
+    static const int env = []{
+        const char * e = std::getenv("GGML_OPENCL_Q4K_TILED_V2");
+        return (e && e[0] != '\0') ? (e[0] != '0' ? 1 : 0) : -1;
+    }();
+    const bool on = (env < 0 ? ctx->adreno_850 : env == 1) &&
+                    ctx->mul_mat.kernel_gemv_noshuffle_q4_k_f32_tiled2 != nullptr;
+    return on ? ctx->mul_mat.kernel_gemv_noshuffle_q4_k_f32_tiled2 : ctx->mul_mat.kernel_gemv_noshuffle_q4_k_f32_tiled;
+}
+
 void ggml_cl_mul_mat_q4_K_f32_adreno(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     GGML_ASSERT(src0);
@@ -9115,7 +9132,7 @@ void ggml_cl_mul_mat_q4_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         }
 
         kernel = use_mc3    ? backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_k_f32_mc3
-               : use_tiled  ? backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_k_f32_tiled
+               : use_tiled  ? ggml_cl_q4k_tiled2_pick(backend_ctx)
                : use_q4k_o4 ? backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_k_f32_o4
                             : backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_k_f32;
 
