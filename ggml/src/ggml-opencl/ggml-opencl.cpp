@@ -618,6 +618,14 @@ static ggml_cl_compiler_version get_adreno_cl_compiler_version(const char *drive
 }
 
 // cl buffer wrapper
+// Thrown when a scratch buffer cannot be created (the device is out of memory, or the size is
+// past what it can allocate). graph_compute catches it and returns GGML_STATUS_ALLOC_FAILED, so
+// the caller sees a failed decode instead of the process aborting.
+struct ggml_cl_alloc_error {
+    size_t size;
+    cl_int err;
+};
+
 struct ggml_cl_buffer {
     cl_mem buffer;
     size_t size;
@@ -633,12 +641,20 @@ struct ggml_cl_buffer {
 
     void allocate(cl_context context, size_t new_size) {
         if (new_size > size) {
-            size = new_size;
             if (buffer) {
                 CL_CHECK(clReleaseMemObject(buffer));
+                buffer = nullptr;
+                size   = 0;
             }
             cl_int err;
-            CL_CHECK((buffer = clCreateBuffer(context, CL_MEM_READ_WRITE, size, NULL, &err), err));
+            cl_mem b = clCreateBuffer(context, CL_MEM_READ_WRITE, new_size, NULL, &err);
+            if (err != CL_SUCCESS) {
+                GGML_LOG_ERROR("ggml_opencl: failed to allocate a %.2f MiB scratch buffer (error %d)\n",
+                               new_size / 1024.0 / 1024.0, err);
+                throw ggml_cl_alloc_error{ new_size, err };
+            }
+            buffer = b;
+            size   = new_size;
         }
     }
 };
@@ -19172,6 +19188,9 @@ static void ggml_cl_cpy_slots(ggml_backend_t backend, const ggml_cgraph * cgraph
 // recording, with no per-op changes). sync_with_other_backends is skipped while
 // recording: it is a cross-backend host sync, not part of the dispatch sequence,
 // and the single replay handles ordering on the live queue.
+// The node being dispatched, so a failed scratch allocation can name the op that asked for it.
+static thread_local const ggml_tensor * g_cl_cur_node = nullptr;
+
 static void ggml_backend_opencl_exec_graph_nodes(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
 
@@ -19189,6 +19208,7 @@ static void ggml_backend_opencl_exec_graph_nodes(ggml_backend_t backend, ggml_cg
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
+        g_cl_cur_node = node;
 
         if (skip_node[i]) {
             continue;
@@ -19584,7 +19604,7 @@ static bool ggml_cl_recording_needs_update(ggml_backend_opencl_context * backend
     return changed;
 }
 
-static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+static ggml_status ggml_backend_opencl_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
 
     // One-shot decode-graph dump to discover fusable op adjacencies.
@@ -19715,6 +19735,33 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
     }
 
     return GGML_STATUS_SUCCESS;
+}
+
+static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
+    try {
+        return ggml_backend_opencl_graph_compute_impl(backend, cgraph);
+    } catch (const ggml_cl_alloc_error & e) {
+        const ggml_tensor * n = g_cl_cur_node;
+        GGML_LOG_ERROR("ggml_opencl: graph aborted at %s (%s) [%lld x %lld x %lld]: %.2f MiB scratch "
+                       "buffer not available (error %d, device max alloc %.0f MiB)\n",
+                       n ? ggml_op_name(n->op) : "?", n ? n->name : "?",
+                       n ? (long long) n->ne[0] : 0LL, n ? (long long) n->ne[1] : 0LL, n ? (long long) n->ne[2] : 0LL,
+                       e.size / 1024.0 / 1024.0, e.err, backend_ctx->max_alloc_size / 1024.0 / 1024.0);
+        // A half-captured recording must not be replayed or kept as the cached one.
+        if (backend_ctx->rec_active) {
+            backend_ctx->rec_active = false;
+            if (backend_ctx->rec_recording) {
+                backend_ctx->clReleaseRecordingQCOM(backend_ctx->rec_recording);
+                backend_ctx->rec_recording = nullptr;
+            }
+            backend_ctx->rec_graph_key = nullptr;
+            backend_ctx->rec_fingerprints.clear();
+        }
+        // Let the work queued before the failure drain so the caller can retry or free.
+        clFinish(backend_ctx->queue);
+        return GGML_STATUS_ALLOC_FAILED;
+    }
 }
 
 // The optimized gemm and gemv kernels are used for large matrices without batch.
