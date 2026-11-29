@@ -2191,6 +2191,7 @@ struct ggml_backend_opencl_context {
     cl_kernel kernel_gemv_noshuffle_q4_k_f32_glu;     // fused gate+up GEMV + GLU (FFN)
     cl_kernel kernel_gemv_noshuffle_q4_k_f32_o4;  // 4-output-per-WI, long-vocab lm_head
     cl_kernel kernel_gemv_noshuffle_q4_k_f32_tiled;  // tiled-wide layout (opt-in)
+    cl_kernel kernel_gemv_noshuffle_q4_k_f32_tiled2 = nullptr;  // same layout, per-sub-block arithmetic
     cl_kernel kernel_gemm_noshuffle_q4_K_f32_tiled_dp4a; // dp4a (q8_1 int8) batched lm_head GEMM
     cl_kernel kernel_convert_block_q4_k_tiled_ns;    // tiled-wide convert (opt-in)
     cl_kernel kernel_gemv_noshuffle_q4_k_f32_mc3;  // multi-column (N=3) verify GEMV
@@ -11459,6 +11460,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
             build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
         CL_CHECK((backend_ctx->kernel_gemv_noshuffle_q4_k_f32_tiled =
             clCreateKernel(prog, "kernel_gemv_noshuffle_q4_k_f32_tiled", &err), err));
+        CL_CHECK((backend_ctx->kernel_gemv_noshuffle_q4_k_f32_tiled2 =
+            clCreateKernel(prog, "kernel_gemv_noshuffle_q4_k_f32_tiled2", &err), err));
         CL_CHECK((backend_ctx->kernel_gemm_noshuffle_q4_K_f32_tiled_dp4a =
             clCreateKernel(prog, "kernel_gemm_noshuffle_q4_K_f32_tiled_dp4a", &err), err));
         CL_CHECK(clReleaseProgram(prog));
@@ -20406,6 +20409,19 @@ inline bool q4k_gemv_tiled_enabled(const ggml_backend_opencl_context *backend_ct
     return backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ||
            backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E || backend_ctx->adreno_850 ||
            tiled_gemv_default_on(backend_ctx);
+}
+// Tiled q4_K head GEMV: kernel_gemv_noshuffle_q4_k_f32_tiled2 does the same work with the
+// per-sub-block form s*sum(code*y) - m*sum(y). Adreno 850, gemma-4-E4B 262144 x 2560 head:
+// 5.60 -> 3.88 ms per call (68 -> 97 GB/s). Default on for the 850 only, where it was
+// measured. GGML_OPENCL_Q4K_TILED_V2=1 forces it on, =0 off.
+static cl_kernel ggml_cl_q4k_tiled2_pick(const ggml_backend_opencl_context * ctx) {
+    static const int env = []{
+        const char * e = std::getenv("GGML_OPENCL_Q4K_TILED_V2");
+        return (e && e[0] != '\0') ? (e[0] != '0' ? 1 : 0) : -1;
+    }();
+    const bool on = (env < 0 ? ctx->adreno_850 : env == 1) &&
+                    ctx->kernel_gemv_noshuffle_q4_k_f32_tiled2 != nullptr;
+    return on ? ctx->kernel_gemv_noshuffle_q4_k_f32_tiled2 : ctx->kernel_gemv_noshuffle_q4_k_f32_tiled;
 }
 inline bool use_q4k_tiled(const ggml_backend_opencl_context *backend_ctx, const ggml_tensor *tensor) {
     return q4k_gemv_tiled_enabled(backend_ctx) && tensor->type == GGML_TYPE_Q4_K &&
@@ -43740,7 +43756,7 @@ static void ggml_cl_mul_mat_q4_k_f32_adreno(ggml_backend_t backend, const ggml_t
         }
 
         kernel = use_mc3    ? backend_ctx->kernel_gemv_noshuffle_q4_k_f32_mc3
-               : use_tiled  ? backend_ctx->kernel_gemv_noshuffle_q4_k_f32_tiled
+               : use_tiled  ? ggml_cl_q4k_tiled2_pick(backend_ctx)
                : use_q4k_o4 ? backend_ctx->kernel_gemv_noshuffle_q4_k_f32_o4
                             : backend_ctx->kernel_gemv_noshuffle_q4_k_f32;
 
