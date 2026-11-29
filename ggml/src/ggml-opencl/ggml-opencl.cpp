@@ -801,6 +801,7 @@ struct ggml_opencl_fa_kernels {
     // models (e.g. gqa=3 Llama-3.2) fall back to the register-spilled
     // q1_split kernels at depth.
     std::map<std::tuple<int, int, int>, cl_kernel> f32_f16_q1_vec_mq_split_gqa;
+    std::map<std::tuple<int, int, int>, cl_kernel> f32_f16_q1_vec_mq_split_gqa_c8;  // cluster kernel, gqa 3
     std::map<std::tuple<int, int, int>, cl_kernel> f32_f16_q1_vec_mq_split_gqa_k_img;
     std::map<std::tuple<int, int, int>, cl_kernel> f32_q8_0_q1_vec_mq_split_gqa;
     // K-image variant of MQ_G8 vec_mq_split: K bound as image1d_buffer_t
@@ -14209,6 +14210,30 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
                             }
                         }
                         clReleaseProgram(prog_gn);
+                    }
+                    // gqa 3 (Llama-3.2-3B): also the cluster kernel, as upstream's mq decode builds it
+                    // for this shape (one group per KV head, MQ_NSG 2 x FA_CL_C 16, 128 threads). The
+                    // plain MQ_GQA=3 split above falls off with depth: X2-90 tg128 26.2 t/s at depth
+                    // 4096, below -fa 0 (32.1). Needs subgroup shuffles; without them the kernel is
+                    // absent from the program and the plain one stays.
+                    if (gqa_n == 3) {
+                        const std::string opts_c8 = opts + " -D FA_MQ_ONLY -D MQ_GQA=3 -D FA_HEAD_SUB=1"
+                                                           " -D MQ_NSG=2 -D FA_CL_C=16 -D MQ_NSG_SPLIT=2";
+                        cl_program prog_c8 = build_program_from_source_ex_cached(
+                            backend_ctx, src.c_str(), opts_c8,
+                            /*fatal=*/false, "fa f32_f16 MQ_GQA=3 c16", /*bin_size=*/0, backend_ctx->queue);
+                        if (prog_c8) {
+                            cl_kernel k_c8 = clCreateKernel(prog_c8, "flash_attn_f32_f16_q1_vec_mq_split_c8", &err);
+                            if (err == CL_SUCCESS) {
+                                if (ggml_opencl_fa_kernel_fits_wg(backend_ctx, k_c8, 128, "fa f32_f16 MQ_GQA=3 c16", dk, dv)) {
+                                    backend_ctx->fa.f32_f16_q1_vec_mq_split_gqa_c8[{dk, dv, 3}] = k_c8;
+                                    ggml_opencl_log_fa_kernel_spill(backend_ctx, k_c8, "fa f32_f16 MQ_GQA=3 c16", dk, dv);
+                                } else {
+                                    clReleaseKernel(k_c8);
+                                }
+                            }
+                            clReleaseProgram(prog_c8);
+                        }
                     }
                 }
             }
@@ -37450,7 +37475,15 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
                 n_head == n_head_kv * gqa_ratio_dispatch &&
                 d_head_q == 128 && d_head_v == 128 &&
                 backend_ctx->fa.f32_f16_q1_vec_mq_split_gqa.count({d_head_q, d_head_v, gqa_ratio_dispatch}) > 0) {
-                fd_k_split = backend_ctx->fa.f32_f16_q1_vec_mq_split_gqa.at({d_head_q, d_head_v, gqa_ratio_dispatch});
+                // GGML_OPENCL_FA_GQA3_C8=0 keeps gqa 3 on the plain split kernel.
+                static const bool gqa3_c8 = !ggml_cl_env_flag_zero("GGML_OPENCL_FA_GQA3_C8");
+                const std::tuple<int, int, int> gk = {d_head_q, d_head_v, gqa_ratio_dispatch};
+                if (gqa3_c8 && backend_ctx->fa.f32_f16_q1_vec_mq_split_gqa_c8.count(gk) > 0) {
+                    fd_k_split = backend_ctx->fa.f32_f16_q1_vec_mq_split_gqa_c8.at(gk);
+                    fd_mq_wg   = 128;
+                } else {
+                    fd_k_split = backend_ctx->fa.f32_f16_q1_vec_mq_split_gqa.at(gk);
+                }
                 use_fd_mq  = true;
             } else if (nq1_only && is_q8_0 &&
                 (gqa_ratio_dispatch == 2 || gqa_ratio_dispatch == 3) &&
