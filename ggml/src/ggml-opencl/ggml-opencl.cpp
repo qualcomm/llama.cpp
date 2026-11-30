@@ -15953,9 +15953,10 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     {
         // On by default on the Adreno 840 only: its decode is bound by the per-kernel host submit
         // (5.8 us per kernel with the threads pinned, 35 us when the CPU idles at low clocks, against
-        // ~3 us of GPU time), and replaying the recorded graph removes it: tg +45..55% on
-        // Qwen3.5-0.8B, granite-3b-a800m and Qwen3-30B-A3B. The X2-90 (-15%) and the 850 (-24%) lose,
-        // so they stay off. GGML_OPENCL_RECORDABLE_QUEUE=1 / =0 forces it either way.
+        // ~3 us of GPU time), and replaying the recorded graph removes it: decode +40% on
+        // Qwen3.5-0.8B and +21% on granite-3b-a800m (larger models are GPU-bound and flat). The X2-90
+        // (-15%) and the 850 (-24%) lose, so they stay off. GGML_OPENCL_RECORDABLE_QUEUE=1 / =0 forces it
+        // either way.
         const char * e = getenv("GGML_OPENCL_RECORDABLE_QUEUE");
         const bool def_on = strstr(backend_ctx->device_name.c_str(), "840") != nullptr;
         backend_ctx->rec_enabled = backend_ctx->rec_supported && (e ? e[0] == '1' : def_on);
