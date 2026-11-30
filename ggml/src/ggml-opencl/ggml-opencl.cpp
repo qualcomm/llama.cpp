@@ -19757,7 +19757,9 @@ static bool ggml_cl_graph_recordable(const ggml_backend_opencl_context * backend
 // Recorded graphs kept per context. Speculative decoding alternates a draft step with verify
 // batches whose width follows the number of drafted tokens; with a single recording each switch
 // threw the last one away and re-recorded (30-50 ms on the 840), which cost more than replay saved.
-static constexpr size_t GGML_CL_REC_CACHE_SIZE = 12;
+// With a separate draft model both models' graphs come through here, about 27 shapes for
+// Qwen3-4B + Qwen3-0.6B; 12 entries kept evicting and lost 9%.
+static constexpr size_t GGML_CL_REC_CACHE_SIZE = 32;
 // Releases deferred until no recording is left (grown scratch and the like) accumulate while
 // recordings are alive; past this many, drop the recordings.
 static constexpr size_t GGML_CL_REC_MAX_KEPT   = 1024;
