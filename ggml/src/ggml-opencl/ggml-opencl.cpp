@@ -19899,8 +19899,10 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
         // Size guard: avoid overrunning the driver's max recording size. Most
         // compute nodes emit a single dispatch; a small headroom factor covers
         // ops that emit a few. If the estimate exceeds the cap, run normally.
-        if (backend_ctx->rec_max_size != 0 &&
-            entry->fp.size() * 2 > backend_ctx->rec_max_size) {
+        // A graph without compute nodes has nothing to record (and an empty
+        // recording cannot be enqueued).
+        if (entry->fp.empty() || (backend_ctx->rec_max_size != 0 &&
+            entry->fp.size() * 2 > backend_ctx->rec_max_size)) {
             ggml_backend_opencl_exec_graph_nodes(backend, cgraph);
             return GGML_STATUS_SUCCESS;
         }
@@ -19957,6 +19959,16 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
                 fprintf(stderr, "ggml_opencl: recordable queue disabled: %s while capturing\n", g_cl_rec_poison);
             }
             ggml_cl_rec_cache_clear(backend_ctx);
+            ggml_backend_opencl_exec_graph_nodes(backend, cgraph);
+            return GGML_STATUS_SUCCESS;
+        }
+
+        if (backend_ctx->rec_dispatch_count == 0) {
+            // Every node was empty: nothing was captured, and an empty recording cannot be
+            // enqueued (CL_INVALID_OPERATION). Run the graph normally.
+            backend_ctx->clEndRecordingQCOM(rec);
+            backend_ctx->clReleaseRecordingQCOM(rec);
+            ggml_cl_rec_release_list(g_cl_rec_cap_kept);
             ggml_backend_opencl_exec_graph_nodes(backend, cgraph);
             return GGML_STATUS_SUCCESS;
         }
