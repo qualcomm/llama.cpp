@@ -3653,18 +3653,27 @@ static void ggml_cl_flash_attn_prefill_bin(ggml_backend_t backend, const ggml_te
 
 bool ggml_cl_flash_attn_sparse(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst);
 
-// Fused coopmat flash attention (cl_qcom_kernel_cooperative_matrix, Adreno 850): DK = DV = 128,
+// coopmat FA kernel set for head size DK = DV = d, -1 if there is none
+static int ggml_cl_fa_coopmat_hd_idx(int64_t d) {
+    return d == 64 ? 0 : d == 128 ? 1 : d == 256 ? 2 : -1;
+}
+
+// Fused coopmat flash attention (cl_qcom_kernel_cooperative_matrix, Adreno 850): DK = DV = 64, 128, 256,
 // f32 Q, f16 K/V, f16 mask, no sinks / ALiBi / softcap, KV length a multiple of 64.
 bool ggml_cl_fa_coopmat_can_use(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * op) {
-    // kernels are built lazily (first buffer allocation), after supports_op is first asked:
-    // gate on the device capability; ggml_cl_fa_coopmat_run checks that the kernel did build
     const ggml_tensor * rows = op->src[5];   // K/V row lists (ggml_flash_attn_ext_rows)
-    if (!backend_ctx || !backend_ctx->fa_coopmat_possible ||
-        (backend_ctx->kernels_loaded && (backend_ctx->fa.kernel_fa_coopmat_dk128 == nullptr ||
-                                         (rows && backend_ctx->fa.kernel_fa_coopmat_dk128_rows == nullptr)))) {
+    const ggml_tensor * q    = op->src[0];
+    const int hi = ggml_cl_fa_coopmat_hd_idx(q->ne[0]);
+    if (hi < 0) {
         return false;
     }
-    const ggml_tensor * q    = op->src[0];
+    // kernels are built lazily (first buffer allocation), after supports_op is first asked:
+    // gate on the device capability; ggml_cl_fa_coopmat_run checks that the kernel did build
+    if (!backend_ctx || !backend_ctx->fa_coopmat_possible ||
+        (backend_ctx->kernels_loaded && (backend_ctx->fa.fa_coopmat[hi].plain == nullptr ||
+                                         (rows && backend_ctx->fa.fa_coopmat[hi].rows == nullptr)))) {
+        return false;
+    }
     const ggml_tensor * k    = op->src[1];
     const ggml_tensor * v    = op->src[2];
     const ggml_tensor * mask = op->src[3];
@@ -3685,18 +3694,26 @@ bool ggml_cl_fa_coopmat_can_use(const ggml_backend_opencl_context * backend_ctx,
     // Single-token decode over a short cache stays on the decomposed decode, which is as fast or
     // faster there: Llama-3.2-3B tg64 at depth 0 is 37.9 vs 36.5 (Q4_0) and 35.5 vs 34.7 (Q4_K_M);
     // from 2048 cells on, coopmat is level or ahead. GGML_OPENCL_FA_COOPMAT_DECODE_MIN_KV overrides.
+    // Head size 256 decode stays on the generic decode program at every depth (supports_op admits it
+    // on E17): coopmat is 16.7 vs 19.3 t/s for gemma-3-4b tg32 @ d4096, 17.6 vs 19.9 for Qwen3.5-4B.
+    // GGML_OPENCL_FA_COOPMAT_DECODE_MIN_KV_256 sets a threshold instead.
+    // Head size 64 has no FA decode path to fall back to on E17, so coopmat takes all of its decode.
     static const int64_t decode_min_kv = [] {
         const char * e = getenv("GGML_OPENCL_FA_COOPMAT_DECODE_MIN_KV");
         return e ? (int64_t) atoll(e) : (int64_t) 2048;
     }();
-    if (!rows && q->ne[1] == 1 && n_kv < decode_min_kv) {
+    static const int64_t decode_min_kv_256 = [] {
+        const char * e = getenv("GGML_OPENCL_FA_COOPMAT_DECODE_MIN_KV_256");
+        return e ? (int64_t) atoll(e) : INT64_MAX;
+    }();
+    if (!rows && q->ne[1] == 1 && q->ne[0] != 64 && n_kv < (q->ne[0] == 256 ? decode_min_kv_256 : decode_min_kv)) {
         return false;
     }
     float max_bias, softcap;
     memcpy(&max_bias, (const float *) op->op_params + 1, sizeof(float));
     memcpy(&softcap,  (const float *) op->op_params + 2, sizeof(float));
     const int64_t n_head = q->ne[2], n_head_kv = k->ne[2];
-    return q->ne[0] == 128 && k->ne[0] == 128 && v->ne[0] == 128 &&
+    return k->ne[0] == q->ne[0] && v->ne[0] == q->ne[0] &&
            max_bias == 0.0f && softcap == 0.0f &&
            n_kv % 64 == 0 && v->ne[1] == k->ne[1] && mask->ne[0] >= n_kv && mask->ne[1] >= q->ne[1] &&
            q->ne[3] == n_slices && k->ne[3] == 1 && v->ne[3] == 1 && mask->ne[2] == 1 && mask->ne[3] == n_slices &&
@@ -3714,7 +3731,9 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     const ggml_tensor * mask = dst->src[3];
     const ggml_tensor * rows = dst->src[5];
 
-    if (backend_ctx->fa.kernel_fa_coopmat_dk128 == nullptr) {
+    const int  hd = q->ne[0];
+    const auto & fk = backend_ctx->fa.fa_coopmat[ggml_cl_fa_coopmat_hd_idx(hd)];
+    if (fk.plain == nullptr) {
         GGML_ABORT("ggml_opencl: FLASH_ATTN_EXT was accepted for the coopmat kernel but it failed to build; "
                    "set GGML_OPENCL_FA_COOPMAT=0");
     }
@@ -3754,7 +3773,7 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     cl_ulong offd = ed->offset + dst->view_offs;
 
     const size_t part_rows = (size_t) n_split * n_head * n_q * n_slices;
-    backend_ctx->prealloc_fa_cm_part_o.allocate(backend_ctx->context,  std::max<size_t>(16, n_split > 1 ? part_rows * 128 * sizeof(float) : 16));
+    backend_ctx->prealloc_fa_cm_part_o.allocate(backend_ctx->context,  std::max<size_t>(16, n_split > 1 ? part_rows * hd * sizeof(float) : 16));
     backend_ctx->prealloc_fa_cm_part_ml.allocate(backend_ctx->context, std::max<size_t>(16, n_split > 1 ? part_rows * 2 * sizeof(float) : 16));
 
     cl_ulong nbq1 = q->nb[1], nbq2 = q->nb[2];
@@ -3764,11 +3783,21 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
 
     cl_kernel kn;
     if (rows) {
-        kn = (F > 1 && backend_ctx->fa.kernel_fa_coopmat_dk128_sb_rows) ? backend_ctx->fa.kernel_fa_coopmat_dk128_sb_rows
-                                                                     : backend_ctx->fa.kernel_fa_coopmat_dk128_rows;
+        kn = (F > 1 && fk.sb_rows) ? fk.sb_rows : fk.rows;
     } else {
-        kn = (F > 1 && backend_ctx->fa.kernel_fa_coopmat_dk128_sb) ? backend_ctx->fa.kernel_fa_coopmat_dk128_sb
-                                                                : backend_ctx->fa.kernel_fa_coopmat_dk128;
+        kn = (F > 1 && fk.sb) ? fk.sb : fk.plain;
+    }
+    // DV = 256 prefill: splitting O over two waves (each recomputing S, 1.5x the QK work) halves the
+    // accumulators and wins in the models, pp512 @ d4096 on the 850: gemma-3-4b 855 -> 963,
+    // Qwen3.5-4B 560 -> 593, gemma-3-1b 2415 -> 2782 (fa0: 846 / 533 / 2660). Reading Q from global
+    // instead of local looked faster in test-backend-ops but loses 25% in the models, where Q is a
+    // permuted view and the per-lane row reads stop coalescing.
+    // GGML_OPENCL_FA_COOPMAT_256_SPLIT=0 keeps the plain build.
+    static const bool split256 = !ggml_cl_env_flag_zero("GGML_OPENCL_FA_COOPMAT_256_SPLIT");
+    int dv_waves = 1;
+    if (!rows && F == 1 && fk.prefill && split256) {
+        kn = fk.prefill;
+        dv_waves = 2;
     }
     // without K/V rows the row-list argument is unused; q's buffer stands in
     auto * er = rows ? (ggml_tensor_extra_cl *) rows->extra : eq;
@@ -3812,11 +3841,11 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(int),      &n_cells));
 
     size_t lws[3] = { 64, 1, 1 };
-    size_t gws[3] = { (size_t) n_rowwg * 64, (size_t) (F == 1 ? n_head : n_head_kv) * n_slices, (size_t) n_split };
+    size_t gws[3] = { (size_t) n_rowwg * 64 * dv_waves, (size_t) (F == 1 ? n_head : n_head_kv) * n_slices, (size_t) n_split };
     backend_ctx->enqueue_ndrange_kernel(kn, 3, gws, lws, dst);
 
     if (n_split > 1) {
-        cl_kernel kr = backend_ctx->fa.kernel_fa_coopmat_reduce;
+        cl_kernel kr = fk.reduce;
         a = 0;
         CL_CHECK(clSetKernelArg(kr, a++, sizeof(cl_mem), &backend_ctx->prealloc_fa_cm_part_o.buffer));
         CL_CHECK(clSetKernelArg(kr, a++, sizeof(cl_mem), &backend_ctx->prealloc_fa_cm_part_ml.buffer));
@@ -3826,7 +3855,7 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
         CL_CHECK(clSetKernelArg(kr, a++, sizeof(int),    &nq_all));
         CL_CHECK(clSetKernelArg(kr, a++, sizeof(int),    &n_head));
         CL_CHECK(clSetKernelArg(kr, a++, sizeof(int),    &n_split));
-        size_t rgws[3] = { 128, (size_t) n_head, (size_t) nq_all };
+        size_t rgws[3] = { (size_t) hd, (size_t) n_head, (size_t) nq_all };
         size_t rlws[3] = { 64, 1, 1 };
         backend_ctx->enqueue_ndrange_kernel(kr, 3, rgws, rlws, dst);
     }

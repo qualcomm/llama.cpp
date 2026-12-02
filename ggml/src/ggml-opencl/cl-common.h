@@ -816,19 +816,15 @@ struct ggml_opencl_fa_kernels {
     cl_kernel kernel_fa_q8_rows_q8_0 = nullptr;
     cl_kernel kernel_fa_v_transpose_q8_q8_0 = nullptr;
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
-    cl_kernel kernel_fa_coopmat_dk128 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
-    cl_kernel kernel_fa_coopmat_dk128_sb = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
-    cl_kernel kernel_fa_coopmat_dk128_rows = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
-    cl_kernel kernel_fa_coopmat_dk128_sb_rows = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
-    cl_kernel kernel_fa_coopmat_reduce = nullptr;
+    // coopmat FA, one set per head size (DK = DV = 64, 128, 256: ggml_cl_fa_coopmat_hd_idx)
+    struct fa_coopmat_kernels {
+        cl_kernel plain   = nullptr;
+        cl_kernel sb      = nullptr;     // small batch: P streamed into P.V
+        cl_kernel rows    = nullptr;     // K/V row lists (ggml_flash_attn_ext_rows)
+        cl_kernel sb_rows = nullptr;
+        cl_kernel reduce  = nullptr;     // combines the KV splits
+        cl_kernel prefill = nullptr;     // DV = 256 prefill: O dims split over two waves (FA_DV_SPLIT)
+    } fa_coopmat[3];
 #endif
 };
 

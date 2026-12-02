@@ -6948,7 +6948,12 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                 }();
                 const bool sparse_ok = sparse256 && f16_kv && dk == 256 && dv == 256 &&
                                        ggml_get_op_params_i32(op, 4) > 0;
-                if (!((dk == 128 && dv == 128 && f16_kv) || sparse_ok)) {
+                // f16 head-256 decode (n_q == 1) on the generic decode program: the 32 non-QSA
+                // head-256 decode cases pass on the 850 and the tg cost against FA off is within
+                // noise; coopmat FA takes the head-256 batches. GGML_OPENCL_E17_FA_DECODE_256=0 drops it.
+                const bool dec256_ok = f16_kv && dk == 256 && dv == 256 && q->ne[1] == 1 &&
+                                       !ggml_cl_env_flag_zero("GGML_OPENCL_E17_FA_DECODE_256");
+                if (!((dk == 128 && dv == 128 && f16_kv) || sparse_ok || dec256_ok)) {
                     return false;
                 }
             } else if (backend_ctx->split_kernel_programs) {
