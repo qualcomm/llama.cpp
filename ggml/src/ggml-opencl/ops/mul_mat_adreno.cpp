@@ -18,9 +18,6 @@ static bool ggml_cl_coopk_dp4a_enabled(const ggml_backend_opencl_context * backe
             backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X) {
             return false;
         }
-        if (backend_ctx->adreno_cl_compiler_version.type == ADRENO_CL_COMPILER_TYPE::E17) {
-            return false;
-        }
     }
     return true;
 }
