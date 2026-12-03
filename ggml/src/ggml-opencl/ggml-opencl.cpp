@@ -978,6 +978,7 @@ struct ggml_opencl_fa_kernels {
     std::map<std::tuple<int, int, int>, cl_kernel> mq_narrow;
     std::map<std::tuple<int, int, int>, cl_kernel> mq_narrow_k_img;  // same, K as image1d_buffer_t
     std::map<std::tuple<int, int, int>, int>       mq_narrow_wg;
+    std::map<std::tuple<int, int, int>, int>       mq_narrow_k_img_wg;  // the K-image build can settle on a narrower width
     std::map<std::tuple<int, int, int>, int>       mq_narrow_hs;
     std::map<std::tuple<int, int, int>, cl_kernel> mq_narrow_q8;     // q8_0-KV twin of mq_narrow
     std::map<std::tuple<int, int, int>, int>       mq_narrow_q8_wg;
@@ -13521,7 +13522,7 @@ static bool ggml_opencl_try_fa_mq_narrow(ggml_backend_opencl_context * backend_c
         return false;
     }
     target[key]                       = k;
-    backend_ctx->fa.mq_narrow_wg[key] = (int) wg;
+    (k_img ? backend_ctx->fa.mq_narrow_k_img_wg : backend_ctx->fa.mq_narrow_wg)[key] = (int) wg;
     backend_ctx->fa.mq_narrow_hs[key] = head_sub;
     ggml_opencl_log_fa_kernel_spill(backend_ctx, k, tag.c_str(), dk, dv);
     clReleaseProgram(prog);
@@ -37564,11 +37565,12 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
                 if (backend_ctx->fa.mq_narrow_k_img.count(nk) > 0) {
                     fd_k_split   = backend_ctx->fa.mq_narrow_k_img.at(nk);
                     use_fa_k_img = true;
+                    fd_mq_wg     = (size_t) backend_ctx->fa.mq_narrow_k_img_wg.at(nk);
                 } else {
                     fd_k_split   = backend_ctx->fa.mq_narrow.at(nk);
+                    fd_mq_wg     = (size_t) backend_ctx->fa.mq_narrow_wg.at(nk);
                 }
                 use_fd_mq   = true;
-                fd_mq_wg    = (size_t) backend_ctx->fa.mq_narrow_wg.at(nk);
                 fd_head_sub = backend_ctx->fa.mq_narrow_hs.at(nk);
             } else if (nq1_only && is_mixed && gqa_ratio_dispatch == 4 &&
                 ((d_head_q == 256 && d_head_v == 256) ||
@@ -38234,7 +38236,8 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
             }
             if (k_img == nullptr) {
                 if (backend_ctx->fa.mq_narrow.count({d_head_q, d_head_v, gqa_ratio_dispatch}) > 0) {
-                    k_split = backend_ctx->fa.mq_narrow.at({d_head_q, d_head_v, gqa_ratio_dispatch});
+                    k_split  = backend_ctx->fa.mq_narrow.at({d_head_q, d_head_v, gqa_ratio_dispatch});
+                    fd_mq_wg = (size_t) backend_ctx->fa.mq_narrow_wg.at({d_head_q, d_head_v, gqa_ratio_dispatch});
                 } else if (backend_ctx->fa.f32_f16_q1_vec_mq_split_gqa.count({d_head_q, d_head_v, gqa_ratio_dispatch}) > 0) {
                     k_split = backend_ctx->fa.f32_f16_q1_vec_mq_split_gqa.at({d_head_q, d_head_v, gqa_ratio_dispatch});
                 } else if (gqa_ratio_dispatch == 4 &&
@@ -38244,6 +38247,11 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
                     k_split = backend_ctx->fa.f32_f16_q1_vec_mq_split_g8.at(dk_dv);
                 }
                 use_fa_k_img = false;
+                // Q was bound on the image kernel above; bind it again on the kernel
+                // that actually runs (unset args = CL_INVALID_KERNEL_ARGS at enqueue).
+                argi = 0;
+                CL_CHECK(clSetKernelArg(k_split, argi++, sizeof(cl_mem),   &extra_q->data_device));
+                CL_CHECK(clSetKernelArg(k_split, argi++, sizeof(cl_ulong), &offset_q));
                 CL_CHECK(clSetKernelArg(k_split, argi++, sizeof(cl_mem),   &k_data_device));
                 CL_CHECK(clSetKernelArg(k_split, argi++, sizeof(cl_ulong), &offset_k));
             } else {
