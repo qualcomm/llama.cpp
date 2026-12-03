@@ -50,6 +50,7 @@
 #include "kernels.h"
 
 #include "kai/kai_common.h"
+#include "kai/ukernels/matmul/pack/kai_rhs_pack_nxk_qai4c32ps1s0nrx4_qau4c32s0s1_f32_f32_f32_qmx_neon.h"
 
 #define GGML_COMMON_DECL_CPP
 #include "ggml-common.h"
@@ -62,16 +63,21 @@ static constexpr size_t   GGML_KLEIDIAI_Q4_K_BL          = QK_K / 8;
 
 static_assert(QK_K == 256, "KleidiAI Q4_K kernels require 256-value super-blocks");
 
+
+// Row mapping for MUL_MAT_ID
+struct kleidiai_mmid_row_mapping { int32_t i1; int32_t i2; };
+
 struct ggml_kleidiai_context {
     cpu_feature features;
     ggml_kleidiai_kernels * kernels_q4;
     ggml_kleidiai_kernels * kernels_q4k;
+    ggml_kleidiai_kernels * kernels_q4_1;
     ggml_kleidiai_kernels * kernels_q8;
     ggml_kleidiai_kernels * kernels_f32;
     int sme_thread_cap; // <= 0 means "SME disabled/unknown"
     int thread_hint;    // <= 0 means "no hint"
     int chunk_multiplier;
-} static ctx = { CPU_FEATURE_NONE, nullptr, nullptr, nullptr, nullptr, 0, -1, 4 };
+} static ctx = { CPU_FEATURE_NONE, nullptr, nullptr, nullptr, nullptr, nullptr, 0, -1, 4 };
 
 static inline bool is_sme_family(cpu_feature f) {
     return (f & (CPU_FEATURE_SME | CPU_FEATURE_SME2)) != CPU_FEATURE_NONE;
@@ -393,10 +399,11 @@ static void init_kleidiai_context(void) {
         }
 
         // Kernel selection
-        ctx.kernels_q4  = ggml_kleidiai_select_kernels_q4_0(ctx.features);
-        ctx.kernels_q4k = ggml_kleidiai_select_kernels_q4_k(ctx.features);
-        ctx.kernels_q8  = ggml_kleidiai_select_kernels_q8_0(ctx.features);
-        ctx.kernels_f32 = ggml_kleidiai_select_kernels_f32(ctx.features);
+        ctx.kernels_q4   = ggml_kleidiai_select_kernels_q4_0(ctx.features);
+        ctx.kernels_q4k  = ggml_kleidiai_select_kernels_q4_k(ctx.features);
+        ctx.kernels_q4_1 = ggml_kleidiai_select_kernels_q4_1(ctx.features);
+        ctx.kernels_q8   = ggml_kleidiai_select_kernels_q8_0(ctx.features);
+        ctx.kernels_f32  = ggml_kleidiai_select_kernels_f32(ctx.features);
 
         if (!ctx.kernels_q4) {
             GGML_LOG_INFO("kleidiai: no compatible q4 kernels found for CPU features mask %d\n", (int)ctx.features);
@@ -416,6 +423,12 @@ static void init_kleidiai_context(void) {
             GGML_LOG_INFO("kleidiai: primary q4_k kernel feature %s\n", cpu_feature_to_string(ctx.kernels_q4k->required_cpu));
         }
 
+        if (!ctx.kernels_q4_1) {
+            GGML_LOG_INFO("kleidiai: no compatible q4_1 kernels found for CPU features mask %d\n", (int)ctx.features);
+        } else {
+            GGML_LOG_INFO("kleidiai: primary q4_1 kernel feature %s\n", cpu_feature_to_string(ctx.kernels_q4_1->required_cpu));
+        }
+
         if (!ctx.kernels_f32) {
             GGML_LOG_INFO("kleidiai: no compatible f32 kernels found for CPU features mask %d\n", (int)ctx.features);
         } else {
@@ -423,10 +436,11 @@ static void init_kleidiai_context(void) {
         }
 
         const bool has_selected_sme_family_kernel =
-            (ctx.kernels_q4  && is_sme_family(ctx.kernels_q4->required_cpu)) ||
-            (ctx.kernels_q4k && is_sme_family(ctx.kernels_q4k->required_cpu)) ||
-            (ctx.kernels_q8  && is_sme_family(ctx.kernels_q8->required_cpu)) ||
-            (ctx.kernels_f32 && is_sme_family(ctx.kernels_f32->required_cpu));
+            (ctx.kernels_q4   && is_sme_family(ctx.kernels_q4->required_cpu)) ||
+            (ctx.kernels_q4k  && is_sme_family(ctx.kernels_q4k->required_cpu)) ||
+            (ctx.kernels_q4_1 && is_sme_family(ctx.kernels_q4_1->required_cpu)) ||
+            (ctx.kernels_q8   && is_sme_family(ctx.kernels_q8->required_cpu)) ||
+            (ctx.kernels_f32  && is_sme_family(ctx.kernels_f32->required_cpu));
         ctx.sme_thread_cap = has_selected_sme_family_kernel ? sme_cores : 0;
 
         if (has_selected_sme_family_kernel) {
@@ -501,6 +515,8 @@ static inline kleidiai_block_args kleidiai_get_block_args(ggml_type rhs_type) {
     switch (rhs_type) {
         case GGML_TYPE_Q4_0:
             return { QK4_0, QK4_0, QK4_0 };
+        case GGML_TYPE_Q4_1:
+            return { QK4_1, QK4_1, QK4_1 };
         case GGML_TYPE_Q4_K:
             return { GGML_KLEIDIAI_Q4_K_BL, GGML_KLEIDIAI_Q4_K_BL, GGML_KLEIDIAI_Q4_K_BL };
         case GGML_TYPE_Q8_0:
@@ -573,6 +589,10 @@ static inline ggml_kleidiai_kernels * kleidiai_primary_kernel_q4() {
     return ctx.kernels_q4;
 }
 
+static inline ggml_kleidiai_kernels * kleidiai_primary_kernel_q4_1() {
+    return ctx.kernels_q4_1;
+}
+
 static inline ggml_kleidiai_kernels * kleidiai_primary_kernel_q4k() {
     return ctx.kernels_q4k;
 }
@@ -631,6 +651,12 @@ static int kleidiai_collect_q4_chain(std::array<ggml_kleidiai_kernels *, GGML_KL
         [&](cpu_feature mask) { return ggml_kleidiai_select_kernels_q4_0(mask); });
 }
 
+static int kleidiai_collect_q4_1_chain(std::array<ggml_kleidiai_kernels *, GGML_KLEIDIAI_MAX_KERNEL_SLOTS> & out) {
+    ggml_kleidiai_kernels * primary = kleidiai_primary_kernel_q4_1();
+    return kleidiai_collect_kernel_chain_common(primary, ctx.features, out,
+        [&](cpu_feature mask) { return ggml_kleidiai_select_kernels_q4_1(mask); });
+}
+
 static int kleidiai_collect_q4k_chain(std::array<ggml_kleidiai_kernels *, GGML_KLEIDIAI_MAX_KERNEL_SLOTS> & out) {
     ggml_kleidiai_kernels * primary = kleidiai_primary_kernel_q4k();
     return kleidiai_collect_kernel_chain_common(primary, ctx.features, out,
@@ -654,6 +680,20 @@ static inline int64_t ggml_ne(const ggml_tensor * tensor, int dim) {
     return tensor->ne[dim];
 }
 
+// NEON helper: de-interleave one block_q4_1 qs[QK4_1/2] into adjacent-K nibble format.
+static inline void q41_deinterleave_block_neon(uint8_t * dst, const uint8_t * qs) {
+    static_assert(QK4_1 == 32, "q41_deinterleave_block_neon requires QK4_1==32");
+    uint8x16_t v      = vld1q_u8(qs);
+    uint8x16_t lo_all = vandq_u8(v, vdupq_n_u8(0x0FU));
+    uint8x16_t hi_all = vshrq_n_u8(v, 4);
+    uint8x8_t lo_even = vuzp1_u8(vget_low_u8(lo_all), vget_high_u8(lo_all));
+    uint8x8_t lo_odd  = vuzp2_u8(vget_low_u8(lo_all), vget_high_u8(lo_all));
+    uint8x8_t hi_even = vuzp1_u8(vget_low_u8(hi_all), vget_high_u8(hi_all));
+    uint8x8_t hi_odd  = vuzp2_u8(vget_low_u8(hi_all), vget_high_u8(hi_all));
+    vst1_u8(dst,     vorr_u8(vshl_n_u8(lo_even, 4), lo_odd));
+    vst1_u8(dst + 8, vorr_u8(vshl_n_u8(hi_even, 4), hi_odd));
+}
+
 namespace ggml::cpu::kleidiai {
 
 static size_t round_down(size_t x, size_t y) {
@@ -672,10 +712,77 @@ static void transpose_f32kxn_f16nxk(size_t n, size_t k, float * dst, const uint1
     }
 }
 
+// Alias for prefill code that uses mmid_row name
+using mmid_row = kleidiai_mmid_row_mapping;
+static constexpr size_t MMID_MAX_ROWS = 64;
+
+struct mmid_scratch_layout {
+    size_t rows;    // rows per kernel call (multiple of mr)
+    size_t packed;  // byte offset to packed-LHS in per-thread scratch
+    size_t output;  // byte offset to output float region
+    size_t size;    // total per-thread scratch bytes
+};
+
+static mmid_scratch_layout mmid_get_scratch(const ggml_tensor * op, const ggml_kleidiai_kernels * kn) {
+    const size_t K  = (size_t)op->src[0]->ne[0];
+    const size_t N  = (size_t)op->src[0]->ne[1];
+    const size_t bl = kleidiai_get_block_args(kn->rhs_type).lhs_bl;
+    mmid_scratch_layout r = {};
+    r.rows   = align_up(MMID_MAX_ROWS, kn->gemm.get_mr());
+    const size_t lhs_packed_gemm_size = kn->gemm_lhs_info.packed_size_ex(
+        r.rows, K, bl, kn->gemm.get_mr(), kn->gemm.get_kr(), kn->gemm.get_sr());
+    const size_t lhs_packed_gemv_size = kn->gemv_lhs_info.packed_size_ex(
+        1, K, bl, kn->gemv.get_mr(), kn->gemv.get_kr(), kn->gemv.get_sr());
+    r.packed = align_up(kn->gemm.get_mr() * K * sizeof(float), GGML_KLEIDIAI_PACK_ALIGN);
+    r.output = r.packed + align_up(std::max(lhs_packed_gemm_size, lhs_packed_gemv_size), GGML_KLEIDIAI_PACK_ALIGN);
+    r.size   = r.output + align_up(r.rows * N * sizeof(float), GGML_KLEIDIAI_PACK_ALIGN);
+    return r;
+}
+
+// group_size: shared area for row-mapping + LPT list + bidirectional counter
+static size_t mmid_group_size(const ggml_tensor * op) {
+    const ggml_tensor * ids = op->src[2];
+    const int64_t n_as = op->src[0]->ne[2];
+    // starts[n_as+1] + rows[nelems] + n_active(i32) + active_experts[n_as](i32)
+    size_t cursor = (n_as + 1) * sizeof(int64_t) + (size_t)ggml_nelements(ids) * sizeof(mmid_row);
+    cursor = align_up(cursor, alignof(int32_t));
+    cursor += (1 + n_as) * sizeof(int32_t);
+    // bidir packed counter: atomic<uint64_t> (lo32=sme_claimed, hi32=i8mm_claimed)
+    cursor = align_up(cursor, sizeof(uint64_t));
+    cursor += sizeof(uint64_t);
+    return align_up(cursor, GGML_KLEIDIAI_PACK_ALIGN);
+}
+
 class tensor_traits : public ggml::cpu::tensor_traits {
-    bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
-        if (op->op != GGML_OP_MUL_MAT) {
+    bool work_size(int n_threads, const struct ggml_tensor * op, size_t & size) override {
+        if (op->op != GGML_OP_MUL_MAT && op->op != GGML_OP_MUL_MAT_ID) {
             return false;
+        }
+        if (op->op == GGML_OP_MUL_MAT_ID) {
+            const ggml_type rhs_type = op->src[0]->type;
+            const bool is_q4_1 = rhs_type == GGML_TYPE_Q4_1;
+            const bool is_q4_0 = rhs_type == GGML_TYPE_Q4_0;
+            if ((!is_q4_1 && !is_q4_0) || op->src[0]->ne[2] <= 1) return false;
+            std::array<ggml_kleidiai_kernels*, GGML_KLEIDIAI_MAX_KERNEL_SLOTS> chain;
+            const int slot_total = is_q4_1 ? kleidiai_collect_q4_1_chain(chain)
+                                           : kleidiai_collect_q4_chain(chain);
+            if (slot_total == 0) return false;
+
+            if (op->src[0]->data) {
+                const kleidiai_weight_header * hdr0 =
+                    reinterpret_cast<const kleidiai_weight_header *>(op->src[0]->data);
+                if (!kleidiai_is_weight_header_valid(hdr0)) return false;
+            }
+            // Both prefill and decode: single-phase per-expert work-stealing
+            {
+                size_t scratch = 0;
+                for (int s = 0; s < slot_total; ++s) {
+                    if (!chain[s] || !chain[s]->gemm.get_mr) continue;
+                    scratch = std::max(scratch, mmid_get_scratch(op, chain[s]).size);
+                }
+                size = GGML_KLEIDIAI_PACK_ALIGN + mmid_group_size(op) + scratch * (size_t)n_threads;
+                return true;
+            }
         }
 
         std::array<ggml_kleidiai_kernels *, GGML_KLEIDIAI_MAX_KERNEL_SLOTS> kernel_chain;
@@ -689,7 +796,8 @@ class tensor_traits : public ggml::cpu::tensor_traits {
         const size_t n = op->src[0]->ne[1];
         const size_t m = op->src[1]->ne[1];
 
-        if (op->src[0]->type == GGML_TYPE_Q4_0 || op->src[0]->type == GGML_TYPE_Q4_K ||
+        if (op->src[0]->type == GGML_TYPE_Q4_0 || op->src[0]->type == GGML_TYPE_Q4_1 ||
+            op->src[0]->type == GGML_TYPE_Q4_K ||
             op->src[0]->type == GGML_TYPE_Q8_0 || op->src[0]->type == GGML_TYPE_Q6_K) {
             const kleidiai_block_args block_args = kleidiai_get_block_args(kernel_chain[0]->rhs_type);
             const size_t qk = block_args.pack_bl;
@@ -817,8 +925,13 @@ class tensor_traits : public ggml::cpu::tensor_traits {
     }
 
     bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * dst) override {
+        if (dst->op == GGML_OP_MUL_MAT_ID) {
+            if ((dst->src[0]->type == GGML_TYPE_Q4_0 || dst->src[0]->type == GGML_TYPE_Q4_1))
+                return compute_forward_mul_mat_id(params, dst);
+        }
         if (dst->op == GGML_OP_MUL_MAT) {
-            if (dst->src[0]->type == GGML_TYPE_Q4_0 || dst->src[0]->type == GGML_TYPE_Q4_K ||
+            if (dst->src[0]->type == GGML_TYPE_Q4_0 || dst->src[0]->type == GGML_TYPE_Q4_1 ||
+                dst->src[0]->type == GGML_TYPE_Q4_K ||
                 dst->src[0]->type == GGML_TYPE_Q8_0 || dst->src[0]->type == GGML_TYPE_Q6_K) {
                 return compute_forward_qx(params, dst);
             } else if (dst->src[0]->type == GGML_TYPE_F32) {
@@ -1136,7 +1249,8 @@ class tensor_traits : public ggml::cpu::tensor_traits {
     }
 
     bool compute_forward_qx(struct ggml_compute_params * params, struct ggml_tensor * dst) {
-        GGML_ASSERT(dst->src[0]->type == GGML_TYPE_Q4_0 || dst->src[0]->type == GGML_TYPE_Q4_K ||
+        GGML_ASSERT(dst->src[0]->type == GGML_TYPE_Q4_0 || dst->src[0]->type == GGML_TYPE_Q4_1 ||
+                    dst->src[0]->type == GGML_TYPE_Q4_K ||
                     dst->src[0]->type == GGML_TYPE_Q8_0 || dst->src[0]->type == GGML_TYPE_Q6_K);
 
         const ggml_tensor * src0 = dst->src[0];
@@ -1492,12 +1606,364 @@ class tensor_traits : public ggml::cpu::tensor_traits {
     }
 
 public:
+    static bool kleidiai_moe_slot_complete(ggml_kleidiai_kernels * ks) {
+        return ks &&
+            ks->rhs_info.pack_func_ex   && ks->rhs_info.packed_size_ex &&
+            ks->gemm.run_kernel_ex      && ks->gemm.get_rhs_packed_offset_ex &&
+            ks->gemv.run_kernel_ex      && ks->gemv.get_rhs_packed_offset_ex &&
+            ks->gemm_lhs_info.pack_func_ex && ks->gemv_lhs_info.pack_func_ex &&
+            ks->gemm.get_mr && ks->gemm.get_nr && ks->gemm.get_kr && ks->gemm.get_sr &&
+            ks->gemv.get_mr && ks->gemv.get_nr && ks->gemv.get_kr && ks->gemv.get_sr;
+    }
+
+    static size_t moe_expert_pack_stride(size_t n, size_t k, size_t bl,
+        ggml_kleidiai_kernels ** chain, int slot_total) {
+        const bool allow_fallback = kleidiai_pack_fallback_allowed();
+        size_t cursor = sizeof(kleidiai_weight_header);
+        cursor = align_up(cursor, GGML_KLEIDIAI_PACK_ALIGN);
+        for (int s = 0; s < slot_total; s++) {
+            if (!allow_fallback && s > 0) { break; }
+            if (!chain[s] || !chain[s]->rhs_info.packed_size_ex ||
+                !chain[s]->gemm.get_nr || !chain[s]->gemm.get_kr) { continue; }
+            const size_t nr = chain[s]->gemm.get_nr();
+            const size_t kr = chain[s]->gemm.get_kr();
+            cursor = align_up(cursor, GGML_KLEIDIAI_PACK_ALIGN);
+            cursor += chain[s]->rhs_info.packed_size_ex(n, k, nr, kr, bl);
+        }
+        return align_up(cursor, GGML_KLEIDIAI_PACK_ALIGN);
+    }
+
+    int repack_moe(struct ggml_tensor * tensor, const void * data, size_t data_size) {
+        const bool   is_q4_1  = tensor->type == GGML_TYPE_Q4_1;
+        const bool   is_q4_0  = tensor->type == GGML_TYPE_Q4_0;
+        const size_t bl       = is_q4_1 ? QK4_1 : QK4_0;
+        const size_t n        = tensor->ne[1];
+        const size_t k        = tensor->ne[0];
+        const size_t E        = (size_t)tensor->ne[2];
+
+        std::array<ggml_kleidiai_kernels *, GGML_KLEIDIAI_MAX_KERNEL_SLOTS> kernel_chain;
+        const int slot_total = is_q4_1 ? kleidiai_collect_q4_1_chain(kernel_chain)
+                                       : kleidiai_collect_q4_chain(kernel_chain);
+        if (slot_total == 0) {
+            memcpy(tensor->data, data, data_size);
+            return 0;
+        }
+
+        const bool   allow_fallback = kleidiai_pack_fallback_allowed();
+        const size_t stride = moe_expert_pack_stride(n, k, bl, kernel_chain.data(), slot_total);
+
+        for (int slot = 0; slot < slot_total; ++slot) {
+            if (!allow_fallback && slot > 0) { break; }
+            if (!kleidiai_moe_slot_complete(kernel_chain[slot])) {
+                memcpy(tensor->data, data, data_size);
+                return 0;
+            }
+        }
+
+        // Q4_1 pack params and per-expert nibble buffers
+        struct kai_rhs_pack_qs4cxs1s0_param      q40_params{ 1, 8 };
+        struct kai_rhs_pack_nxk_qai4c32p_params  q41_params{};
+        const size_t nibble_bytes = k / 2;
+        const size_t k_blocks     = k / bl;
+        std::vector<uint8_t> qdata;
+        std::vector<float>   scales;
+        std::vector<float>   zeros;
+        if (is_q4_1) {
+            q41_params.lhs_zero_point = 1;
+            q41_params.rhs_zero_point = 8;
+            qdata .assign(n * nibble_bytes, 0);
+            scales.resize(n * k_blocks);
+            zeros .resize(n * k_blocks);
+        }
+
+        uint8_t * dst_base = static_cast<uint8_t *>(tensor->data);
+
+        for (size_t e = 0; e < E; ++e) {
+            const uint8_t * src_e = static_cast<const uint8_t *>(data) + e * tensor->nb[2];
+            uint8_t       * dst_e = dst_base + e * stride;
+
+            // Q4_1: de-interleave nibbles and extract scales/zeros for this expert
+            if (is_q4_1) {
+                for (size_t row = 0; row < n; ++row) {
+                    const auto * blks = reinterpret_cast<const block_q4_1 *>(src_e + row * tensor->nb[1]);
+                    for (size_t b = 0; b < k_blocks; ++b) {
+                        const block_q4_1 & blk = blks[b];
+                        scales[row * k_blocks + b] = GGML_FP16_TO_FP32(blk.d);
+                        zeros [row * k_blocks + b] = GGML_FP16_TO_FP32(blk.m) + 8.0f * GGML_FP16_TO_FP32(blk.d);
+                        q41_deinterleave_block_neon(
+                            qdata.data() + row * nibble_bytes + b * (QK4_1 / 2),
+                            blk.qs);
+                    }
+                }
+            }
+
+            kleidiai_weight_header * hdr = reinterpret_cast<kleidiai_weight_header *>(dst_e);
+            hdr->magic      = GGML_KLEIDIAI_PACK_MAGIC;
+            hdr->version    = GGML_KLEIDIAI_PACK_VERSION;
+            hdr->slot_count = 0;
+            size_t cursor   = sizeof(kleidiai_weight_header);
+            cursor = align_up(cursor, GGML_KLEIDIAI_PACK_ALIGN);
+
+            for (int slot = 0; slot < slot_total; ++slot) {
+                if (!allow_fallback && slot > 0) { break; }
+                ggml_kleidiai_kernels * kernels = kernel_chain[slot];
+                if (!kernels || !kernels->rhs_info.pack_func_ex) { continue; }
+
+                const size_t nr          = kernels->gemm.get_nr();
+                const size_t kr          = kernels->gemm.get_kr();
+                const size_t sr          = kernels->gemm.get_sr();
+                const size_t packed_size = kernels->rhs_info.packed_size_ex(n, k, nr, kr, bl);
+                const size_t aligned_cur = align_up(cursor, GGML_KLEIDIAI_PACK_ALIGN);
+                uint8_t * dst_ptr        = dst_e + aligned_cur;
+
+                if (is_q4_1) {
+                    kernels->rhs_info.pack_func_ex(
+                        1, n, k, nr, kr, sr, bl, 0,
+                        qdata.data(), zeros.data(), scales.data(),
+                        dst_ptr, 0, &q41_params);
+                } else if (is_q4_0) {
+                    kernels->rhs_info.pack_func_ex(
+                        1, n, k, nr, kr, sr, bl, 0,
+                        src_e, nullptr, nullptr,
+                        dst_ptr, 0, &q40_params);
+                }
+
+                hdr->offsets[hdr->slot_count] = static_cast<uint64_t>(aligned_cur);
+                hdr->sizes  [hdr->slot_count] = static_cast<uint64_t>(packed_size);
+                ++hdr->slot_count;
+                cursor = aligned_cur + packed_size;
+            }
+        }
+
+        GGML_UNUSED(data_size);
+        return 0;
+    }
+
+    bool compute_forward_mul_mat_id(struct ggml_compute_params * params, struct ggml_tensor * dst) {
+        GGML_ASSERT(dst->op == GGML_OP_MUL_MAT_ID);
+        const ggml_tensor * src0 = dst->src[0];
+        const ggml_tensor * src1 = dst->src[1];
+        const ggml_tensor * ids  = dst->src[2];
+
+        GGML_ASSERT((src0->type == GGML_TYPE_Q4_1 || src0->type == GGML_TYPE_Q4_0) &&
+                    src0->ne[2] > 1 && src0->ne[3] == 1);
+
+        std::array<ggml_kleidiai_kernels*, GGML_KLEIDIAI_MAX_KERNEL_SLOTS> kernel_chain;
+        const int slot_total = (src0->type == GGML_TYPE_Q4_1) ?
+            kleidiai_collect_q4_1_chain(kernel_chain) :
+            kleidiai_collect_q4_chain(kernel_chain);
+        if (slot_total == 0) return false;
+
+        GGML_TENSOR_BINARY_OP_LOCALS
+
+        const bool is_q4_1 = src0->type == GGML_TYPE_Q4_1;
+        const int64_t K    = ne00;
+        const int64_t N    = ne01;
+        const int64_t n_as = src0->ne[2];
+        const int ith = params->ith;
+        const int nth = params->nth > 0 ? params->nth : 1;
+        const int sme_cap = ctx.sme_thread_cap > 0 ? std::min(ctx.sme_thread_cap, nth) : 0;
+
+        const size_t expert_stride =
+            moe_expert_pack_stride((size_t)N, (size_t)K, is_q4_1 ? QK4_1 : QK4_0, kernel_chain.data(), slot_total);
+        {
+            const kleidiai_weight_header * hdr0 =
+                reinterpret_cast<const kleidiai_weight_header *>(src0->data);
+            if (!kleidiai_is_weight_header_valid(hdr0)) return false;
+        }
+
+        // Assign threads to slots (mirrors compute_forward_qx thread_begin/thread_end scheme)
+        struct moe_slot_range { int slot_index; int thread_begin; int thread_end; };
+        moe_slot_range slot_ranges[GGML_KLEIDIAI_MAX_KERNEL_SLOTS];
+        int slot_range_count = 0;
+        {
+            int sme_slot = -1;
+            bool has_non_sme = false;
+            for (int s = 0; s < slot_total; ++s) {
+                if (!kernel_chain[s]) continue;
+                if (is_sme_family(kernel_chain[s]->required_cpu)) {
+                    if (sme_slot < 0) sme_slot = s;
+                } else {
+                    has_non_sme = true;
+                }
+            }
+            int thread_cursor = 0;
+            if (sme_slot >= 0) {
+                // Only cap SME threads when non-SME fallback exists and sme_cap is set
+                int sme_threads = (has_non_sme && sme_cap > 0) ? std::min(sme_cap, nth) : nth;
+                slot_ranges[slot_range_count++] = { sme_slot, 0, sme_threads };
+                thread_cursor = sme_threads;
+            }
+            for (int s = 0; s < slot_total && thread_cursor < nth; ++s) {
+                if (!kernel_chain[s] || is_sme_family(kernel_chain[s]->required_cpu)) continue;
+                slot_ranges[slot_range_count++] = { s, thread_cursor, nth };
+                thread_cursor = nth;
+            }
+        }
+        int local_slot = -1;
+        for (int i = 0; i < slot_range_count; ++i) {
+            if (ith >= slot_ranges[i].thread_begin && ith < slot_ranges[i].thread_end) {
+                local_slot = slot_ranges[i].slot_index;
+                break;
+            }
+        }
+        if (local_slot < 0 || !kernel_chain[local_slot] || !kernel_chain[local_slot]->gemm.get_mr)
+            return false;
+        ggml_kleidiai_kernels * kernels = kernel_chain[local_slot];
+
+        const kleidiai_block_args blk    = kleidiai_get_block_args(kernels->rhs_type);
+        const mmid_scratch_layout layout = mmid_get_scratch(dst, kernels);
+
+        uint8_t * wdata = reinterpret_cast<uint8_t*>(
+            align_up(reinterpret_cast<uintptr_t>(params->wdata), GGML_KLEIDIAI_PACK_ALIGN));
+        const size_t group_size = mmid_group_size(dst);
+        int64_t  * starts        = reinterpret_cast<int64_t*>(wdata);
+        mmid_row * rows          = reinterpret_cast<mmid_row*>(starts + n_as + 1);
+        const size_t ae_off = align_up(
+            (n_as + 1) * sizeof(int64_t) + (size_t)ggml_nelements(ids) * sizeof(mmid_row),
+            alignof(int32_t));
+        int32_t * n_active_ptr   = reinterpret_cast<int32_t*>(wdata + ae_off);
+        int32_t * active_experts = n_active_ptr + 1;
+        const size_t bidir_off = align_up(
+            ae_off + (1 + n_as) * sizeof(int32_t), sizeof(uint64_t));
+        std::atomic<uint64_t> * bidir =
+            reinterpret_cast<std::atomic<uint64_t>*>(wdata + bidir_off);
+
+        if (ith == 0) {
+            auto expert_of = [&](int64_t i1, int64_t i2) {
+                return *reinterpret_cast<const int32_t*>(
+                    static_cast<const char*>(ids->data) + i2 * ids->nb[1] + i1 * ids->nb[0]);
+            };
+            std::fill(starts, starts + n_as + 1, (int64_t)0);
+            for (int64_t i2 = 0; i2 < ids->ne[1]; ++i2)
+                for (int64_t i1 = 0; i1 < ids->ne[0]; ++i1) {
+                    const int32_t e = expert_of(i1, i2);
+                    GGML_ASSERT(e == -1 || (e >= 0 && e < (int32_t)n_as));
+                    if (e == -1)
+                        memset(static_cast<char*>(dst->data) + i1 * nb1 + i2 * nb2,
+                               0, (size_t)ne0 * sizeof(float));
+                    else
+                        ++starts[e + 1];
+                }
+            for (int64_t i = 0; i < n_as; ++i) starts[i + 1] += starts[i];
+            for (int64_t i2 = 0; i2 < ids->ne[1]; ++i2)
+                for (int64_t i1 = 0; i1 < ids->ne[0]; ++i1) {
+                    const int32_t e = expert_of(i1, i2);
+                    if (e != -1) rows[starts[e]++] = { (int32_t)i1, (int32_t)i2 };
+                }
+            for (int64_t i = n_as; i > 0; --i) starts[i] = starts[i - 1];
+            starts[0] = 0;
+
+            int32_t n_active = 0;
+            for (int64_t e = 0; e < n_as; ++e)
+                if (starts[e + 1] - starts[e] > 0)
+                    active_experts[n_active++] = (int32_t)e;
+            for (int32_t i = 1; i < n_active; ++i) {
+                const int32_t key = active_experts[i];
+                int32_t j = i - 1;
+                while (j >= 0 && (starts[active_experts[j]+1]-starts[active_experts[j]]) <
+                                  (starts[key+1]-starts[key])) {
+                    active_experts[j+1] = active_experts[j]; --j;
+                }
+                active_experts[j+1] = key;
+            }
+            *n_active_ptr = n_active;
+            new (bidir) std::atomic<uint64_t>(0);
+        }
+        ggml_barrier(params->threadpool);
+
+        const int32_t n_active = *n_active_ptr;
+        if (n_active == 0) return true;
+
+        size_t max_scratch = layout.size;
+        for (int s = 0; s < slot_total; ++s) {
+            if (!kernel_chain[s] || !kernel_chain[s]->gemm.get_mr) continue;
+            max_scratch = std::max(max_scratch, mmid_get_scratch(dst, kernel_chain[s]).size);
+        }
+        uint8_t * my_scratch = wdata + group_size + max_scratch * (size_t)ith;
+        float   * gathered   = reinterpret_cast<float*>(my_scratch);
+        uint8_t * packed     = my_scratch + layout.packed;
+        float   * output     = reinterpret_cast<float*>(my_scratch + layout.output);
+
+        auto claim_expert = [&]() -> int {
+            uint64_t old;
+            do {
+                old = bidir->load(std::memory_order_relaxed);
+                if ((int32_t)(uint32_t)old >= n_active) return -1;
+            } while (!bidir->compare_exchange_weak(old, old + 1,
+                      std::memory_order_acquire, std::memory_order_relaxed));
+            return (int)(uint32_t)old;
+        };
+
+        for (;;) {
+            const int ae = claim_expert();
+            if (ae < 0) break;
+
+            const int64_t expert      = active_experts[ae];
+            const size_t  count       = (size_t)(starts[expert + 1] - starts[expert]);
+            const mmid_row * expert_rows = rows + starts[expert];
+
+            const uint8_t * expert_base = static_cast<const uint8_t*>(src0->data) +
+                                          (size_t)expert * expert_stride;
+            const kleidiai_weight_header * hdr =
+                reinterpret_cast<const kleidiai_weight_header*>(expert_base);
+            if (!kleidiai_is_weight_header_valid(hdr) || local_slot >= (int)hdr->slot_count)
+                continue;
+            const uint8_t * matrix = kleidiai_weight_slot_ptr(hdr, local_slot);
+            if (!matrix) continue;
+
+            const bool is_gemv_e = (count == 1);
+            const kernel_info      & kinfo = is_gemv_e ? kernels->gemv : kernels->gemm;
+            const lhs_packing_info & linfo = is_gemv_e ? kernels->gemv_lhs_info
+                                                       : kernels->gemm_lhs_info;
+            if (!kinfo.run_kernel_ex || !linfo.pack_func_ex) continue;
+            const size_t mr_e = kinfo.get_mr();
+            const size_t kr_e = kinfo.get_kr();
+            const size_t sr_e = kinfo.get_sr();
+
+            for (size_t first = 0; first < count; first += layout.rows) {
+                const size_t m = std::min(layout.rows, count - first);
+                for (size_t r = 0; r < m; r += mr_e) {
+                    const size_t take = std::min(mr_e, m - r);
+                    for (size_t i = 0; i < take; ++i) {
+                        const mmid_row & row = expert_rows[first + r + i];
+                        memcpy(gathered + i * (size_t)K,
+                               static_cast<const char*>(src1->data) +
+                               (row.i1 % ne11) * nb11 + row.i2 * nb12,
+                               (size_t)K * sizeof(float));
+                    }
+                    linfo.pack_func_ex(take, (size_t)K, blk.lhs_bl, mr_e, kr_e, sr_e, 0,
+                                       gathered, (size_t)K * sizeof(float),
+                                       packed + linfo.get_packed_offset_ex(
+                                           r, (size_t)K, blk.lhs_bl, mr_e, kr_e, sr_e));
+                }
+                kinfo.run_kernel_ex(m, (size_t)N, (size_t)K, blk.rhs_bl,
+                                    packed, matrix,
+                                    output, (size_t)N * sizeof(float), sizeof(float),
+                                    -FLT_MAX, FLT_MAX);
+                for (size_t i = 0; i < m; ++i) {
+                    const mmid_row & row = expert_rows[first + i];
+                    memcpy(static_cast<char*>(dst->data) + row.i1 * nb1 + row.i2 * nb2,
+                           output + i * (size_t)N, (size_t)N * sizeof(float));
+                }
+            }
+        }
+        return true;
+    }
+
     int repack(struct ggml_tensor * tensor, const void * data, size_t data_size) {
-        GGML_ASSERT(tensor->type == GGML_TYPE_Q4_0 || tensor->type == GGML_TYPE_Q4_K ||
+        GGML_ASSERT(tensor->type == GGML_TYPE_Q4_0 || tensor->type == GGML_TYPE_Q4_1 ||
+                    tensor->type == GGML_TYPE_Q4_K ||
                     tensor->type == GGML_TYPE_Q8_0 || tensor->type == GGML_TYPE_Q6_K ||
                     tensor->type == GGML_TYPE_F32);
         const size_t n = tensor->ne[1];
         const size_t k = tensor->ne[0];
+
+        // 3D MoE expert bank
+        if (tensor->ne[2] > 1 && tensor->ne[3] == 1) {
+            if (tensor->type == GGML_TYPE_Q4_0 || tensor->type == GGML_TYPE_Q4_1)
+                return repack_moe(tensor, data, data_size);
+        }
 
         kleidiai_weight_header * header = kleidiai_weight_header_from_ptr(tensor->data);
         if (!header) {
@@ -1513,14 +1979,43 @@ public:
         cursor = align_up(cursor, GGML_KLEIDIAI_PACK_ALIGN);
 
         std::array<ggml_kleidiai_kernels *, GGML_KLEIDIAI_MAX_KERNEL_SLOTS> kernel_chain;
-        const bool want_q4k = tensor->type == GGML_TYPE_Q4_K;
-        const bool want_q8 = tensor->type == GGML_TYPE_Q8_0 || tensor->type == GGML_TYPE_Q6_K;
-        const bool want_f32 = tensor->type == GGML_TYPE_F32;
-        const int slot_total = want_f32 ? kleidiai_collect_f32_chain(kernel_chain)
-                                        : want_q8 ? kleidiai_collect_q8_chain(kernel_chain)
-                                        : want_q4k ? kleidiai_collect_q4k_chain(kernel_chain)
-                                                   : kleidiai_collect_q4_chain(kernel_chain);
+        const bool want_q4_1 = tensor->type == GGML_TYPE_Q4_1;
+        const bool want_q4k  = tensor->type == GGML_TYPE_Q4_K;
+        const bool want_q8   = tensor->type == GGML_TYPE_Q8_0 || tensor->type == GGML_TYPE_Q6_K;
+        const bool want_f32  = tensor->type == GGML_TYPE_F32;
+        const int slot_total = want_f32  ? kleidiai_collect_f32_chain(kernel_chain)
+                             : want_q8   ? kleidiai_collect_q8_chain(kernel_chain)
+                             : want_q4k  ? kleidiai_collect_q4k_chain(kernel_chain)
+                             : want_q4_1 ? kleidiai_collect_q4_1_chain(kernel_chain)
+                                         : kleidiai_collect_q4_chain(kernel_chain);
         const bool allow_fallback = kleidiai_pack_fallback_allowed();
+
+        // Q4_1: pre-convert block_q4_1 rows to adjacent-nibble format with NEON helper.
+        const size_t q41_nibble_bytes = k / 2;
+        const size_t q41_k_blocks     = k / QK4_1;
+        std::vector<uint8_t> q41_qdata;
+        std::vector<float>   q41_scales;
+        std::vector<float>   q41_zeros;
+        struct kai_rhs_pack_nxk_qai4c32p_params q41_params{};
+        if (want_q4_1 && slot_total > 0) {
+            q41_qdata .assign(n * q41_nibble_bytes, 0);
+            q41_scales.resize(n * q41_k_blocks);
+            q41_zeros .resize(n * q41_k_blocks);
+            q41_params.lhs_zero_point = 1;
+            q41_params.rhs_zero_point = 8;
+            for (size_t row = 0; row < n; ++row) {
+                const auto * blks = reinterpret_cast<const block_q4_1 *>(
+                    static_cast<const uint8_t *>(data) + row * tensor->nb[1]);
+                for (size_t b = 0; b < q41_k_blocks; ++b) {
+                    const block_q4_1 & blk = blks[b];
+                    q41_scales[row * q41_k_blocks + b] = GGML_FP16_TO_FP32(blk.d);
+                    q41_zeros [row * q41_k_blocks + b] = GGML_FP16_TO_FP32(blk.m) + 8.0f * GGML_FP16_TO_FP32(blk.d);
+                    q41_deinterleave_block_neon(
+                        q41_qdata.data() + row * q41_nibble_bytes + b * (QK4_1 / 2),
+                        blk.qs);
+                }
+            }
+        }
 
         std::vector<int8_t> qdata;
         std::vector<float>  scales;
@@ -1625,6 +2120,7 @@ public:
             }
             const size_t block_len = rhs_type == GGML_TYPE_Q8_0 ? QK8_0 :
                                      rhs_type == GGML_TYPE_Q4_0 ? QK4_0 :
+                                     rhs_type == GGML_TYPE_Q4_1 ? QK4_1 :
                                      rhs_type == GGML_TYPE_Q4_K ? GGML_KLEIDIAI_Q4_K_BL :
                                      rhs_type == GGML_TYPE_F32 ? 0 : SIZE_MAX;
             if (block_len == SIZE_MAX) {
@@ -1643,6 +2139,10 @@ public:
                 rhs_info->pack_func_ex(1, n, k, nr, kr, sr, QK4_0, 0,
                                        static_cast<const uint8_t *>(data), nullptr, nullptr,
                                        dst_ptr, 0, &params);
+            } else if (rhs_type == GGML_TYPE_Q4_1) {
+                rhs_info->pack_func_ex(1, n, k, nr, kr, sr, QK4_1, 0,
+                                       q41_qdata.data(), q41_zeros.data(), q41_scales.data(),
+                                       dst_ptr, 0, &q41_params);
             } else if (rhs_type == GGML_TYPE_Q4_K) {
                 rhs_info->pack_func_ex(1, n, k, nr, kr, sr, GGML_KLEIDIAI_Q4_K_BL, tensor->nb[1],
                                        data, nullptr, nullptr, dst_ptr, 0, nullptr);
@@ -1662,7 +2162,7 @@ public:
             }
 
             header->offsets[header->slot_count] = aligned_cursor;
-            header->sizes[header->slot_count]   = packed_size;
+            header->sizes  [header->slot_count] = packed_size;
             ++header->slot_count;
 
             cursor = aligned_cursor + packed_size;
@@ -1730,10 +2230,32 @@ static size_t ggml_backend_cpu_kleidiai_buffer_type_get_alignment(ggml_backend_b
 static size_t ggml_backend_cpu_kleidiai_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor) {
     GGML_UNUSED(buft);
 
-    if (tensor->type != GGML_TYPE_Q4_0 && tensor->type != GGML_TYPE_Q4_K &&
+    if (tensor->type != GGML_TYPE_Q4_0 && tensor->type != GGML_TYPE_Q4_1 &&
+        tensor->type != GGML_TYPE_Q4_K &&
         tensor->type != GGML_TYPE_Q8_0 && tensor->type != GGML_TYPE_Q6_K &&
         tensor->type != GGML_TYPE_F32) {
         return ggml_nbytes(tensor);
+    }
+
+    // MoE expert banks (3D tensors): allocate per-expert packed storage
+    if ((tensor->type == GGML_TYPE_Q4_0 || tensor->type == GGML_TYPE_Q4_1) &&
+        tensor->ne[2] > 1 && tensor->ne[3] == 1) {
+        const size_t E = (size_t)tensor->ne[2];
+        const size_t N = (size_t)tensor->ne[1];
+        const size_t K = (size_t)tensor->ne[0];
+        const size_t raw_size = (size_t)ggml_nbytes(tensor);
+        std::array<ggml_kleidiai_kernels *, GGML_KLEIDIAI_MAX_KERNEL_SLOTS> chain;
+        const int slot_total = (tensor->type == GGML_TYPE_Q4_1)
+            ? kleidiai_collect_q4_1_chain(chain)
+            : kleidiai_collect_q4_chain(chain);
+        if (slot_total == 0) {
+            return raw_size;
+        }
+        const size_t bl    = (tensor->type == GGML_TYPE_Q4_1) ? QK4_1 : QK4_0;
+        const size_t stride = ggml::cpu::kleidiai::tensor_traits::moe_expert_pack_stride(N, K, bl, chain.data(), slot_total);
+        const size_t total  = E * stride;
+        const size_t alloc  = std::max(total, raw_size);
+        return alloc;
     }
 
     const size_t n = tensor->ne[1];
@@ -1743,13 +2265,15 @@ static size_t ggml_backend_cpu_kleidiai_buffer_type_get_alloc_size(ggml_backend_
     cursor = align_up(cursor, GGML_KLEIDIAI_PACK_ALIGN);
 
     std::array<ggml_kleidiai_kernels *, GGML_KLEIDIAI_MAX_KERNEL_SLOTS> kernel_chain;
-    const bool want_q4k = tensor->type == GGML_TYPE_Q4_K;
-    const bool want_q8 = tensor->type == GGML_TYPE_Q8_0 || tensor->type == GGML_TYPE_Q6_K;
-    const bool want_f32 = tensor->type == GGML_TYPE_F32;
-    const int slot_total = want_f32 ? kleidiai_collect_f32_chain(kernel_chain)
-                                    : want_q8 ? kleidiai_collect_q8_chain(kernel_chain)
-                                    : want_q4k ? kleidiai_collect_q4k_chain(kernel_chain)
-                                               : kleidiai_collect_q4_chain(kernel_chain);
+    const bool want_q4_1 = tensor->type == GGML_TYPE_Q4_1;
+    const bool want_q4k  = tensor->type == GGML_TYPE_Q4_K;
+    const bool want_q8   = tensor->type == GGML_TYPE_Q8_0 || tensor->type == GGML_TYPE_Q6_K;
+    const bool want_f32  = tensor->type == GGML_TYPE_F32;
+    const int slot_total = want_f32  ? kleidiai_collect_f32_chain(kernel_chain)
+                         : want_q8   ? kleidiai_collect_q8_chain(kernel_chain)
+                         : want_q4k  ? kleidiai_collect_q4k_chain(kernel_chain)
+                         : want_q4_1 ? kleidiai_collect_q4_1_chain(kernel_chain)
+                                     : kleidiai_collect_q4_chain(kernel_chain);
     const bool allow_fallback = kleidiai_pack_fallback_allowed();
 
     size_t slot_count = 0;
@@ -1769,6 +2293,7 @@ static size_t ggml_backend_cpu_kleidiai_buffer_type_get_alloc_size(ggml_backend_
 
         const ggml_type rhs_type = kernels->rhs_type;
         const size_t block_len = rhs_type == GGML_TYPE_Q4_0 ? QK4_0 :
+                                 rhs_type == GGML_TYPE_Q4_1 ? QK4_1 :
                                  rhs_type == GGML_TYPE_Q4_K ? GGML_KLEIDIAI_Q4_K_BL :
                                  rhs_type == GGML_TYPE_Q8_0 ? QK8_0 :
                                  rhs_type == GGML_TYPE_F32 ? 0 : SIZE_MAX;
@@ -1791,7 +2316,18 @@ static size_t ggml_backend_cpu_kleidiai_buffer_type_get_alloc_size(ggml_backend_
 namespace ggml::cpu::kleidiai {
 class extra_buffer_type : ggml::cpu::extra_buffer_type {
     bool supports_op(ggml_backend_dev_t, const struct ggml_tensor * op) override {
-        // GET_ROWS needs the original weights in a native buffer.
+        // MUL_MAT_ID: MoE expert bank (3D Q4_0 or Q4_1)
+        if (op->op == GGML_OP_MUL_MAT_ID) {
+            const ggml_tensor * src0 = op->src[0];
+            if (!src0 || !src0->buffer || src0->buffer->buft->context != this) return false;
+            if ((src0->type != GGML_TYPE_Q4_0 && src0->type != GGML_TYPE_Q4_1) ||
+                src0->ne[2] <= 1 || src0->ne[3] != 1) return false;
+            if (src0->type == GGML_TYPE_Q4_0 && ctx.kernels_q4   == nullptr) return false;
+            if (src0->type == GGML_TYPE_Q4_1 && ctx.kernels_q4_1 == nullptr) return false;
+            if (!op->src[1] || !op->src[2]) return false;
+            return op->src[1]->type == GGML_TYPE_F32 && op->src[2]->type == GGML_TYPE_I32;
+        }
+
         if (op->op != GGML_OP_MUL_MAT) {
             return false;
         }
@@ -1804,11 +2340,15 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
             op->src[0]->buffer->buft->context == this &&
             slot_total > 0;
 
-        if ((op->src[0]->type == GGML_TYPE_Q4_0 || op->src[0]->type == GGML_TYPE_Q4_K ||
+        if ((op->src[0]->type == GGML_TYPE_Q4_0 || op->src[0]->type == GGML_TYPE_Q4_1 ||
+             op->src[0]->type == GGML_TYPE_Q4_K ||
              op->src[0]->type == GGML_TYPE_Q8_0 || op->src[0]->type == GGML_TYPE_Q6_K ||
              op->src[0]->type == GGML_TYPE_F32) &&
             src0_is_kleidiai) {
             if (op->src[0]->type == GGML_TYPE_Q4_0 && ctx.kernels_q4 == nullptr) {
+                return false;
+            }
+            if (op->src[0]->type == GGML_TYPE_Q4_1 && ctx.kernels_q4_1 == nullptr) {
                 return false;
             }
             if (op->src[0]->type == GGML_TYPE_Q8_0 && ctx.kernels_q8 == nullptr) {
@@ -1836,8 +2376,8 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
                        (op->src[1]->ne[1] == 1 || op->src[1]->nb[1] == op->src[1]->ne[0] * sizeof(float));
             }
 
-            if (op->src[0]->type == GGML_TYPE_Q4_0 || op->src[0]->type == GGML_TYPE_Q8_0 ||
-                op->src[0]->type == GGML_TYPE_Q6_K) {
+            if (op->src[0]->type == GGML_TYPE_Q4_0 || op->src[0]->type == GGML_TYPE_Q4_1 ||
+                op->src[0]->type == GGML_TYPE_Q8_0 || op->src[0]->type == GGML_TYPE_Q6_K) {
                 if (op->src[1]->type == GGML_TYPE_F32 &&
                     ggml_ne(op->src[1], 3) == 1) {
                     return true;
@@ -1856,22 +2396,29 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
     }
 
     ggml::cpu::tensor_traits * get_tensor_traits(const struct ggml_tensor * op) override {
+        if (op->op == GGML_OP_MUL_MAT_ID) {
+            if (op->src[0]->buffer && op->src[0]->buffer->buft->context == this) {
+                return (ggml::cpu::tensor_traits *) op->src[0]->extra;
+            }
+            return nullptr;
+        }
         if (op->op == GGML_OP_MUL_MAT) {
             if (op->src[0]->buffer && op->src[0]->buffer->buft->context == this) {
                 return (ggml::cpu::tensor_traits *) op->src[0]->extra;
             } else {
-                // KleidiAI only has kernels for Q4_0, Q4_K, Q8_0 and Q6_K. For a quantized weight of any
+                // KleidiAI only has kernels for Q4_0, Q4_1, Q4_K, Q8_0 and Q6_K. For a quantized weight of any
                 // other type (K-quants, IQ) it declines the op and returns nullptr below, so
                 // KleidiAI does not accelerate it. Another CPU backend may still take the op,
                 // and this can run during graph planning, so the message says what KleidiAI
                 // did rather than what ends up executing. Warn once per process.
                 if (ggml_is_quantized(op->src[0]->type) &&
-                    op->src[0]->type != GGML_TYPE_Q4_0 && op->src[0]->type != GGML_TYPE_Q4_K &&
+                    op->src[0]->type != GGML_TYPE_Q4_0 && op->src[0]->type != GGML_TYPE_Q4_1 &&
+                    op->src[0]->type != GGML_TYPE_Q4_K &&
                     op->src[0]->type != GGML_TYPE_Q8_0 && op->src[0]->type != GGML_TYPE_Q6_K) {
                     static std::atomic<bool> warned(false);
                     if (!warned.exchange(true)) {
                         GGML_LOG_WARN("kleidiai: no kernel for tensor type %s, not accelerated by KleidiAI "
-                                      "(kernels available for Q4_0, Q4_K, Q8_0 and Q6_K)\n",
+                                      "(kernels available for Q4_0, Q4_1, Q4_K, Q8_0 and Q6_K)\n",
                                       ggml_type_name(op->src[0]->type));
                     }
                 }
