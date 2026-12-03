@@ -15083,14 +15083,18 @@ static void ggml_cl_quiesce_omp_threads(ggml_backend_opencl_context * backend_ct
 // Opt out with GGML_OPENCL_PIN_DRIVER_CORES=0.
 #ifdef __linux__
 
-// Every core that is not a little core, judged by the scheduler's own capacity metric.
+// Every core that is not a slow core, judged by the scheduler's own capacity metric.
 //
 // Clock alone cannot answer this: an Adreno 642L's A55s run at 75% of its A78s' clock and are
 // still less than half the core, while an Adreno 840's slower cluster is the SAME core at 79%
-// of the clock and is not little at all. cpu_capacity encodes the microarchitecture, so the
-// two separate cleanly -- little clusters land at 0.26-0.39 of the maximum (642L 397/1024,
-// Adreno 740 266/1024) and merely-slower-clocked ones at 0.57-0.74 (Adreno 850 586/1024,
-// Adreno 840 762/1024). Anything at or above half the maximum is left in.
+// of the clock and is not little at all. cpu_capacity encodes the microarchitecture: little
+// clusters land at 0.26-0.39 of the maximum (642L 397/1024, Adreno 740 280/1024), the 740's
+// A715s at 0.83 and the 840's slower cluster at 0.74. The Adreno 850's two non-prime clusters
+// (600 and 647/1024, 0.59-0.63) are slow cores for this purpose: with the dispatch thread and
+// the driver's threads free to run there, qwen4-4B decodes 15.5 t/s; held on the two prime
+// cores, 26.5 (+70%). A mask that still offers a mid cluster gets most of it back only if the
+// scheduler happens to pick the prime cores (3-7: 18.4). Anything at or above two thirds of
+// the maximum is left in, which keeps the 840 (where pinning lost 2.6%) and the 740 as they were.
 //
 // Pinning a part that has no little cores only takes cores away: keying this on the clock tier
 // instead cost the Adreno 840 2.6% of decode for nothing.
@@ -15129,7 +15133,7 @@ static bool ggml_cl_fast_cores(cpu_set_t * set) {
         }
 
         for (int i = 0; i < n; i++) {
-            if (2*cap[i] >= biggest) {
+            if (3*cap[i] >= 2*biggest) {
                 CPU_SET(i, &res.set);
             }
         }
