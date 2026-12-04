@@ -14944,6 +14944,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // single-token decode at GQA 2 and 16 (gemma-4 MTP drafter, gemma-4-12b global layers)
+    for (int hs : { 256, 512, }) {
+        for (int nr2 : { 2, 16, }) {
+            for (int kv : { 256, 1024, 4096, }) {
+                test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {nr2, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+                test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {nr2, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+            }
+        }
+    }
+
     for (int hsk : { 40, 64, 72, 80, 96, 128, 192, 256, 320, 512, 576 }) {
         for (int hsv : { 40, 64, 72, 80, 96, 128, 192, 256, 512 }) {
             if (hsk != 96 && hsk != 192 && hsk != 320 && hsk != 576 && hsk != hsv) continue;
