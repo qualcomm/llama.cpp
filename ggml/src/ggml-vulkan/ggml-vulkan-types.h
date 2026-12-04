@@ -826,6 +826,9 @@ struct vk_device_struct {
     uint32_t coopmat_int_m;
     uint32_t coopmat_int_n;
     uint32_t coopmat_int_k;
+    // Adreno: int8 and fp32 cooperative matrices without the f16 x f16 -> f32 shape the float paths need
+    bool coopmat_int_only {};
+    bool coopmat_f32_64x32x8 {};
 
     bool coopmat2;
     bool coopmat2_bf16_support {};
