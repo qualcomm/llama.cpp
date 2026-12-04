@@ -2006,18 +2006,26 @@ static bool ggml_vk_matmul_cm1_int_shmem_support(const vk_device& device, const 
     const uint32_t BN         = warptile[2];
 
     const uint32_t BK      = 32;
-    const uint32_t BK_STEP = mul_mat_id ? 2u : 4u;
-    const uint32_t QPITCH  = BK_STEP * (BK / 4u) + 4u;
+    const bool     adreno  = device->architecture == QUALCOMM_ADRENO;
+    // the Adreno build uses one k step per load (see mul_mmq_cm1.comp)
+    const bool     x2      = adreno && device->coopmat_int_only;
+    const uint32_t BK_STEP = adreno ? 1u : (mul_mat_id ? 2u : 4u);
+    // the Adreno build keeps each k step's tile tightly packed, without the row padding
+    const uint32_t QPITCH  = BK_STEP * (BK / 4u) + (adreno ? 0u : 4u);
     const uint32_t KSCALES = kscales2 ? 2u : 1u;
 
     uint32_t total = 0;
-    total += BM * QPITCH * (uint32_t)sizeof(uint32_t);   // buf_a_qs
+    total += BM * QPITCH * (uint32_t)sizeof(uint32_t) * (adreno && kscales2 ? 2u : 1u); // buf_a_qs (Adreno: two masked copies)
     total += BN * QPITCH * (uint32_t)sizeof(uint32_t);   // buf_b_qs
-    total += has_dm ? (BM * BK_STEP * 2u * (uint32_t)sizeof(float))   // buf_a_dm (vec2)
-                    : (BM * BK_STEP * KSCALES * (uint32_t)sizeof(float)); // buf_a_d
+    if (has_dm && adreno) {
+        total += BM * (BK_STEP + 8u) * (uint32_t)sizeof(float);  // buf_a_d, buf_a_m (BM x 8)
+    } else {
+        total += has_dm ? (BM * BK_STEP * 2u * (uint32_t)sizeof(float))   // buf_a_dm (vec2)
+                        : (BM * BK_STEP * KSCALES * (uint32_t)sizeof(float)); // buf_a_d
+    }
     total += BN * BK_STEP * (uint32_t)sizeof(float);     // buf_b_d
     if (has_dm) {
-        total += BN * BK_STEP * (uint32_t)sizeof(float); // buf_b_s
+        total += BN * (adreno ? 8u : BK_STEP) * (uint32_t)sizeof(float); // buf_b_s
     }
     if (has_kvalues) {
         total += 16u * (uint32_t)sizeof(int8_t);         // cm1_kvalues[16]
@@ -2028,6 +2036,12 @@ static bool ggml_vk_matmul_cm1_int_shmem_support(const vk_device& device, const 
     if (mul_mat_id) {
         total += BN * 2u * (uint32_t)sizeof(uint16_t);   // row_ids[BN] (u16vec2)
     }
+    if (device->architecture == QUALCOMM_ADRENO) {
+        total += 32u * (uint32_t)sizeof(float);          // cm1_zeros[TN]
+        if (x2) {
+            total += 64u * 32u * (uint32_t)sizeof(float); // cm1_out[TM * TN]
+        }
+    }
 
     const bool supported = total <= device->properties.limits.maxComputeSharedMemorySize;
 
@@ -2035,6 +2049,20 @@ static bool ggml_vk_matmul_cm1_int_shmem_support(const vk_device& device, const 
                  "mul_mat_id=" << mul_mat_id << ", src0_type=" << ggml_type_name(src0_type) << ", total=" << total << ", supported=" << supported);
 
     return supported;
+}
+
+// The int8 coopmat MMQ shader knows the accumulator layout of RDNA3/4 and of Adreno. On Adreno each
+// lane holds one row of the result, so the native matrix must be as tall as the subgroup.
+static bool ggml_vk_use_cm1_int(const vk_device& device, uint32_t cm1_sg) {
+    if (!device->coopmat_int_support) {
+        return false;
+    }
+    if (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4) {
+        return true;
+    }
+    // Adreno uses a build of the shader with the shape fixed to 64 x 32 x 32 on a 64-wide subgroup.
+    return device->architecture == QUALCOMM_ADRENO && cm1_sg == 64 && device->coopmat_f32_64x32x8 &&
+           device->coopmat_int_m == 64 && device->coopmat_int_n == 32 && device->coopmat_int_k == 32;
 }
 
 static const std::unordered_map<std::string, uint32_t> rdna1_pipelines = {
@@ -2239,6 +2267,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     std::array<uint32_t, 3> l_wg_denoms, m_wg_denoms, s_wg_denoms,
                             l_mmq_wg_denoms, m_mmq_wg_denoms, s_mmq_wg_denoms,
                             l_mmq_wg_denoms_k, m_mmq_wg_denoms_k, s_mmq_wg_denoms_k,
+                            l_mmq_cm1_wg_denoms, m_mmq_cm1_wg_denoms, s_mmq_cm1_wg_denoms,
                             l_mmq_cm1_wg_denoms_k, m_mmq_cm1_wg_denoms_k, s_mmq_cm1_wg_denoms_k,
                             l_mmqid_wg_denoms, m_mmqid_wg_denoms, s_mmqid_wg_denoms;
 
@@ -2339,6 +2368,20 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         m_warptile_mmq_cm1_int_k = { cm1_bs( 64,  64),  64,  64, 32, std::min(cm1_sg,  64u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
         s_warptile_mmq_cm1_int_k = { cm1_bs( 32,  32),  32,  32, 32, std::min(cm1_sg,  32u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
 
+        if (device->architecture == vk_device_architecture::QUALCOMM_ADRENO) {
+            // The int8 matrices are 64 rows tall with one row per lane: one warp covers 64 x 32.
+            // Tiles one warp tall load A in a single pass per thread, which Adreno needs to run well.
+            l_warptile_mmq_cm1_int = { cm1_bs(128, 128), 128, 128, 32, std::min(cm1_sg, 128u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture };
+            m_warptile_mmq_cm1_int = { cm1_bs( 64, 128),  64, 128, 32, std::min(cm1_sg,  64u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture };
+            s_warptile_mmq_cm1_int = { cm1_bs( 64,  64),  64,  64, 32, std::min(cm1_sg,  64u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture };
+            l_warptile_mmq_cm1_int_k = l_warptile_mmq_cm1_int;
+            m_warptile_mmq_cm1_int_k = m_warptile_mmq_cm1_int;
+            s_warptile_mmq_cm1_int_k = s_warptile_mmq_cm1_int;
+        }
+
+        l_mmq_cm1_wg_denoms = { l_warptile_mmq_cm1_int[1], l_warptile_mmq_cm1_int[2], 1 };
+        m_mmq_cm1_wg_denoms = { m_warptile_mmq_cm1_int[1], m_warptile_mmq_cm1_int[2], 1 };
+        s_mmq_cm1_wg_denoms = { s_warptile_mmq_cm1_int[1], s_warptile_mmq_cm1_int[2], 1 };
         l_mmq_cm1_wg_denoms_k = { l_warptile_mmq_cm1_int_k[1], l_warptile_mmq_cm1_int_k[2], 1 };
         m_mmq_cm1_wg_denoms_k = { m_warptile_mmq_cm1_int_k[1], m_warptile_mmq_cm1_int_k[2], 1 };
         s_mmq_cm1_wg_denoms_k = { s_warptile_mmq_cm1_int_k[1], s_warptile_mmq_cm1_int_k[2], 1 };
@@ -2415,8 +2458,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             }
         }
 
-        const bool use_cm1_int = device->coopmat_int_support &&
-                                 (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4);
+        const bool use_cm1_int = ggml_vk_use_cm1_int(device, cm1_sg);
 
         const bool alchemist_cm = device->coopmat_support && ggml_vk_intel_alchemist(device);
 
@@ -2502,6 +2544,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 device->mul_mat_id_m_int[i] = false;
                 device->mul_mat_id_l_int[i] = false;
             } else if (!int_shmem_support(l_intid, true)) {
+                device->mul_mat_id_l_int[i] = false;
+            }
+
+            if (use_cm1_int && device->coopmat_int_only) {
+                // The X2-90 compiler builds the 64 x 128 tile for every type, but not always the others.
+                device->mul_mat_s_int[i]    = false;
+                device->mul_mat_l_int[i]    = false;
+                device->mul_mat_id_s_int[i] = false;
                 device->mul_mat_id_l_int[i] = false;
             }
         }
@@ -2980,6 +3030,78 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     };
 #endif
 
+#if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+    // int8 cooperative matrix MMQ pipelines (cm1 shader), for both mul_mat and mul_mat_id.
+    auto create_cm1_int_pipelines = [&]() {
+        if (!ggml_vk_use_cm1_int(device, cm1_sg)) {
+            return;
+        }
+        // int8 MMQ helper: per-type cm1 shader, warptile passed as-is (carries DEVICE_ARCH in
+        // spec constant WARP_SIZE_IDX+1), subgroup size pinned to the warptile WARP element, no aligned variant.
+        auto cm1_create_mmq = [&](vk_matmul_pipeline_key key, const std::vector<vk_tile_config>& tc_base,
+                                  const std::string& name, size_t len, const void* data, uint32_t pc_size, uint32_t pc) {
+            // The X2-90 compiler fails to build the two-scale types (q3_K, q6_K, nvfp4); leave them to the scalar path.
+            if (device->coopmat_int_only && (key.type_a == GGML_TYPE_Q3_K || key.type_a == GGML_TYPE_Q6_K || key.type_a == GGML_TYPE_NVFP4)) {
+                return;
+            }
+            spec_fn_t identity = [](const std::vector<uint32_t>& wt, bool) { return wt; };
+            auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id, true);
+            if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc, identity, false, false, 0, false, true);
+        };
+
+        // Adreno loads the fixed-shape build of the int8 MMQ shaders.
+        // Drivers with only int8/fp32 matrices (X2-90) load a build with workarounds for their compiler.
+        const bool cm1_adreno = device->architecture == QUALCOMM_ADRENO;
+        const bool cm1_x2     = cm1_adreno && device->coopmat_int_only;
+#define CM1_MMQ_LEN(name)  (cm1_x2 ? name##_adreno_x2_cm1_len  : cm1_adreno ? name##_adreno_cm1_len  : name##_cm1_len)
+#define CM1_MMQ_DATA(name) (cm1_x2 ? name##_adreno_x2_cm1_data : cm1_adreno ? name##_adreno_cm1_data : name##_cm1_data)
+
+        std::vector<vk_tile_config> tc_mmq_cm1_int = {
+            {s_warptile_mmq_cm1_int, s_mmq_cm1_wg_denoms, s_align},
+            {m_warptile_mmq_cm1_int, m_mmq_cm1_wg_denoms, m_align},
+            {l_warptile_mmq_cm1_int, l_mmq_cm1_wg_denoms, l_align},
+        };
+        std::vector<vk_tile_config> tc_mmq_cm1_int_k = {
+            {s_warptile_mmq_cm1_int_k, s_mmq_cm1_wg_denoms_k, s_align},
+            {m_warptile_mmq_cm1_int_k, m_mmq_cm1_wg_denoms_k, m_align},
+            {l_warptile_mmq_cm1_int_k, l_mmq_cm1_wg_denoms_k, l_align},
+        };
+
+        // Some quants are not performant on RDNA4, those fall back to FP16 matmul
+        const bool rdna4 = device->architecture == AMD_RDNA4;
+
+        cm1_create_mmq({GGML_TYPE_Q4_0,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q4_0_q8_1",   CM1_MMQ_LEN(matmul_q4_0_q8_1),   CM1_MMQ_DATA(matmul_q4_0_q8_1),   sizeof(vk_mat_mat_push_constants), 3);
+        if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q4_1, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q4_1_q8_1",   CM1_MMQ_LEN(matmul_q4_1_q8_1),   CM1_MMQ_DATA(matmul_q4_1_q8_1),   sizeof(vk_mat_mat_push_constants), 3); }
+        cm1_create_mmq({GGML_TYPE_Q5_0,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q5_0_q8_1",   CM1_MMQ_LEN(matmul_q5_0_q8_1),   CM1_MMQ_DATA(matmul_q5_0_q8_1),   sizeof(vk_mat_mat_push_constants), 3);
+        if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q5_1, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q5_1_q8_1",   CM1_MMQ_LEN(matmul_q5_1_q8_1),   CM1_MMQ_DATA(matmul_q5_1_q8_1),   sizeof(vk_mat_mat_push_constants), 3); }
+        cm1_create_mmq({GGML_TYPE_Q8_0,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q8_0_q8_1",   CM1_MMQ_LEN(matmul_q8_0_q8_1),   CM1_MMQ_DATA(matmul_q8_0_q8_1),   sizeof(vk_mat_mat_push_constants), 3);
+        cm1_create_mmq({GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_iq4_nl_q8_1", CM1_MMQ_LEN(matmul_iq4_nl_q8_1), CM1_MMQ_DATA(matmul_iq4_nl_q8_1), sizeof(vk_mat_mat_push_constants), 3);
+        cm1_create_mmq({GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_iq4_xs_q8_1", CM1_MMQ_LEN(matmul_iq4_xs_q8_1), CM1_MMQ_DATA(matmul_iq4_xs_q8_1), sizeof(vk_mat_mat_push_constants), 3);
+        cm1_create_mmq({GGML_TYPE_MXFP4,  GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_mxfp4_q8_1",  CM1_MMQ_LEN(matmul_mxfp4_q8_1),  CM1_MMQ_DATA(matmul_mxfp4_q8_1),  sizeof(vk_mat_mat_push_constants), 3);
+        cm1_create_mmq({GGML_TYPE_Q3_K,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int_k, "matmul_q3_k_q8_1",   CM1_MMQ_LEN(matmul_q3_k_q8_1),   CM1_MMQ_DATA(matmul_q3_k_q8_1),   sizeof(vk_mat_mat_push_constants), 3);
+        if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q4_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q4_k_q8_1",   CM1_MMQ_LEN(matmul_q4_k_q8_1),   CM1_MMQ_DATA(matmul_q4_k_q8_1),   sizeof(vk_mat_mat_push_constants), 3); }
+        if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q5_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q5_k_q8_1",   CM1_MMQ_LEN(matmul_q5_k_q8_1),   CM1_MMQ_DATA(matmul_q5_k_q8_1),   sizeof(vk_mat_mat_push_constants), 3); }
+        cm1_create_mmq({GGML_TYPE_Q6_K,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int_k, "matmul_q6_k_q8_1",   CM1_MMQ_LEN(matmul_q6_k_q8_1),   CM1_MMQ_DATA(matmul_q6_k_q8_1),   sizeof(vk_mat_mat_push_constants), 3);
+        if (!rdna4) { cm1_create_mmq({GGML_TYPE_NVFP4, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int_k, "matmul_nvfp4_q8_1",  CM1_MMQ_LEN(matmul_nvfp4_q8_1),  CM1_MMQ_DATA(matmul_nvfp4_q8_1),  sizeof(vk_mat_mat_push_constants), 3); }
+
+        cm1_create_mmq({GGML_TYPE_Q4_0,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q4_0_q8_1",   CM1_MMQ_LEN(matmul_id_subgroup_q4_0_q8_1),   CM1_MMQ_DATA(matmul_id_subgroup_q4_0_q8_1),   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+        cm1_create_mmq({GGML_TYPE_Q4_1,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q4_1_q8_1",   CM1_MMQ_LEN(matmul_id_subgroup_q4_1_q8_1),   CM1_MMQ_DATA(matmul_id_subgroup_q4_1_q8_1),   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+        cm1_create_mmq({GGML_TYPE_Q5_0,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q5_0_q8_1",   CM1_MMQ_LEN(matmul_id_subgroup_q5_0_q8_1),   CM1_MMQ_DATA(matmul_id_subgroup_q5_0_q8_1),   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+        cm1_create_mmq({GGML_TYPE_Q5_1,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q5_1_q8_1",   CM1_MMQ_LEN(matmul_id_subgroup_q5_1_q8_1),   CM1_MMQ_DATA(matmul_id_subgroup_q5_1_q8_1),   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+        cm1_create_mmq({GGML_TYPE_Q8_0,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q8_0_q8_1",   CM1_MMQ_LEN(matmul_id_subgroup_q8_0_q8_1),   CM1_MMQ_DATA(matmul_id_subgroup_q8_0_q8_1),   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+        cm1_create_mmq({GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_iq4_nl_q8_1", CM1_MMQ_LEN(matmul_id_subgroup_iq4_nl_q8_1), CM1_MMQ_DATA(matmul_id_subgroup_iq4_nl_q8_1), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+        cm1_create_mmq({GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_iq4_xs_q8_1", CM1_MMQ_LEN(matmul_id_subgroup_iq4_xs_q8_1), CM1_MMQ_DATA(matmul_id_subgroup_iq4_xs_q8_1), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+        cm1_create_mmq({GGML_TYPE_MXFP4,  GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_mxfp4_q8_1",  CM1_MMQ_LEN(matmul_id_subgroup_mxfp4_q8_1),  CM1_MMQ_DATA(matmul_id_subgroup_mxfp4_q8_1),  sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+        cm1_create_mmq({GGML_TYPE_Q3_K,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int_k, "matmul_id_subgroup_q3_k_q8_1",   CM1_MMQ_LEN(matmul_id_subgroup_q3_k_q8_1),   CM1_MMQ_DATA(matmul_id_subgroup_q3_k_q8_1),   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+        cm1_create_mmq({GGML_TYPE_Q4_K,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q4_k_q8_1",   CM1_MMQ_LEN(matmul_id_subgroup_q4_k_q8_1),   CM1_MMQ_DATA(matmul_id_subgroup_q4_k_q8_1),   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+        cm1_create_mmq({GGML_TYPE_Q5_K,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q5_k_q8_1",   CM1_MMQ_LEN(matmul_id_subgroup_q5_k_q8_1),   CM1_MMQ_DATA(matmul_id_subgroup_q5_k_q8_1),   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+        cm1_create_mmq({GGML_TYPE_Q6_K,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int_k, "matmul_id_subgroup_q6_k_q8_1",   CM1_MMQ_LEN(matmul_id_subgroup_q6_k_q8_1),   CM1_MMQ_DATA(matmul_id_subgroup_q6_k_q8_1),   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+        if (!rdna4) { cm1_create_mmq({GGML_TYPE_NVFP4, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int_k, "matmul_id_subgroup_nvfp4_q8_1",  CM1_MMQ_LEN(matmul_id_subgroup_nvfp4_q8_1),  CM1_MMQ_DATA(matmul_id_subgroup_nvfp4_q8_1),  sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count); }
+#undef CM1_MMQ_LEN
+#undef CM1_MMQ_DATA
+    };
+#endif
+
 #if defined(VK_NV_cooperative_matrix2) && defined(GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT)
     if (device->coopmat2) {
         auto const &ggml_vk_mul_mm_cm2_spec = [&](std::vector<uint32_t> spec, bool aligned, uint32_t type = UINT32_MAX) {
@@ -3134,29 +3256,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             add_narrow_n_cm1(tc, key.type_a, key.mul_mat_id);
             if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc, qs, false, true, 0, true, cm1_pin);
         };
-        // int8 MMQ helper: per-type cm1 shader, warptile passed as-is (carries DEVICE_ARCH in
-        // spec constant WARP_SIZE_IDX+1), subgroup size pinned to the warptile WARP element, no aligned variant.
-        auto cm1_create_mmq = [&](vk_matmul_pipeline_key key, const std::vector<vk_tile_config>& tc_base,
-                                  const std::string& name, size_t len, const void* data, uint32_t pc_size, uint32_t pc) {
-            spec_fn_t identity = [](const std::vector<uint32_t>& wt, bool) { return wt; };
-            auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id, true);
-            if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc, identity, false, false, 0, false, true);
-        };
-
-        std::vector<vk_tile_config> tc_mmq_cm1_int = {
-            {s_warptile_mmq_cm1_int, s_mmq_wg_denoms, s_align},
-            {m_warptile_mmq_cm1_int, m_mmq_wg_denoms, m_align},
-            {l_warptile_mmq_cm1_int, l_mmq_wg_denoms, l_align},
-        };
-        std::vector<vk_tile_config> tc_mmq_cm1_int_k = {
-            {s_warptile_mmq_cm1_int_k, s_mmq_cm1_wg_denoms_k, s_align},
-            {m_warptile_mmq_cm1_int_k, m_mmq_cm1_wg_denoms_k, m_align},
-            {l_warptile_mmq_cm1_int_k, l_mmq_cm1_wg_denoms_k, l_align},
-        };
-
-        // Some quants are not performant on RDNA4, those fall back to FP16 matmul
-        const bool rdna3 = device->architecture == AMD_RDNA3;
-        const bool rdna4 = device->architecture == AMD_RDNA4;
 
         cm1_create({GGML_TYPE_F32, GGML_TYPE_F32, false, false}, tc_mm, "matmul_f32_f32",     matmul_f32_f32_cm1_len,     matmul_f32_f32_cm1_data,     sizeof(vk_mat_mat_push_constants), 3);
         cm1_create({GGML_TYPE_F32, GGML_TYPE_F16, false, false}, tc_mm, "matmul_f32_f16",     matmul_f32_f16_cm1_len,     matmul_f32_f16_cm1_data,     sizeof(vk_mat_mat_push_constants), 3);
@@ -3214,21 +3313,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
 #undef X_CM1
 
-        if (device->coopmat_int_support && (rdna3 || rdna4)) {
-            cm1_create_mmq({GGML_TYPE_Q4_0,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q4_0_q8_1",   matmul_q4_0_q8_1_cm1_len,   matmul_q4_0_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3);
-            if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q4_1, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q4_1_q8_1",   matmul_q4_1_q8_1_cm1_len,   matmul_q4_1_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3); }
-            cm1_create_mmq({GGML_TYPE_Q5_0,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q5_0_q8_1",   matmul_q5_0_q8_1_cm1_len,   matmul_q5_0_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3);
-            if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q5_1, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q5_1_q8_1",   matmul_q5_1_q8_1_cm1_len,   matmul_q5_1_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3); }
-            cm1_create_mmq({GGML_TYPE_Q8_0,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q8_0_q8_1",   matmul_q8_0_q8_1_cm1_len,   matmul_q8_0_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3);
-            cm1_create_mmq({GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_iq4_nl_q8_1", matmul_iq4_nl_q8_1_cm1_len, matmul_iq4_nl_q8_1_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
-            cm1_create_mmq({GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_iq4_xs_q8_1", matmul_iq4_xs_q8_1_cm1_len, matmul_iq4_xs_q8_1_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
-            cm1_create_mmq({GGML_TYPE_MXFP4,  GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_mxfp4_q8_1",  matmul_mxfp4_q8_1_cm1_len,  matmul_mxfp4_q8_1_cm1_data,  sizeof(vk_mat_mat_push_constants), 3);
-            cm1_create_mmq({GGML_TYPE_Q3_K,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int_k, "matmul_q3_k_q8_1",   matmul_q3_k_q8_1_cm1_len,   matmul_q3_k_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3);
-            if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q4_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q4_k_q8_1",   matmul_q4_k_q8_1_cm1_len,   matmul_q4_k_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3); }
-            if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q5_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q5_k_q8_1",   matmul_q5_k_q8_1_cm1_len,   matmul_q5_k_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3); }
-            cm1_create_mmq({GGML_TYPE_Q6_K,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int_k, "matmul_q6_k_q8_1",   matmul_q6_k_q8_1_cm1_len,   matmul_q6_k_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3);
-            if (!rdna4) { cm1_create_mmq({GGML_TYPE_NVFP4, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int_k, "matmul_nvfp4_q8_1",  matmul_nvfp4_q8_1_cm1_len,  matmul_nvfp4_q8_1_cm1_data,  sizeof(vk_mat_mat_push_constants), 3); }
-        }
+        create_cm1_int_pipelines();
         if (device->coopmat_acc_f16_support) {
             cm1_create({GGML_TYPE_F8_E4M3, GGML_TYPE_F32, false, true}, tc_mmq, "matmul_f8_e4m3_f32_f16acc", matmul_f8_e4m3_f32_f16acc_cm1_len, matmul_f8_e4m3_f32_f16acc_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
             cm1_create({GGML_TYPE_F8_E4M3, GGML_TYPE_F16, false, true}, tc_mmq, "matmul_f8_e4m3_f16_f16acc", matmul_f8_e4m3_f16_f16acc_cm1_len, matmul_f8_e4m3_f16_f16acc_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
@@ -3303,21 +3388,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             cm1_create({GGML_TYPE_F8_E4M3, GGML_TYPE_F16, true, false}, tc_mmq_id, "matmul_id_subgroup_f8_e4m3_f16", matmul_id_subgroup_f8_e4m3_f16_cm1_len, matmul_id_subgroup_f8_e4m3_f16_cm1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
         }
 
-        if (device->coopmat_int_support && (rdna3 || rdna4)) {
-            cm1_create_mmq({GGML_TYPE_Q4_0,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q4_0_q8_1",   matmul_id_subgroup_q4_0_q8_1_cm1_len,   matmul_id_subgroup_q4_0_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-            cm1_create_mmq({GGML_TYPE_Q4_1,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q4_1_q8_1",   matmul_id_subgroup_q4_1_q8_1_cm1_len,   matmul_id_subgroup_q4_1_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-            cm1_create_mmq({GGML_TYPE_Q5_0,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q5_0_q8_1",   matmul_id_subgroup_q5_0_q8_1_cm1_len,   matmul_id_subgroup_q5_0_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-            cm1_create_mmq({GGML_TYPE_Q5_1,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q5_1_q8_1",   matmul_id_subgroup_q5_1_q8_1_cm1_len,   matmul_id_subgroup_q5_1_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-            cm1_create_mmq({GGML_TYPE_Q8_0,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q8_0_q8_1",   matmul_id_subgroup_q8_0_q8_1_cm1_len,   matmul_id_subgroup_q8_0_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-            cm1_create_mmq({GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_iq4_nl_q8_1", matmul_id_subgroup_iq4_nl_q8_1_cm1_len, matmul_id_subgroup_iq4_nl_q8_1_cm1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-            cm1_create_mmq({GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_iq4_xs_q8_1", matmul_id_subgroup_iq4_xs_q8_1_cm1_len, matmul_id_subgroup_iq4_xs_q8_1_cm1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-            cm1_create_mmq({GGML_TYPE_MXFP4,  GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_mxfp4_q8_1",  matmul_id_subgroup_mxfp4_q8_1_cm1_len,  matmul_id_subgroup_mxfp4_q8_1_cm1_data,  sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-            cm1_create_mmq({GGML_TYPE_Q3_K,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int_k, "matmul_id_subgroup_q3_k_q8_1",   matmul_id_subgroup_q3_k_q8_1_cm1_len,   matmul_id_subgroup_q3_k_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-            cm1_create_mmq({GGML_TYPE_Q4_K,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q4_k_q8_1",   matmul_id_subgroup_q4_k_q8_1_cm1_len,   matmul_id_subgroup_q4_k_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-            cm1_create_mmq({GGML_TYPE_Q5_K,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q5_k_q8_1",   matmul_id_subgroup_q5_k_q8_1_cm1_len,   matmul_id_subgroup_q5_k_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-            cm1_create_mmq({GGML_TYPE_Q6_K,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int_k, "matmul_id_subgroup_q6_k_q8_1",   matmul_id_subgroup_q6_k_q8_1_cm1_len,   matmul_id_subgroup_q6_k_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-            if (!rdna4) { cm1_create_mmq({GGML_TYPE_NVFP4, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int_k, "matmul_id_subgroup_nvfp4_q8_1",  matmul_id_subgroup_nvfp4_q8_1_cm1_len,  matmul_id_subgroup_nvfp4_q8_1_cm1_data,  sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count); }
-        }
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
         if (ggml_vk_intel_alchemist(device) && device->integer_dot_product) {
             // int8 dot product beats coopmat for quants on Alchemist, use it as without coopmat
@@ -3518,6 +3588,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             }
         }
     }
+#if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+    // Adreno drivers with only int8 and fp32 matrices: int8 MMQ next to the scalar pipelines.
+    if (device->coopmat_int_only) {
+        create_cm1_int_pipelines();
+    }
+#endif
 #undef FOR_EACH_LUT_TYPE
 #undef FOR_EACH_LUT_TYPE_NONFP4
 #undef FOR_EACH_LUT_FP4_TYPE
@@ -5886,12 +5962,23 @@ vk_device ggml_vk_get_device(size_t idx) {
                            (vk::ComponentTypeKHR)prop.CType      == vk::ComponentTypeKHR::eSint32 &&
                            (vk::ComponentTypeKHR)prop.ResultType == vk::ComponentTypeKHR::eSint32 &&
                            (vk::ScopeKHR)prop.scope == vk::ScopeKHR::eSubgroup &&
-                           device->coopmat_int_m == 0
+                           (device->coopmat_int_m == 0 ||
+                            // the cm1 MMQ warp tile is 32 columns wide, prefer a shape that fits it
+                            (device->coopmat_int_n > 32 && prop.NSize <= 32 &&
+                             prop.MSize == device->coopmat_int_m && prop.KSize == device->coopmat_int_k))
                 ) {
                     device->coopmat_int_support = true;
                     device->coopmat_int_m = prop.MSize;
                     device->coopmat_int_n = prop.NSize;
                     device->coopmat_int_k = prop.KSize;
+                }
+                if ((vk::ComponentTypeKHR)prop.AType      == vk::ComponentTypeKHR::eFloat32 &&
+                    (vk::ComponentTypeKHR)prop.BType      == vk::ComponentTypeKHR::eFloat32 &&
+                    (vk::ComponentTypeKHR)prop.CType      == vk::ComponentTypeKHR::eFloat32 &&
+                    (vk::ComponentTypeKHR)prop.ResultType == vk::ComponentTypeKHR::eFloat32 &&
+                    (vk::ScopeKHR)prop.scope == vk::ScopeKHR::eSubgroup &&
+                    prop.MSize == 64 && prop.NSize == 32 && prop.KSize == 8) {
+                    device->coopmat_f32_64x32x8 = true;
                 }
 #if defined(VK_KHR_shader_bfloat16) && defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)
                 if (bfloat16_support &&
@@ -5931,10 +6018,15 @@ vk_device ggml_vk_get_device(size_t idx) {
                 // No suitable matmul mode found
                 GGML_LOG_DEBUG("ggml_vulkan: WARNING: No suitable matrix core mode found. Disabling matrix cores.\n");
                 device->coopmat_support = false;
+                // Some Adreno drivers (X2-90) only accumulate f16 products in f16. The int8 MMQ shaders use
+                // only int8 and fp32 matrices, so they still run there.
+                device->coopmat_int_only = device->architecture == QUALCOMM_ADRENO && device->coopmat_int_support &&
+                                           device->coopmat_f32_64x32x8;
+                device->coopmat_int_support = device->coopmat_int_only;
             }
         }
 
-        if (device->coopmat_support) {
+        if (device->coopmat_support || device->coopmat_int_only) {
             device_extensions.push_back("VK_KHR_cooperative_matrix");
         }
 #endif
@@ -8946,7 +9038,8 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 #else
     const bool y_decode_vector_staging = false;
 #endif
-    const bool can_quantize_y = ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 &&
+    const bool can_quantize_y = (ctx->device->integer_dot_product || ctx->device->coopmat_int_support) &&
+                                src1->type == GGML_TYPE_F32 &&
                                 ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst);
     // Intel coopmat1 matrix cores prefer f16 activations for quantized weights
     const bool prefer_f16_b = ctx->device->coopmat_support && !ctx->device->coopmat2 &&
