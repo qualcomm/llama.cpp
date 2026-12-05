@@ -1,6 +1,8 @@
 #include "../cl-common.h"
 #include "../ops.h"
 
+#include <climits>
+
 // Build one of the plane-split decode-GEMV programs and narrow its NSG until
 // every GEMV it exports accepts a 64*NSG workgroup on this device.
 //

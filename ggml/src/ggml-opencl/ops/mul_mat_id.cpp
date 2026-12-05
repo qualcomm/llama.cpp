@@ -1,6 +1,7 @@
 #include "../cl-common.h"
 #include "../ops.h"
 
+#include <climits>
 #include <initializer_list>
 
 

@@ -39,14 +39,14 @@ void ggml_cl_fill(ggml_backend_t backend, const ggml_tensor * src0, const ggml_t
     float v = 0.0f;
     memcpy(&v, ((int32_t *) dst->op_params), sizeof(float));
 
-    const int n = (int) ggml_nelements(dst);
+    const cl_ulong n = ggml_nelements(dst);
 
     cl_kernel kernel = dst->type == GGML_TYPE_F16 ? backend_ctx->fill.kernel_fill_f16 : backend_ctx->fill.kernel_fill;
 
     CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &extrad->data_device));
     CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_ulong), &offsetd));
     CL_CHECK(clSetKernelArg(kernel, 2, sizeof(float),    &v));
-    CL_CHECK(clSetKernelArg(kernel, 3, sizeof(int),      &n));
+    CL_CHECK(clSetKernelArg(kernel, 3, sizeof(n),        &n));
 
     size_t local_work_size[1] = { 256 };
     size_t global_work_size[1] = { ((size_t)n + local_work_size[0] - 1) / local_work_size[0] * local_work_size[0] };

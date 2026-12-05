@@ -1,6 +1,8 @@
 #include "../cl-common.h"
 #include "../ops.h"
 
+#include <climits>
+
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 
 // Cooperative-matrix (cl_qcom_kernel_cooperative_matrix) GEMMs for the Adreno 850 (upstream #32686).

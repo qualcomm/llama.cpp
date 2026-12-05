@@ -7,8 +7,7 @@ __kernel void kernel_fill_f32(
         __global float *dst,
         ulong offsetd,
         float v,
-        int n
-
+        ulong n
 ) {
     dst = (global float*)((global char*)dst + offsetd);
     if(get_global_id(0) < n){
@@ -17,14 +16,14 @@ __kernel void kernel_fill_f32(
 }
 
 __kernel void kernel_fill_f16(
-        __global half *dst,
+        __global half * dst,
         ulong offsetd,
         float v,
-        int n
-
+        ulong n
 ) {
-    dst = (global half*)((global char*)dst + offsetd);
-    if(get_global_id(0) < n){
-        dst[get_global_id(0)] = (half) v;
+    dst = (__global half *) ((__global char *) dst + offsetd);
+    const size_t i = get_global_id(0);
+    if (i < n) {
+        vstore_half_rte(v, i, dst);
     }
 }

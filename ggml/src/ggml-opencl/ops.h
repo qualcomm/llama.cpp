@@ -113,7 +113,6 @@ struct ggml_opencl_tri_kernels {
 
 struct ggml_opencl_fill_kernels {
     cl_kernel kernel_fill;
-    // x2ue
     cl_kernel kernel_fill_f16;
 };
 
