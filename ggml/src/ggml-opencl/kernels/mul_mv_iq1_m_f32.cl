@@ -427,3 +427,133 @@ kernel void kernel_mul_mv_iq1_m_f32(
         }
     }
 }
+
+// ---- MUL_MAT_ID variant (generated from the dense kernel above) ----
+#ifdef INTEL_GPU
+REQD_SUBGROUP_SIZE_16
+#elif defined (ADRENO_GPU)
+REQD_SUBGROUP_SIZE_64
+#endif
+kernel void kernel_mul_mv_id_iq1_m_f32(
+        global char * src0,
+        ulong offset0,
+        global char * src1,
+        ulong offset1,
+        global char * src2,
+        ulong offset2,
+        global char * dst,
+        ulong offsetd,
+        int ne00,
+        int ne01,
+        ulong nb01,
+        ulong nb02,
+        int ne11,
+        int ne12,
+        ulong nb11,
+        ulong nb12,
+        int ne20,
+        int ne21,
+        ulong nb21,
+        int ne0,
+        int ne1
+) {
+    src0 = src0 + offset0;
+    src1 = src1 + offset1;
+    src2 = src2 + offset2;
+    dst  = dst  + offsetd;
+
+    int ix = get_sub_group_local_id()/8;  // super block index
+    int it = get_sub_group_local_id()%8;  // sub block inside the super block
+
+    int nb = ne00/QK_K;
+
+    int r0 = get_group_id(0);
+    int r1 = get_group_id(1);
+    // one z slice per (token, expert slot)
+    const int iid1 = get_group_id(2)/ne20;
+    const int idx  = get_group_id(2)%ne20;
+    const int i02  = ((global int *) (src2 + iid1*nb21))[idx];
+    if (i02 == -1) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst
+        return;
+    }
+    const int i11  = idx % ne11;
+    int first_row = (r0 * N_SIMDGROUP + get_sub_group_id()) * N_DST;
+
+    ulong offset_src0 = (ulong)first_row*nb01 + (ulong)i02*nb02;
+    ulong offset_src1 = (ulong)i11*nb11 + (ulong)iid1*nb12;
+
+    global block_iq1_m * x = (global block_iq1_m *) (src0 + offset_src0);
+    global float         * y = (global float         *) (src1 + offset_src1);
+
+    float yl[32];
+    float sumf[N_DST] = {0.f};
+    float all_sum;
+
+    global float * y4 = y + ix * QK_K + 32 * it;
+
+    for (int ib = ix; ib < nb; ib += BLOCK_STRIDE) {
+        for (int i = 0; i < 32; ++i) {
+            yl[i] = y4[i];
+        }
+
+        global char * xrow = (global char *)(x + ib);
+
+        // only ne01 output rows exist; reading past them can pull in an inf scale
+        for (int row = 0; row < N_DST && first_row + row < ne01; row++) {
+            global block_iq1_m * xb = (global block_iq1_m *)(xrow + row*nb01);
+
+            global ushort * sc = (global ushort *)xb->scales;
+            ushort u16 = (ushort)(((uint)sc[0] >> 12) | (((uint)sc[1] >> 8) & 0x00f0)
+                                | (((uint)sc[2] >> 4) & 0x0f00) | ((uint)sc[3] & 0xf000));
+            float dsuper = (float)as_half(u16);
+
+            float acc = 0.f;
+#if IQ_MV_VEC
+            // block is 56 bytes of uchar: qs at +0 so qs + 4*it is uint aligned,
+            // qh at +32 so qh + 2*it is ushort aligned
+            uint   qw = *(global uint   *)(xb->qs + 4*it);
+            ushort hw = *(global ushort *)(xb->qh + 2*it);
+#endif
+            for (int il = 0; il < 4; ++il) {
+                int   ib16 = 2*it + il/2;
+                float dl   = dsuper * (float)(2*(((uint)sc[ib16/4] >> (3*(ib16%4))) & 7) + 1);
+
+#if IQ_MV_VEC
+                uchar qhb = (il < 2) ? (uchar)(hw & 0xff) : (uchar)(hw >> 8);
+#else
+                uchar qhb = xb->qh[2*it + il/2];
+#endif
+                float dlt = (qhb & (0x08 << (4*(il%2)))) ? (-1.f - IQ1M_DELTA) : (-1.f + IQ1M_DELTA);
+
+#if IQ_MV_VEC
+                uint gi = ((qw >> (8*il)) & 0xff) | ((((uint)qhb >> (4*(il%2))) & 7) << 8);
+#else
+                uint gi = (uint)xb->qs[4*it+il] | ((((uint)qhb >> (4*(il%2))) & 7) << 8);
+#endif
+                uint g  = iq1s_grid_gpu[gi];
+
+                float a = 0.f;
+                for (int j = 0; j < 4; ++j) {
+                    a += yl[8*il+j+0] * ((float)((g >> (8*j+0)) & 0xF) + dlt);
+                    a += yl[8*il+j+4] * ((float)((g >> (8*j+4)) & 0xF) + dlt);
+                }
+                acc += dl * a;
+            }
+
+            sumf[row] += acc;
+        }
+
+        y4 += BLOCK_STRIDE * QK_K;
+    }
+
+    global float * dst_f32 = (global float *) dst + (ulong)idx*ne0 + (ulong)iid1*ne1*ne0;
+
+    for (int row = 0; row < N_DST; ++row) {
+        all_sum = sub_group_reduce_add(sumf[row]);
+        if (first_row + row < ne01) {
+            if (get_sub_group_local_id() == 0) {
+                dst_f32[first_row + row] = all_sum;
+            }
+        }
+    }
+}

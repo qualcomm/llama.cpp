@@ -4170,6 +4170,70 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
             CL_CHECK(clSetKernelArg(kernel, 20, sizeof(int),      &ne1));
             break;
         }
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ1_M: {
+            // AoS expert blocks, one GEMV per (token, expert slot); the kernels are the
+            // dense AoS GEMVs with MUL_MAT_ID addressing (unsloth UD-IQ1/IQ2 quants).
+            cl_mem grid_img = nullptr;
+            switch (src0->type) {
+                case GGML_TYPE_IQ2_XXS:
+                    kernel   = backend_ctx->mul_mat_id.kernel_mul_mv_id_iq2_xxs_f32;
+                    grid_img = backend_ctx->iq2xxs_grid_img;
+                    break;
+                case GGML_TYPE_IQ2_XS:
+                    kernel   = backend_ctx->mul_mat_id.kernel_mul_mv_id_iq2_xs_f32;
+                    grid_img = backend_ctx->iq2xs_grid_img;
+                    break;
+                case GGML_TYPE_IQ2_S:
+                    kernel = backend_ctx->mul_mat_id.kernel_mul_mv_id_iq2_s_f32;
+                    break;
+                default:
+                    kernel = backend_ctx->mul_mat_id.kernel_mul_mv_id_iq1_m_f32;
+                    break;
+            }
+            GGML_ASSERT(kernel != nullptr);
+
+            if (backend_ctx->gpu_family == INTEL) {
+                sgs  = 16;
+                nsg  = 1;
+                ndst = 4;
+            } else if (backend_ctx->gpu_family == ADRENO) {
+                sgs  = 64;
+                nsg  = 1;
+                ndst = 4;
+            } else {
+                GGML_ASSERT(false && "TODO: Unknown GPU");
+            }
+
+            CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0->data_device));
+            CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &offset0));
+            CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),   &extra1->data_device));
+            CL_CHECK(clSetKernelArg(kernel,  3, sizeof(cl_ulong), &offset1));
+            CL_CHECK(clSetKernelArg(kernel,  4, sizeof(cl_mem),   &extra2->data_device));
+            CL_CHECK(clSetKernelArg(kernel,  5, sizeof(cl_ulong), &offset2));
+            CL_CHECK(clSetKernelArg(kernel,  6, sizeof(cl_mem),   &extrad->data_device));
+            CL_CHECK(clSetKernelArg(kernel,  7, sizeof(cl_ulong), &offsetd));
+            CL_CHECK(clSetKernelArg(kernel,  8, sizeof(int),      &ne00));
+            CL_CHECK(clSetKernelArg(kernel,  9, sizeof(int),      &ne01));
+            CL_CHECK(clSetKernelArg(kernel, 10, sizeof(cl_ulong), &nb01));
+            CL_CHECK(clSetKernelArg(kernel, 11, sizeof(cl_ulong), &nb02));
+            CL_CHECK(clSetKernelArg(kernel, 12, sizeof(int),      &ne11));
+            CL_CHECK(clSetKernelArg(kernel, 13, sizeof(int),      &ne12));
+            CL_CHECK(clSetKernelArg(kernel, 14, sizeof(cl_ulong), &nb11));
+            CL_CHECK(clSetKernelArg(kernel, 15, sizeof(cl_ulong), &nb12));
+            CL_CHECK(clSetKernelArg(kernel, 16, sizeof(int),      &ne20));
+            CL_CHECK(clSetKernelArg(kernel, 17, sizeof(int),      &ne21));
+            CL_CHECK(clSetKernelArg(kernel, 18, sizeof(cl_ulong), &nb21));
+            CL_CHECK(clSetKernelArg(kernel, 19, sizeof(int),      &ne0));
+            CL_CHECK(clSetKernelArg(kernel, 20, sizeof(int),      &ne1));
+            if (src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ2_XS) {
+                GGML_ASSERT(grid_img != nullptr);
+                CL_CHECK(clSetKernelArg(kernel, 21, sizeof(cl_mem), &grid_img));
+            }
+            break;
+        }
         default:
             GGML_ASSERT(false && "not implemented");;
     }
