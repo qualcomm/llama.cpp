@@ -556,7 +556,8 @@ static void populateProfilingInfo(
         ProfilingInfo& info, cl_event evt, cl_kernel kernel, cl_uint work_dim,
         size_t global_size[3], size_t local_size[3],
         const ggml_tensor * tensor) {
-    info.op_name     = tensor->name;
+    // helper launches (e.g. the MoE scratch copy) pass no tensor
+    info.op_name     = tensor ? tensor->name : "(helper)";
     info.kernel      = kernel;
     info.evt         = evt;
 
@@ -579,10 +580,9 @@ static void populateProfilingInfo(
         info.global_size[i] = global_size[i];
     }
 
-    info.output_size[0] = tensor->ne[0];
-    info.output_size[1] = tensor->ne[1];
-    info.output_size[2] = tensor->ne[2];
-    info.output_size[3] = tensor->ne[3];
+    for (int i = 0; i < 4; ++i) {
+        info.output_size[i] = tensor ? tensor->ne[i] : 0;
+    }
 }
 
 struct ggml_backend_opencl_context;
