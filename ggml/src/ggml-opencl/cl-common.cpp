@@ -843,6 +843,8 @@ bool ggml_cl_iq1m_is_split(const ggml_backend_opencl_context * backend_ctx, cons
         && backend_ctx->repack.kernel_convert_block_iq1_m_ns != nullptr
         // the decode GEMV reads adjacent rows as one word; see the IQ3_S note
         && t->ne[1] % 2 == 0
+        // MoE expert stacks stay AoS: kernel_mul_mv_id_*_f32 reads blocks.
+        && t->ne[2] == 1 && t->ne[3] == 1
         && use_adreno_kernels(backend_ctx, t);
 }
 
@@ -889,6 +891,8 @@ bool ggml_cl_iq2s_is_split(const ggml_backend_opencl_context * backend_ctx, cons
         && backend_ctx->repack.kernel_convert_block_iq2_s_ns != nullptr
         // the decode GEMV reads adjacent rows as one word; see the IQ3_S note
         && t->ne[1] % 2 == 0
+        // MoE expert stacks stay AoS: kernel_mul_mv_id_*_f32 reads blocks.
+        && t->ne[2] == 1 && t->ne[3] == 1
         && use_adreno_kernels(backend_ctx, t);
 }
 
@@ -907,6 +911,8 @@ bool ggml_cl_iq2xxs_is_split(const ggml_backend_opencl_context * backend_ctx, co
         && backend_ctx->repack.kernel_convert_block_iq2_xxs_ns != nullptr
         // the decode GEMV reads adjacent rows as one word; see the IQ3_S note
         && t->ne[1] % 2 == 0
+        // MoE expert stacks stay AoS: kernel_mul_mv_id_*_f32 reads blocks.
+        && t->ne[2] == 1 && t->ne[3] == 1
         && use_adreno_kernels(backend_ctx, t);
 }
 
@@ -924,6 +930,8 @@ bool ggml_cl_iq2xs_is_split(const ggml_backend_opencl_context * backend_ctx, con
         && backend_ctx->repack.kernel_convert_block_iq2_xs_ns != nullptr
         // the decode GEMV reads adjacent rows as one word; see the IQ3_S note
         && t->ne[1] % 2 == 0
+        // MoE expert stacks stay AoS: kernel_mul_mv_id_*_f32 reads blocks.
+        && t->ne[2] == 1 && t->ne[3] == 1
         && use_adreno_kernels(backend_ctx, t);
 }
 
