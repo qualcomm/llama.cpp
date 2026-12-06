@@ -6636,6 +6636,58 @@ void ggml_cl_mul_mat_q5_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         return;
     }
 
+    // 2..8 columns (MTP / speculative verify, multi-slot decode): the single-column GEMV once per
+    // column. The prefill GEMM below runs ~10x the GEMV's time per call on small weights at this
+    // width (Qwen4-35B-A3B Q4_0 q5_0 shared experts, 2048x512 / 512x2048: ~255 us against ~26 us on
+    // the X2-90, 15 ms of a 2-token forward). GGML_OPENCL_Q5_SMALLN_GEMV=0 opts out; =N sets the
+    // widest batch it serves (default 8).
+    static const int q5_smalln = ggml_cl_env_int("GGML_OPENCL_Q5_SMALLN_GEMV", 8);
+    if (ne1 >= 2 && ne1 <= q5_smalln && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        src1->nb[1] == (size_t) K * sizeof(float) && dst->nb[1] == (size_t) M * sizeof(float) &&
+        ((size_t) K * sizeof(float)) % backend_ctx->alignment == 0 && offset1 % backend_ctx->alignment == 0) {
+        cl_mem qs_img = nullptr;
+        img_fmt = { CL_R, CL_UNSIGNED_INT32 };
+        memset(&img_desc, 0, sizeof(img_desc));
+        img_desc.image_type = CL_MEM_OBJECT_IMAGE1D_BUFFER;
+        img_desc.image_width = M * K / 2 / 4;
+        img_desc.buffer = extra0_q5_0->qs;
+        CL_CHECK((qs_img = clCreateImage(context, CL_MEM_READ_ONLY, &img_fmt, &img_desc, NULL, &err), err));
+
+        kernel = backend_ctx->mul_mat.kernel_gemv_noshuffle_q5_0_f32;
+        size_t local_work_size[3]  = {64, 4, 1};
+        size_t global_work_size[3] = {(size_t)CEIL_DIV(ne01/2, 64)*64, 4, 1};
+
+        for (int c = 0; c < N; ++c) {
+            cl_mem b_sub_buf = nullptr;
+            cl_mem b_img = nullptr;
+            region.origin = offset1 + (size_t) c * K * sizeof(float);
+            region.size   = (size_t) K * sizeof(float);
+            CL_CHECK((b_sub_buf = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &err), err));
+            img_fmt = {CL_RGBA, CL_FLOAT};
+            memset(&img_desc, 0, sizeof(img_desc));
+            img_desc.image_type = CL_MEM_OBJECT_IMAGE1D_BUFFER;
+            img_desc.image_width = K / 4;
+            img_desc.buffer = b_sub_buf;
+            CL_CHECK((b_img = clCreateImage(context, CL_MEM_READ_ONLY, &img_fmt, &img_desc, NULL, &err), err));
+
+            const cl_ulong offd_c = offsetd + (cl_ulong) c * M * sizeof(float);
+            CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &qs_img));
+            CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_mem),   &extra0_q5_0->qh));
+            CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem),   &extra0_q5_0->d));
+            CL_CHECK(clSetKernelArg(kernel, 3, sizeof(cl_mem),   &b_img));
+            CL_CHECK(clSetKernelArg(kernel, 4, sizeof(cl_mem),   &extrad->data_device));
+            CL_CHECK(clSetKernelArg(kernel, 5, sizeof(cl_ulong), &offd_c));
+            CL_CHECK(clSetKernelArg(kernel, 6, sizeof(cl_int),   &ne00));
+            CL_CHECK(clSetKernelArg(kernel, 7, sizeof(cl_int),   &ne01));
+            backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+
+            CL_CHECK(clReleaseMemObject(b_img));
+            CL_CHECK(clReleaseMemObject(b_sub_buf));
+        }
+        CL_CHECK(clReleaseMemObject(qs_img));
+        return;
+    }
+
     if (ne1 == 1) {
         cl_mem qs_img = nullptr;
         cl_mem b_sub_buf = nullptr;
