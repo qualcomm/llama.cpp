@@ -2991,11 +2991,9 @@ static int ggml_cl_mcr_lpr_log2(int ne00) {
 // inp_gate runs 40.8 against 130.7. Take it from 256 work-groups, or past the 512 rows the
 // per-(row, column) kernel stops at.
 // Default for the row-shared small-N GEMV: measured on the X2-90 and the Adreno 840 (gemma-4-E4B MTP
-// verify GPU time -7% and -11..-14%). Off on the E17 compiler (850), as the per-(row, column) one is.
-bool adreno_art_compiler_quirks(const ggml_backend_opencl_context * backend_ctx);
+// verify GPU time -7% and -11..-14%) and the 850 (E17 compiler; E4B MTP +17..23%).
 static bool ggml_cl_mcr_default_on(const ggml_backend_opencl_context * backend_ctx) {
-    return (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X) &&
-           !adreno_art_compiler_quirks(backend_ctx);
+    return backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X;
 }
 
 static bool ggml_cl_mcr_wide_enough(int ne00, int ne01) {
@@ -6026,8 +6024,7 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
                 // skinny f32 weight (GDN ssm_alpha/ssm_beta, M=32) it launches one
                 // under-occupied WG at ~2.3% tile utilization. Route to a per-output
                 // (m,n) GEMV (64-thread WG, K-split + __local reduce) instead.
-                // Opt-in GGML_OPENCL_F32_MC=1; 2D contiguous, small N + skinny M only.
-                // DEFAULT ON, except on the art/E17 compiler (Adreno 850).
+                // 2D contiguous, small N + skinny M only. Default on.
                 //
                 // The MoE router (ffn_moe_logits = mul_mat of the F32 ffn_gate_inp)
                 // lands here on every MoE layer, and the tiled GEMM below computes a
@@ -6043,28 +6040,17 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
                 // Also +8.9..19.4% on multi-slot serving (-np 2..8, no speculation)
                 // and +17.0% on gemma-4-26B-A4B MTP, output byte-identical.
                 //
-                // Excluded on the art/E17 compiler (Adreno 850). Not because a
-                // regression was demonstrated -- that device is UNMEASURABLE for this
-                // change: arms that share a code path differ by up to 90% run to run
-                // (forced-off alone spans 1.07-1.71 t/s), and at ne11=4 all arms are
-                // identical. What is consistent is that it never benefits, which
-                // matches its profile: host-round-trip bound (~95% round-trip, 84%
-                // GPU idle), so better GPU occupancy cannot pay there. Excluding it
-                // is the conservative reading, in line with the pessimistic default
-                // this backend already takes for that part.
+                // The Adreno 850 (E17 compiler) was once excluded as unmeasurable; in
+                // performance mode it measures cleanly, and gemma-4's per-layer
+                // inp_gate (2560 x 256, F32) at verify widths took 16% of an E4B MTP
+                // run's GPU time on the tiled GEMM there (422 us per call).
                 //
-                // Keyed on the compiler, not the generation: the 850 is rostered at
-                // A8X (X2-class), so a generation gate would wrongly disable the 840
-                // as well -- the same reason the dense dp4a gate keys on E17.
-                //
-                // GGML_OPENCL_F32_MC=0 forces off, =1 forces on (overrides the gate).
+                // GGML_OPENCL_F32_MC=0 forces off.
                 static const int f32_mc_env = []{
                     static const char * const e = std::getenv("GGML_OPENCL_F32_MC");
                     return e ? atoi(e) : -1;
                 }();
-                const bool f32_mc = (f32_mc_env >= 0)
-                    ? (f32_mc_env != 0)
-                    : !adreno_art_compiler_quirks(backend_ctx);
+                const bool f32_mc = (f32_mc_env >= 0) ? (f32_mc_env != 0) : true;
                 // Row-shared variant (kernel_gemv_f32_f32_mcr): reads each weight row once for
                 // all N columns and takes any M, so gemma-4's per-layer proj (2560 x 256) leaves
                 // the tiled GEMM too. On by default on the X2-90 and the A8X (see ggml_cl_mcr_default_on);
