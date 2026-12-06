@@ -1770,7 +1770,8 @@ static bool ggml_cl_mm_f32_f32(ggml_backend_t backend, const ggml_tensor * src0,
     }();
     const bool f32_mcr = f32_mcr_env >= 0 ? f32_mcr_env != 0 :
         (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X);
-    const bool f32_mcr_allowed = f32_mc_env >= 0 ? f32_mc_env != 0 : !adreno_e17_compiler_quirks(backend_ctx);
+    // GGML_OPENCL_F32_MC=0 turns the row-shared variant off as well.
+    const bool f32_mcr_allowed = f32_mc_env != 0;
 
     if (f32_mcr && f32_mcr_allowed && backend_ctx->mul_mat.kernel_gemv_f32_f32_mcr != nullptr &&
         ne11 >= 2 && ne11 <= 8 && ne00 > 0 && ne00 <= INT_MAX && ne01 > 0 && ne01 <= 512 &&
