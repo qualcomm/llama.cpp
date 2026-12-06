@@ -6932,8 +6932,8 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             // The art.api37 (E17) shader compiler (Adreno 850) segfaults building the whole
             // flash_attn_f32_f16 program, but builds it as separate prefill and decode programs
             // (ggml_opencl_ensure_fa_variant), and decode runs through the decomposed path there.
-            // That is verified for f16 KV at head size 128 only: other head sizes fail on E17
-            // (40-96) or crash its compiler (192).
+            // That is verified for f16 KV at head size 128 (plus 256 and 512 below): other head
+            // sizes fail on E17 (40-96) or crash its compiler (192).
             if (adreno_art_compiler_quirks(backend_ctx)) {
                 const bool f16_kv = q->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
                                     k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16;
@@ -6953,7 +6953,13 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                 // noise; coopmat FA takes the head-256 batches. GGML_OPENCL_E17_FA_DECODE_256=0 drops it.
                 const bool dec256_ok = f16_kv && dk == 256 && dv == 256 && q->ne[1] == 1 &&
                                        !ggml_cl_env_flag_zero("GGML_OPENCL_E17_FA_DECODE_256");
-                if (!((dk == 128 && dv == 128 && f16_kv) || sparse_ok || dec256_ok)) {
+                // f16 head-512 (gemma-4 global layers): the DK=512 programs are already split into
+                // per-purpose decode and prefill programs, which the E17 compiler builds. All 149 f16
+                // head-512 cases pass on the 850; without this every global layer is a CPU island.
+                // GGML_OPENCL_E17_FA_DK512=0 drops it.
+                const bool dk512_ok = f16_kv && dk == 512 && dv == 512 &&
+                                      !ggml_cl_env_flag_zero("GGML_OPENCL_E17_FA_DK512");
+                if (!((dk == 128 && dv == 128 && f16_kv) || sparse_ok || dec256_ok || dk512_ok)) {
                     return false;
                 }
             } else if (backend_ctx->split_kernel_programs) {
