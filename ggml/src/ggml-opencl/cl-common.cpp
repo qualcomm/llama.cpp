@@ -966,6 +966,8 @@ bool ggml_cl_iq4xs_is_split(const ggml_backend_opencl_context * backend_ctx, con
         // count is declined HERE rather than per dispatch: a tensor that gets
         // split but that some path then cannot read is silent garbage.
         && t->ne[1] % 2 == 0
+        // MoE expert stacks stay AoS: kernel_mul_mv_id_iq4_xs_f32 reads blocks.
+        && t->ne[2] == 1 && t->ne[3] == 1
         && use_adreno_kernels(backend_ctx, t);
 }
 bool adreno_art_compiler_quirks(const ggml_backend_opencl_context *backend_ctx) {
