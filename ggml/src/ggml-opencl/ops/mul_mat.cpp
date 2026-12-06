@@ -1007,6 +1007,8 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
             build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
 
         CL_CHECK((backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat = clCreateKernel(prog, "kernel_mul_mv_q8_0_f32_flat", &err), err));
+        backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat_w16 = clCreateKernel(prog, "kernel_mul_mv_q8_0_f32_flat_w16", &err);
+        if (err != CL_SUCCESS) { backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat_w16 = nullptr; }
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -9222,6 +9224,16 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
                     kernel       = backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat_mc4;
                     ncols_per_wg = 4;
                 }
+            }
+
+            // single column over a vocab-scale flat q8_0 weight (lm_head past the transposed
+            // layout's image limit): 16-byte loads, 8 rows per subgroup. Opt-in for now:
+            // GGML_OPENCL_Q8_FLAT_W16=1.
+            static const bool q8_flat_w16 = ggml_cl_env_int("GGML_OPENCL_Q8_FLAT_W16", 0) != 0;
+            if (q8_flat_w16 && backend_ctx->gpu_family == ADRENO && ne11 == 1 && ne01 >= 8192 &&
+                backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat_w16 != nullptr) {
+                kernel = backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat_w16;
+                ndst   = nth1*8;
             }
 
             CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0_q8_0->q));
