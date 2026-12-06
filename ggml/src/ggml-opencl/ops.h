@@ -1413,6 +1413,12 @@ struct ggml_opencl_mul_mat_id_kernels {
     cl_kernel kernel_mul_mv_id_iq2_xs_f32  = nullptr;
     cl_kernel kernel_mul_mv_id_iq2_s_f32   = nullptr;
     cl_kernel kernel_mul_mv_id_iq1_m_f32   = nullptr;
+    // tiled MoE prefill GEMMs over AoS IQ experts (same program as the GEMV of the type)
+    cl_kernel kernel_gemm_moe_iq4_xs_f32_aos  = nullptr;
+    cl_kernel kernel_gemm_moe_iq2_xxs_f32_aos = nullptr;
+    cl_kernel kernel_gemm_moe_iq2_xs_f32_aos  = nullptr;
+    cl_kernel kernel_gemm_moe_iq2_s_f32_aos   = nullptr;
+    cl_kernel kernel_gemm_moe_iq1_m_f32_aos   = nullptr;
     cl_kernel kernel_mul_mv_id_mxfp4_f32;
     cl_kernel kernel_mul_mv_id_mxfp4_f32_flat;
     // x2ue

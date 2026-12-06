@@ -397,6 +397,8 @@ void ggml_cl_load_kernels_mul_mat_id(ggml_backend_opencl_context * backend_ctx) 
             build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
 
         CL_CHECK((backend_ctx->mul_mat_id.kernel_mul_mv_id_iq4_xs_f32 = clCreateKernel(prog, "kernel_mul_mv_id_iq4_xs_f32", &err), err));
+        backend_ctx->mul_mat_id.kernel_gemm_moe_iq4_xs_f32_aos = clCreateKernel(prog, "kernel_gemm_moe_iq4_xs_f32_aos", &err);
+        if (err != CL_SUCCESS) { backend_ctx->mul_mat_id.kernel_gemm_moe_iq4_xs_f32_aos = nullptr; }
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -916,6 +918,141 @@ bool ggml_cl_moe_small_batch(const ggml_backend_opencl_context * backend_ctx, in
     return backend_ctx->adreno_x2_class() && n_tokens <= 4 &&
            2 * (int64_t) n_tokens * n_used < (int64_t) n_expert;
 }
+
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+// Prefill over AoS IQ experts (iq4_xs / iq2_* / iq1_m): group the tokens by expert with the shared
+// reorder pipeline and run the tiled GEMM, which reads each expert weight once per 32-token tile;
+// the per-slot GEMV re-reads it for every token. Returns false (caller runs the GEMV) for small
+// batches or an unsupported routing layout. Does not depend on the converted-weight MoE layout, so
+// it also serves the parts use_adreno_moe_kernels declines. GGML_OPENCL_MOE_GEMM_IQ=0 opts out.
+static bool ggml_cl_moe_gemm_iq_aos(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1,
+                                    const ggml_tensor * src2, ggml_tensor * dst, cl_kernel kernel, cl_mem grid_img) {
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+    static const bool on = !ggml_cl_env_flag_zero("GGML_OPENCL_MOE_GEMM_IQ");
+    if (!on || kernel == nullptr || backend_ctx->gpu_family != ADRENO ||
+        backend_ctx->mul_mat_id.kernel_moe_reorder_b == nullptr) {
+        return false;
+    }
+
+    const int ne00 = src0->ne[0];
+    const int ne01 = src0->ne[1];
+    const int ne02 = src0->ne[2];
+    const int ne10 = src1->ne[0];
+    const int ne11 = src1->ne[1];
+    const int ne12 = src1->ne[2];
+    const int ne20 = src2->ne[0];
+    const int ne21 = src2->ne[1];
+    const int ne0  = dst->ne[0];
+    const int ne1  = dst->ne[1];
+    const int ne2  = dst->ne[2];
+    const cl_ulong nb01 = src0->nb[1];
+    const cl_ulong nb02 = src0->nb[2];
+
+    if (ggml_cl_moe_small_batch(backend_ctx, ne12, ne20, ne02, 32)) {
+        return false;
+    }
+    const unsigned short map_ratio = (unsigned short) (ne20 / ne11);
+    if (!((map_ratio == 1) || (map_ratio == ne20)) || ne00 % 256 != 0) {
+        return false;
+    }
+
+    ggml_tensor_extra_cl * extra0 = (ggml_tensor_extra_cl *) src0->extra;
+    ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *) src1->extra;
+    ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *) dst->extra;
+    const cl_ulong offset0 = extra0->offset + src0->view_offs;
+    const cl_ulong offset1 = extra1->offset + src1->view_offs;
+    const cl_ulong offsetd = extrad->offset + dst->view_offs;
+
+    const int n_tile_size = 32;
+    const int max_post_router_tile = (ne20 * ne21 / n_tile_size) + ne02;
+    cl_int status;
+
+    if ((strstr(src0->name, "as") != NULL) || backend_ctx->toggle_reorder) {
+        moe_router_reoerder(backend, src2, ne20);
+        backend_ctx->toggle_reorder = false;
+    }
+
+    cl_buffer_region region;
+    region.origin = 0;
+    region.size = sizeof(int) * max_post_router_tile * n_tile_size;
+    cl_mem buf_src2 = clCreateSubBuffer(backend_ctx->prealloc_post_router.buffer, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
+    CL_CHECK(status);
+
+    region.origin = 0;
+    region.size = sizeof(short) * max_post_router_tile;
+    cl_mem buf_src2_emap = clCreateSubBuffer(backend_ctx->prealloc_emap.buffer, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
+    CL_CHECK(status);
+
+    // reorder activations: tokens grouped by expert into tiles of 32
+    region.origin = offset1;
+    region.size = (size_t) ne10 * ne11 * ne12 * sizeof(float);
+    cl_mem sub_buf_src1_pre = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
+    CL_CHECK(status);
+
+    region.origin = 0;
+    region.size = (size_t) ne00 * max_post_router_tile * n_tile_size * sizeof(float);
+    backend_ctx->prealloc_act_trans.allocate(backend_ctx->context, region.size);
+    cl_mem buf_src1_reordered = clCreateSubBuffer(backend_ctx->prealloc_act_trans.buffer, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
+    CL_CHECK(status);
+    cl_image_format image_format_buf_src1 = {CL_RGBA, CL_FLOAT};
+    cl_image_desc image_desc_buf_src1 = {CL_MEM_OBJECT_IMAGE1D_BUFFER, static_cast<size_t>((size_t) ne00 * max_post_router_tile * n_tile_size / 4), 0,0,0,0,0,0,0, {buf_src1_reordered}};
+    cl_mem image_src1_reordered = clCreateImage(backend_ctx->context, CL_MEM_READ_ONLY, &image_format_buf_src1, &image_desc_buf_src1, NULL, &status);
+    CL_CHECK(status);
+
+    const unsigned int ne00_u = (unsigned int) ne00;
+    const unsigned int tile_u = (unsigned int) n_tile_size;
+    cl_kernel rk = backend_ctx->mul_mat_id.kernel_moe_reorder_b;
+    CL_CHECK(clSetKernelArg(rk, 0, sizeof(cl_mem),         &sub_buf_src1_pre));
+    CL_CHECK(clSetKernelArg(rk, 1, sizeof(cl_mem),         &buf_src2));
+    CL_CHECK(clSetKernelArg(rk, 2, sizeof(cl_mem),         &buf_src1_reordered));
+    CL_CHECK(clSetKernelArg(rk, 3, sizeof(cl_mem),         &(backend_ctx->prealloc_total_tiles.buffer)));
+    CL_CHECK(clSetKernelArg(rk, 4, sizeof(unsigned int),   &ne00_u));
+    CL_CHECK(clSetKernelArg(rk, 5, sizeof(unsigned short), &map_ratio));
+    CL_CHECK(clSetKernelArg(rk, 6, sizeof(unsigned int),   &tile_u));
+    size_t reorder_b_local_size[3]  = {256, 1, 1};
+    size_t reorder_b_global_size[3] = {static_cast<size_t>(((ne00 / 4) + 255) / 256 * 256), static_cast<size_t>(max_post_router_tile * n_tile_size), 1};
+    backend_ctx->enqueue_ndrange_kernel(rk, 3, reorder_b_global_size, reorder_b_local_size, dst);
+
+    region.origin = offsetd;
+    region.size = (size_t) ne0 * ne1 * ne2 * sizeof(float);
+    cl_mem sub_buf_dst = clCreateSubBuffer(extrad->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
+    CL_CHECK(status);
+    cl_image_format image_format_buf_dst = {CL_R, CL_FLOAT};
+    cl_image_desc image_desc_buf_dst = {CL_MEM_OBJECT_IMAGE1D_BUFFER, static_cast<size_t>((size_t) ne0 * ne1 * ne2), 0,0,0,0,0,0,0, {sub_buf_dst}};
+    cl_mem buf_dst_image = clCreateImage(backend_ctx->context, CL_MEM_WRITE_ONLY, &image_format_buf_dst, &image_desc_buf_dst, NULL, &status);
+    CL_CHECK(status);
+
+    const unsigned int ne01_u = (unsigned int) ne01;
+    int a = 0;
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),       &extra0->data_device));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong),     &offset0));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),       &image_src1_reordered));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),       &buf_src2));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),       &buf_src2_emap));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),       &buf_dst_image));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),       &(backend_ctx->prealloc_total_tiles.buffer)));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(unsigned int), &ne00_u));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(unsigned int), &ne01_u));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong),     &nb01));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong),     &nb02));
+    if (grid_img != nullptr) {
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &grid_img));
+    }
+
+    size_t local_size[3]  = {64, 1, 1};
+    size_t global_size[3] = {64, static_cast<size_t>((ne01 + 63) / 64), static_cast<size_t>(max_post_router_tile)};
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_size, local_size, dst);
+
+    clReleaseMemObject(sub_buf_src1_pre);
+    clReleaseMemObject(buf_src1_reordered);
+    clReleaseMemObject(image_src1_reordered);
+    clReleaseMemObject(buf_src2);
+    clReleaseMemObject(buf_src2_emap);
+    clReleaseMemObject(sub_buf_dst);
+    clReleaseMemObject(buf_dst_image);
+    return true;
+}
+#endif // GGML_OPENCL_USE_ADRENO_KERNELS
 
 // The prebuilt q4_K / q6_K MoE dp4a GEMMs of kernel library 0.0.14+. On the X2-90 the
 // q6_K one is faster than the f32 prebuilt GEMM q6_K MoE otherwise takes, so it is on by
@@ -4132,6 +4269,12 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
         case GGML_TYPE_IQ4_XS: {
             // AoS expert blocks (ggml_cl_iq4xs_is_split never splits a 3-D tensor), one
             // GEMV per (token, expert slot). Keeps unsloth's IQ4_XS expert layers on the GPU.
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+            if (ggml_cl_moe_gemm_iq_aos(backend, src0, src1, src2, dst,
+                                        backend_ctx->mul_mat_id.kernel_gemm_moe_iq4_xs_f32_aos, nullptr)) {
+                return;
+            }
+#endif
             kernel = backend_ctx->mul_mat_id.kernel_mul_mv_id_iq4_xs_f32;
             GGML_ASSERT(kernel != nullptr);
 
@@ -4177,23 +4320,34 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
             // AoS expert blocks, one GEMV per (token, expert slot); the kernels are the
             // dense AoS GEMVs with MUL_MAT_ID addressing (unsloth UD-IQ1/IQ2 quants).
             cl_mem grid_img = nullptr;
+            cl_kernel gemm  = nullptr;
             switch (src0->type) {
                 case GGML_TYPE_IQ2_XXS:
                     kernel   = backend_ctx->mul_mat_id.kernel_mul_mv_id_iq2_xxs_f32;
+                    gemm     = backend_ctx->mul_mat_id.kernel_gemm_moe_iq2_xxs_f32_aos;
                     grid_img = backend_ctx->iq2xxs_grid_img;
                     break;
                 case GGML_TYPE_IQ2_XS:
                     kernel   = backend_ctx->mul_mat_id.kernel_mul_mv_id_iq2_xs_f32;
+                    gemm     = backend_ctx->mul_mat_id.kernel_gemm_moe_iq2_xs_f32_aos;
                     grid_img = backend_ctx->iq2xs_grid_img;
                     break;
                 case GGML_TYPE_IQ2_S:
                     kernel = backend_ctx->mul_mat_id.kernel_mul_mv_id_iq2_s_f32;
+                    gemm   = backend_ctx->mul_mat_id.kernel_gemm_moe_iq2_s_f32_aos;
                     break;
                 default:
                     kernel = backend_ctx->mul_mat_id.kernel_mul_mv_id_iq1_m_f32;
+                    gemm   = backend_ctx->mul_mat_id.kernel_gemm_moe_iq1_m_f32_aos;
                     break;
             }
             GGML_ASSERT(kernel != nullptr);
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+            if (ggml_cl_moe_gemm_iq_aos(backend, src0, src1, src2, dst, gemm, grid_img)) {
+                return;
+            }
+#endif
+            GGML_UNUSED(gemm);
 
             if (backend_ctx->gpu_family == INTEL) {
                 sgs  = 16;
