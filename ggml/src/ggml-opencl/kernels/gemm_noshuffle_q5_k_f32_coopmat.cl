@@ -1,5 +1,9 @@
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #pragma OPENCL EXTENSION cl_qcom_kernel_cooperative_matrix : enable
+#pragma OPENCL EXTENSION cl_khr_subgroups : enable
+#pragma OPENCL EXTENSION cl_ext_long_vector : enable
+
+#define N_SG 2 // number of subgroups in a work group
 
 // Q5_K x F32 GEMM with cl_qcom_kernel_cooperative_matrix: one 64x64 f16 C tile per wave,
 // A dequantized in registers, B packed by kernel_pack_b_f16_coopmat.
@@ -11,22 +15,11 @@ typedef half mat_b_t __attribute__((qcom_coop_mat(CLK_COOPERATIVE_MATRIX_SCOPE_S
 typedef half mat_c_t __attribute__((qcom_coop_mat(CLK_COOPERATIVE_MATRIX_SCOPE_SUBGROUP_QCOM, 64, 64, CLK_COOPERATIVE_MATRIX_ACCUMULATOR_QCOM)));
 
 typedef half half1024 __attribute__((ext_vector_type(1024)));
-typedef half half4096 __attribute__((ext_vector_type(4096)));
 
 typedef union {
     half1024 v;
     half16   h;
 } a_row_t;
-
-typedef union {
-    half4096 v;
-    struct {
-        half16 h0;
-        half16 h1;
-        half16 h2;
-        half16 h3;
-    } s;
-} c_row_t;
 
 inline half8 dequant8(uint v, uint h, half scale, half nminv) {
     uint4 t;
@@ -152,13 +145,17 @@ kernel void kernel_gemm_noshuffle_q5_k_f32_coopmat(
         STEP64(S.s2, Nm.s2, S.s3, Nm.s3)
     }
 
-    c_row_t uc;
-    uc.v = __builtin_astype(acc, half4096);
+    local half lc[N_SG][64 * 64];
+    local half * lt = lc[get_local_id(2)];
+    qcom_coop_mat_store(lt, acc, CLK_COOPERATIVE_MATRIX_LAYOUT_ROW_MAJOR_QCOM, 64);
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
 
     global float * p = (global float *)(dst + offsetd) + (ulong)tn * 64 * M + row + lane;
     const int nv = N - tn * 64;
-    store_c16(p, uc.s.h0,  0, nv, M);
-    store_c16(p, uc.s.h1, 16, nv, M);
-    store_c16(p, uc.s.h2, 32, nv, M);
-    store_c16(p, uc.s.h3, 48, nv, M);
+    const local half * cr = lt + lane * 64;
+
+    store_c16(p, vload16(0, cr),  0, nv, M);
+    store_c16(p, vload16(1, cr), 16, nv, M);
+    store_c16(p, vload16(2, cr), 32, nv, M);
+    store_c16(p, vload16(3, cr), 48, nv, M);
 }

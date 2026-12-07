@@ -4511,8 +4511,9 @@ static bool ggml_cl_mul_mat_coopmat(ggml_backend_opencl_context * backend_ctx, c
     CL_CHECK(clSetKernelArg(kernel, ka++, sizeof(int),      &M));
     CL_CHECK(clSetKernelArg(kernel, ka++, sizeof(int),      &N));
 
-    size_t c_local[3]  = { 64, 1, 4 };
-    size_t c_global[3] = { 64, (size_t)(M / 64), (size_t)CEIL_DIV(n_tiles, 4) * 4 };
+    const int n_sg = 2; // must match N_SG in the kernels
+    size_t c_local[3]  = { 64, 1, (size_t)n_sg };
+    size_t c_global[3] = { 64, (size_t)(M / 64), (size_t)CEIL_DIV(n_tiles, n_sg) * n_sg };
     backend_ctx->enqueue_ndrange_kernel(kernel, 3, c_global, c_local, dst);
     return true;
 }
