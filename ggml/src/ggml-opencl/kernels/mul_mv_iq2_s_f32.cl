@@ -446,6 +446,9 @@ kernel void kernel_mul_mv_iq2_s_f32(
 // 2-3 bit weight bytes (4 left it at 4x the weight traffic); the host sizes the grid with it
 #define MVID_NDST 8
 
+// the MUL_MAT_ID GEMV reads the grid through the image, as the iq2_xxs/iq2_xs ones do
+#define IQID_GRID(i) (read_imageui(grid_img, (int)(i)).x)
+
 inline uint iqid_signs(uint code7) {
     return code7 | ((uint)(popcount(code7) & 1u) << 7);
 }
@@ -483,7 +486,8 @@ kernel void kernel_mul_mv_id_iq2_s_f32(
         int ne21,
         ulong nb21,
         int ne0,
-        int ne1
+        int ne1,
+        __read_only image1d_buffer_t grid_img
 ) {
     src0 = src0 + offset0;
     src1 = src1 + offset1;
@@ -567,8 +571,8 @@ kernel void kernel_mul_mv_id_iq2_s_f32(
                 uint  gi = (uint)qsb[l] | (((uint)qhb << (8-2*l)) & 0x300);
                 uchar sg = sgb[l];
 #endif
-                float a = dot(yv[2*l+0], iqid_vals(iq2s_grid[2*gi+0], sg, 0u))
-                        + dot(yv[2*l+1], iqid_vals(iq2s_grid[2*gi+1], sg, 4u));
+                float a = dot(yv[2*l+0], iqid_vals(IQID_GRID(2*gi+0), sg, 0u))
+                        + dot(yv[2*l+1], iqid_vals(IQID_GRID(2*gi+1), sg, 4u));
                 if (l < 2) alo += a; else ahi += a;
             }
 
