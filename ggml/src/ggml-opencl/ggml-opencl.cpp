@@ -5726,6 +5726,9 @@ static void ggml_cl_rec_cache_clear(ggml_backend_opencl_context * backend_ctx) {
     for (auto & e : backend_ctx->rec_cache) {
         if (e.rec) {
             backend_ctx->clReleaseRecordingQCOM(e.rec);
+            for (cl_recording_qcom r : e.more) {
+                backend_ctx->clReleaseRecordingQCOM(r);
+            }
             g_cl_rec_live--;
         }
         ggml_cl_rec_release_list(e.kept);
@@ -5783,6 +5786,9 @@ static ggml_cl_rec_entry * ggml_cl_rec_cache_lookup(ggml_backend_opencl_context 
         }
         if (cache[lru].rec) {
             backend_ctx->clReleaseRecordingQCOM(cache[lru].rec);
+            for (cl_recording_qcom r : cache[lru].more) {
+                backend_ctx->clReleaseRecordingQCOM(r);
+            }
             g_cl_rec_live--;
         }
         ggml_cl_rec_release_list(cache[lru].kept);
@@ -5856,13 +5862,10 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
     entry->last = ++backend_ctx->rec_tick;
 
     if (entry->rec == nullptr) {
-        // Size guard: avoid overrunning the driver's max recording size. Most
-        // compute nodes emit a single dispatch; a small headroom factor covers
-        // ops that emit a few. If the estimate exceeds the cap, run normally.
         // A graph without compute nodes has nothing to record (and an empty
-        // recording cannot be enqueued).
-        if (entry->fp.empty() || (backend_ctx->rec_max_size != 0 &&
-            entry->fp.size() * 2 > backend_ctx->rec_max_size)) {
+        // recording cannot be enqueued). A graph larger than the driver's max
+        // recording size is captured in chunks (see rec_chunk_cap).
+        if (entry->fp.empty()) {
             ggml_backend_opencl_exec_graph_nodes(backend, cgraph);
             return GGML_STATUS_SUCCESS;
         }
@@ -5892,6 +5895,12 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
         }
 
         backend_ctx->rec_dispatch_count = 0;
+        backend_ctx->rec_cur       = rec;
+        backend_ctx->rec_done.clear();
+        backend_ctx->rec_chunk_n   = 0;
+        backend_ctx->rec_chunk_err = false;
+        // headroom under the driver cap: one op may emit a few dispatches past the check
+        backend_ctx->rec_chunk_cap = backend_ctx->rec_max_size != 0 ? backend_ctx->rec_max_size * 3 / 4 : 0;
         backend_ctx->rec_active = true;
         g_cl_rec_queue     = backend_ctx->rec_queue;
         g_cl_rec_poison    = nullptr;
@@ -5903,12 +5912,26 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
         g_cl_rec_capturing = false;
         backend_ctx->rec_active = false;
         g_cl_rec_cap_new.clear();   // still alive after the capture: owned by whoever made them
+        rec = backend_ctx->rec_cur; // the last chunk; the earlier ones are in rec_done
+        backend_ctx->rec_cur = nullptr;
+        std::vector<cl_recording_qcom> chunks = std::move(backend_ctx->rec_done);
+        backend_ctx->rec_done.clear();
+        auto release_chunks = [&]() {
+            for (cl_recording_qcom r : chunks) {
+                backend_ctx->clReleaseRecordingQCOM(r);
+            }
+            chunks.clear();
+        };
+        if (backend_ctx->rec_chunk_err && !g_cl_rec_poison) {
+            g_cl_rec_poison = "a recording chunk switch failing";
+        }
 
         if (g_cl_rec_poison) {
             // Not recordable: drop the capture and run the graph normally. What the ops did on
             // the live queue while capturing only touched their own scratch.
             backend_ctx->clEndRecordingQCOM(rec);
             backend_ctx->clReleaseRecordingQCOM(rec);
+            release_chunks();
             ggml_cl_rec_release_list(g_cl_rec_cap_kept);
             if (ggml_cl_graph_has_fa(cgraph)) {
                 backend_ctx->rec_fa_blocked = true;
@@ -5928,20 +5951,22 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
             // enqueued (CL_INVALID_OPERATION). Run the graph normally.
             backend_ctx->clEndRecordingQCOM(rec);
             backend_ctx->clReleaseRecordingQCOM(rec);
+            release_chunks();
             ggml_cl_rec_release_list(g_cl_rec_cap_kept);
             ggml_backend_opencl_exec_graph_nodes(backend, cgraph);
             return GGML_STATUS_SUCCESS;
         }
 
         if (s_log && s_record_count < 2) {
-            fprintf(stderr, "ggml_opencl: recorded %d dispatches (%zu compute nodes, max %u)\n",
-                backend_ctx->rec_dispatch_count, entry->fp.size(), backend_ctx->rec_max_size);
+            fprintf(stderr, "ggml_opencl: recorded %d dispatches in %zu recording(s) (%zu compute nodes, max %u)\n",
+                backend_ctx->rec_dispatch_count, chunks.size() + 1, entry->fp.size(), backend_ctx->rec_max_size);
         }
 
         err = backend_ctx->clEndRecordingQCOM(rec);
         if (err != CL_SUCCESS) {
             if (s_log) GGML_LOG_INFO("ggml_opencl: clEndRecordingQCOM failed (err %d) — disabling recordable queue\n", err);
             backend_ctx->clReleaseRecordingQCOM(rec);
+            release_chunks();
             ggml_cl_rec_release_list(g_cl_rec_cap_kept);
             backend_ctx->rec_enabled = false;
             ggml_cl_rec_cache_clear(backend_ctx);
@@ -5949,7 +5974,10 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
             ggml_backend_opencl_exec_graph_nodes(backend, cgraph);
             return GGML_STATUS_SUCCESS;
         }
-        entry->rec  = rec;
+        // replay order: the earlier chunks, then the last one
+        chunks.push_back(rec);
+        entry->rec  = chunks[0];
+        entry->more.assign(chunks.begin() + 1, chunks.end());
         entry->kept = std::move(g_cl_rec_cap_kept);
         g_cl_rec_cap_kept.clear();
         g_cl_rec_live++;
@@ -5970,6 +5998,9 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
         0, NULL,   // local work sizes
         0, NULL, NULL);
     CL_CHECK(err);
+    for (cl_recording_qcom r : entry->more) {
+        CL_CHECK(backend_ctx->clEnqueueRecordingQCOM(backend_ctx->queue, r, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, NULL));
+    }
     s_replay_count++;
 
     if (s_log && (s_replay_count % 64) == 0) {
