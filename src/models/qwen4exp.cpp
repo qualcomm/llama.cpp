@@ -702,7 +702,20 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    if (model.output_mtp_draft) {
+        // reduced draft vocabulary: scatter its logits into a -inf row of the full vocabulary
+        cur = build_lora_mm(model.output_mtp_draft, cur);
+        const int64_t n_draft   = cur->ne[0];
+        const int64_t n_outputs = cur->ne[1];
+        const int64_t n_vocab   = model.output->ne[1];
+        ggml_tensor * logits = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab, n_outputs), -INFINITY);
+        cur = ggml_set_rows(ctx0, logits,
+                ggml_reshape_3d(ctx0, cur,               1,       n_draft, n_outputs),
+                ggml_reshape_3d(ctx0, model.mtp_d2t, n_draft, 1,       1));
+        cur = ggml_reshape_2d(ctx0, cur, n_vocab, n_outputs);
+    } else {
+        cur = build_lora_mm(model.output, cur);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }

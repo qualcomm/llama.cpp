@@ -2165,8 +2165,97 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_tensors_hadamard();
+    load_tensors_mtp_draft_vocab(ml);
 
     return true;
+}
+
+// The MTP drafter only proposes tokens, the target verifies them, so its lm head may cover a
+// reduced vocabulary: the head is most of a draft step on a 248k-token vocabulary.
+// LLAMA_MTP_DRAFT_VOCAB names a file of token ids (most frequent first); LLAMA_MTP_DRAFT_VOCAB_K
+// keeps the first K of them. The rows are read from the model file and uploaded beside the head.
+void llama_model_base::load_tensors_mtp_draft_vocab(llama_model_loader & ml) {
+    const char * path = getenv("LLAMA_MTP_DRAFT_VOCAB");
+    if (path == nullptr || *path == '\0' || hparams.n_layer_nextn == 0 || output == nullptr || output->buffer == nullptr) {
+        return;
+    }
+
+    const int64_t n_vocab = output->ne[1];
+    int64_t k_max = n_vocab;
+    if (const char * ks = getenv("LLAMA_MTP_DRAFT_VOCAB_K")) {
+        k_max = std::max<int64_t>(1, atoll(ks));
+    }
+
+    std::vector<int64_t> ids;
+    {
+        FILE * f = fopen(path, "r");
+        if (f == nullptr) {
+            LLAMA_LOG_WARN("%s: cannot open %s, using the full MTP head\n", __func__, path);
+            return;
+        }
+        std::vector<bool> seen(n_vocab, false);
+        long long v;
+        while ((int64_t) ids.size() < k_max && fscanf(f, "%lld", &v) == 1) {
+            if (v >= 0 && v < n_vocab && !seen[v]) {
+                seen[v] = true;
+                ids.push_back(v);
+            }
+        }
+        fclose(f);
+    }
+    if (ids.empty()) {
+        return;
+    }
+    std::sort(ids.begin(), ids.end());
+    const int64_t n_draft = (int64_t) ids.size();
+
+    const auto * w = ml.get_weight(ggml_get_name(output));
+    const size_t row_size = ggml_row_size(output->type, output->ne[0]);
+    if (w == nullptr || output->nb[1] != row_size) {
+        LLAMA_LOG_WARN("%s: %s is not a plain row-major file tensor, using the full MTP head\n", __func__, ggml_get_name(output));
+        return;
+    }
+
+    std::vector<uint8_t> rows((size_t) n_draft * row_size);
+    {
+        llama_file * file = ml.files.at(w->idx).get();
+        for (int64_t j = 0; j < n_draft; ++j) {
+            file->seek(w->offs + (size_t) ids[j] * row_size, SEEK_SET);
+            file->read_raw(rows.data() + (size_t) j * row_size, row_size);
+        }
+    }
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ 2*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx { ggml_init(params) };
+    if (!ctx) {
+        throw std::runtime_error("failed to create the MTP draft vocab context");
+    }
+    ggml_tensor * head = ggml_new_tensor_2d(ctx.get(), output->type, output->ne[0], n_draft);
+    ggml_set_name(head, "output_mtp_draft.weight");
+    ggml_tensor * d2t_ids = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, n_draft);
+    ggml_set_name(d2t_ids, "mtp_d2t");
+
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(output->buffer);
+    ggml_backend_buffer_ptr buffer { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+    if (!buffer) {
+        throw std::runtime_error(format("unable to allocate %s MTP draft vocab buffer", ggml_backend_buft_name(buft)));
+    }
+    ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_tensor_set(head, rows.data(), 0, rows.size());
+    ggml_backend_tensor_set(d2t_ids, ids.data(), 0, ids.size() * sizeof(int64_t));
+
+    std::vector<ggml_backend_buffer_ptr> buffers;
+    buffers.emplace_back(std::move(buffer));
+    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
+
+    output_mtp_draft = head;
+    mtp_d2t          = d2t_ids;
+    LLAMA_LOG_INFO("%s: MTP draft head %lld of %lld tokens (%.1f MiB, %s)\n", __func__,
+            (long long) n_draft, (long long) n_vocab, rows.size() / 1048576.0, ggml_backend_buft_name(buft));
 }
 
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)
