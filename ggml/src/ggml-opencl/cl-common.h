@@ -1419,6 +1419,7 @@ struct ggml_backend_opencl_context {
     int       q6k_flat_num_args = 17;  // 18 when built with ADRENO_OLD_COMPILER
     int       q6k_mc2_ndst = 0;   // N_DST each variant was built with
     int       q6k_mc4_ndst = 0;
+    int       q6k_mc3_ndst = 0;
     // [size_idx][kda][tgpp] where size_idx: 0=S_V=16, 1=32, 2=64, 3=128; kda: 0 or 1.
     // tgpp 0 = TG variant (COLS_PER_LANE_GROUP=1), tgpp 1 = prefill variant (COLS_PER_LANE_GROUP=4).
     // [size_idx][kda][tgpp][replay]; replay 1 = the -DREPLAY=1 build for ggml_gated_delta_net_ext

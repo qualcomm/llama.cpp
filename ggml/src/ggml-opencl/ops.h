@@ -973,6 +973,7 @@ struct ggml_opencl_mul_mat_kernels {
     cl_kernel kernel_quant_a_q8_1_i = nullptr;
     cl_kernel kernel_mul_mv_q6_K_f32_flat_mc2 = nullptr;
     cl_kernel kernel_mul_mv_q6_K_f32_flat_mc4 = nullptr;
+    cl_kernel kernel_mul_mv_q6_K_f32_flat_mc3 = nullptr;
     cl_kernel kernel_mul_mv_q8_0_f32_flat_mc2 = nullptr;
     cl_kernel kernel_mul_mv_q8_0_f32_flat_mc4 = nullptr;
     cl_kernel kernel_mul_mat_q8_0_f32_kq_gen = nullptr;

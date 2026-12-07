@@ -867,6 +867,10 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
                   &backend_ctx->mul_mat.kernel_mul_mv_q6_K_f32_flat_mc2, &backend_ctx->q6k_mc2_ndst },
                 { 4, intel ? 2 : 4, "GGML_OPENCL_Q6K_MC4_N_DST",
                   &backend_ctx->mul_mat.kernel_mul_mv_q6_K_f32_flat_mc4, &backend_ctx->q6k_mc4_ndst },
+                // 3 columns = a 2-draft MTP verify batch; mc4 there spends a quarter of its
+                // accumulators and activation registers on a clamped padding column
+                { 3, intel ? 2 : 4, "GGML_OPENCL_Q6K_MC3_N_DST",
+                  &backend_ctx->mul_mat.kernel_mul_mv_q6_K_f32_flat_mc3, &backend_ctx->q6k_mc3_ndst },
             };
 
             for (auto & v : variants) {
@@ -11285,6 +11289,11 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
                 kernel        = backend_ctx->mul_mat.kernel_mul_mv_q6_K_f32_flat_mc2;
                 ndst          = backend_ctx->q6k_mc2_ndst;
                 ncols_per_wg  = 2;
+            } else if (ne11 == 3 && ggml_cl_mc_gemv_ok(backend_ctx) && ggml_cl_env_flag("GGML_OPENCL_Q6K_MC3") &&
+                       backend_ctx->mul_mat.kernel_mul_mv_q6_K_f32_flat_mc3 != nullptr) {
+                kernel        = backend_ctx->mul_mat.kernel_mul_mv_q6_K_f32_flat_mc3;
+                ndst          = backend_ctx->q6k_mc3_ndst;
+                ncols_per_wg  = 3;
             } else if (ne11 > 1 && ggml_cl_mc_gemv_ok(backend_ctx) &&
                        backend_ctx->mul_mat.kernel_mul_mv_q6_K_f32_flat_mc4 != nullptr) {
                 kernel        = backend_ctx->mul_mat.kernel_mul_mv_q6_K_f32_flat_mc4;
