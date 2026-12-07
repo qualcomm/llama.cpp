@@ -5892,6 +5892,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
         }
 
         backend_ctx->rec_dispatch_count = 0;
+        backend_ctx->rec_enqueue_err    = CL_SUCCESS;
         backend_ctx->rec_active = true;
         g_cl_rec_queue     = backend_ctx->rec_queue;
         g_cl_rec_poison    = nullptr;
@@ -5903,6 +5904,9 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
         g_cl_rec_capturing = false;
         backend_ctx->rec_active = false;
         g_cl_rec_cap_new.clear();   // still alive after the capture: owned by whoever made them
+        if (backend_ctx->rec_enqueue_err != CL_SUCCESS && g_cl_rec_poison == nullptr) {
+            g_cl_rec_poison = "a dispatch the driver would not record";
+        }
 
         if (g_cl_rec_poison) {
             // Not recordable: drop the capture and run the graph normally. What the ops did on
@@ -5910,7 +5914,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
             backend_ctx->clEndRecordingQCOM(rec);
             backend_ctx->clReleaseRecordingQCOM(rec);
             ggml_cl_rec_release_list(g_cl_rec_cap_kept);
-            if (ggml_cl_graph_has_fa(cgraph)) {
+            if (ggml_cl_graph_has_fa(cgraph) && backend_ctx->rec_enqueue_err == CL_SUCCESS) {
                 backend_ctx->rec_fa_blocked = true;
                 fprintf(stderr, "ggml_opencl: recordable queue: graphs with FLASH_ATTN_EXT are not recordable here (%s while capturing); they run normally\n",
                         g_cl_rec_poison);

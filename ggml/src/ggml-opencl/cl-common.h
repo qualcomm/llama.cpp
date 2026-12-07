@@ -1155,6 +1155,7 @@ struct ggml_backend_opencl_context {
     bool                            rec_active = false; // true while capturing into rec_queue
     bool                            rec_fa_blocked = false; // a FLASH_ATTN_EXT path could not be recorded
     int                             rec_dispatch_count = 0; // dispatches in the last capture
+    cl_int                          rec_enqueue_err = CL_SUCCESS; // first failed enqueue in the current capture
 
     // On-disk compiled-program cache (opt-in via GGML_OPENCL_KERNEL_CACHE_DIR).
     cl_program_cache_state program_cache;
@@ -1571,8 +1572,22 @@ struct ggml_backend_opencl_context {
         // have profiling enabled, so skip the profiling path entirely.
         if (rec_active) {
             GGML_UNUSED(tensor);
+            // Some drivers reject dispatches that the live queue accepts (the 840 on 889.0 returns
+            // CL_INVALID_OPERATION). Note the first error and skip the rest of the capture; the
+            // caller then drops the recording and runs the graph on the live queue.
+            if (rec_enqueue_err != CL_SUCCESS) {
+                return;
+            }
             rec_dispatch_count++;
-            CL_CHECK(clEnqueueNDRangeKernel(rec_queue, kernel, work_dim, NULL, global_work_size, local_work_size, 0, NULL, NULL));
+            const cl_int err = clEnqueueNDRangeKernel(rec_queue, kernel, work_dim, NULL, global_work_size, local_work_size, 0, NULL, NULL);
+            if (err != CL_SUCCESS) {
+                rec_enqueue_err = err;
+                char name[128] = {0};
+                clGetKernelInfo(kernel, CL_KERNEL_FUNCTION_NAME, sizeof(name) - 1, name, NULL);
+                fprintf(stderr, "ggml_opencl: recordable queue rejected %s (err %d, global %zu,%zu,%zu)\n", name, err,
+                        global_work_size[0], work_dim > 1 ? global_work_size[1] : (size_t) 1,
+                        work_dim > 2 ? global_work_size[2] : (size_t) 1);
+            }
             return;
         }
 #ifdef GGML_OPENCL_PROFILING
