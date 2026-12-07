@@ -4321,7 +4321,8 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
         case GGML_TYPE_IQ1_M: {
             // AoS expert blocks, one GEMV per (token, expert slot); the kernels are the
             // dense AoS GEMVs with MUL_MAT_ID addressing (unsloth UD-IQ1/IQ2/IQ3 quants).
-            cl_mem grid_img = nullptr;
+            cl_mem grid_img = nullptr;  // for the GEMM, only the types whose GEMM takes one
+            cl_mem mv_grid  = nullptr;  // for the GEMV
             cl_kernel gemm  = nullptr;
             switch (src0->type) {
                 case GGML_TYPE_IQ2_XXS:
@@ -4335,12 +4336,14 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     grid_img = backend_ctx->iq2xs_grid_img;
                     break;
                 case GGML_TYPE_IQ2_S:
-                    kernel = backend_ctx->mul_mat_id.kernel_mul_mv_id_iq2_s_f32;
-                    gemm   = backend_ctx->mul_mat_id.kernel_gemm_moe_iq2_s_f32_aos;
+                    kernel  = backend_ctx->mul_mat_id.kernel_mul_mv_id_iq2_s_f32;
+                    gemm    = backend_ctx->mul_mat_id.kernel_gemm_moe_iq2_s_f32_aos;
+                    mv_grid = backend_ctx->iq2s_grid_img;
                     break;
                 case GGML_TYPE_IQ3_XXS:
-                    kernel = backend_ctx->mul_mat_id.kernel_mul_mv_id_iq3_xxs_f32;
-                    gemm   = backend_ctx->mul_mat_id.kernel_gemm_moe_iq3_xxs_f32_aos;
+                    kernel  = backend_ctx->mul_mat_id.kernel_mul_mv_id_iq3_xxs_f32;
+                    gemm    = backend_ctx->mul_mat_id.kernel_gemm_moe_iq3_xxs_f32_aos;
+                    mv_grid = backend_ctx->iq3xxs_grid_img;
                     break;
                 case GGML_TYPE_IQ3_S:
                     kernel = backend_ctx->mul_mat_id.kernel_mul_mv_id_iq3_s_f32;
@@ -4399,9 +4402,13 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
             CL_CHECK(clSetKernelArg(kernel, 18, sizeof(cl_ulong), &nb21));
             CL_CHECK(clSetKernelArg(kernel, 19, sizeof(int),      &ne0));
             CL_CHECK(clSetKernelArg(kernel, 20, sizeof(int),      &ne1));
-            if (src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ2_XS) {
-                GGML_ASSERT(grid_img != nullptr);
-                CL_CHECK(clSetKernelArg(kernel, 21, sizeof(cl_mem), &grid_img));
+            if (src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ2_XS ||
+                src0->type == GGML_TYPE_IQ2_S   || src0->type == GGML_TYPE_IQ3_XXS) {
+                if (mv_grid == nullptr) {
+                    mv_grid = grid_img;
+                }
+                GGML_ASSERT(mv_grid != nullptr);
+                CL_CHECK(clSetKernelArg(kernel, 21, sizeof(cl_mem), &mv_grid));
             }
             break;
         }

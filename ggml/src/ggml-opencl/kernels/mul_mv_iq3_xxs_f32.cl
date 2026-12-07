@@ -232,6 +232,9 @@ kernel void kernel_mul_mv_iq3_xxs_f32(
 // 2-3 bit weight bytes (4 left it at 4x the weight traffic); the host sizes the grid with it
 #define MVID_NDST 8
 
+// the MUL_MAT_ID GEMV reads the grid through the image, as the iq2_xxs/iq2_xs ones do
+#define IQID_GRID(i) (read_imageui(grid_img, (int)(i)).x)
+
 inline uint iqid_signs(uint code7) {
     return code7 | ((uint)(popcount(code7) & 1u) << 7);
 }
@@ -269,7 +272,8 @@ kernel void kernel_mul_mv_id_iq3_xxs_f32(
         int ne21,
         ulong nb21,
         int ne0,
-        int ne1
+        int ne1,
+        __read_only image1d_buffer_t grid_img
 ) {
     src0 = src0 + offset0;
     src1 = src1 + offset1;
@@ -347,11 +351,11 @@ kernel void kernel_mul_mv_id_iq3_xxs_f32(
             for (int l = 0; l < 4; ++l) {
                 const uint signs = iqid_signs((aux32 >> (7*l)) & 127);
 #if IQ_MV_VEC
-                uint  g1 = iq3xxs_grid[qp[l] & 0xff];
-                uint  g2 = iq3xxs_grid[qp[l] >>    8];
+                uint  g1 = IQID_GRID(qp[l] & 0xff);
+                uint  g2 = IQID_GRID(qp[l] >>    8);
 #else
-                uint  g1 = iq3xxs_grid[qs[2*l+0]];
-                uint  g2 = iq3xxs_grid[qs[2*l+1]];
+                uint  g1 = IQID_GRID(qs[2*l+0]);
+                uint  g2 = IQID_GRID(qs[2*l+1]);
 #endif
 
                 acc += dot(yv[2*l+0], iqid_vals(g1, signs, 0u))
