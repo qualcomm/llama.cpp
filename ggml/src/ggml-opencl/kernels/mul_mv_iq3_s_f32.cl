@@ -234,6 +234,32 @@ kernel void kernel_mul_mv_iq3_s_f32(
 }
 
 // ---- MUL_MAT_ID variant (generated from the dense kernel above) ----
+#ifdef cl_khr_subgroup_shuffle
+#pragma OPENCL EXTENSION cl_khr_subgroup_shuffle : enable
+#define IQID_SHUFFLE 1
+#define iqid_shx(v, m) sub_group_shuffle_xor((v), (m))
+#elif defined(cl_qcom_subgroup_shuffle)
+#pragma OPENCL EXTENSION cl_qcom_subgroup_shuffle : enable
+#define IQID_SHUFFLE 1
+#define iqid_shx(v, m) qcom_sub_group_shuffle_xor((v), (m), CLK_SUB_GROUP_SHUFFLE_WIDTH_WAVE_SIZE_QCOM, 0.0f)
+#else
+#define IQID_SHUFFLE 0
+#endif
+
+// rows per row group of the MUL_MAT_ID GEMV: 8 amortize the activation load over enough
+// 3 bit weight bytes; the host sizes the grid with it
+#define MVID_NDST 8
+
+// the MUL_MAT_ID GEMV reads the grid through the image, as the iq2/iq3_xxs ones do
+#define IQID_GRID(i) (read_imageui(grid_img, (int)(i)).x)
+
+// the four signs of a grid half are applied by XOR-ing the float sign bit
+inline float4 iqid_vals(uint gv, uint sgv, uint base) {
+    const uint  s   = sgv >> base;
+    const uint4 sgn = (uint4)(s << 31, s << 30, s << 29, s << 28) & 0x80000000u;
+    return as_float4(as_uint4(convert_float4(as_uchar4(gv))) ^ sgn);
+}
+
 #ifdef INTEL_GPU
 REQD_SUBGROUP_SIZE_16
 #elif defined (ADRENO_GPU)
@@ -260,7 +286,8 @@ kernel void kernel_mul_mv_id_iq3_s_f32(
         int ne21,
         ulong nb21,
         int ne0,
-        int ne1
+        int ne1,
+        __read_only image1d_buffer_t grid_img
 ) {
     src0 = src0 + offset0;
     src1 = src1 + offset1;
@@ -272,6 +299,15 @@ kernel void kernel_mul_mv_id_iq3_s_f32(
 
     int nb = ne00/QK_K;
 
+    // A short row (ne00 < BLOCK_STRIDE super blocks, e.g. the 512-wide MoE down) would leave
+    // the spare ix lanes idle: give them more rows instead. rpg row groups of MVID_NDST rows per
+    // subgroup; the host sizes the grid with the same rpg. Lanes past rpg*nbs (nb not a power
+    // of two) do no work.
+    const int nbs = nb < BLOCK_STRIDE ? nb : BLOCK_STRIDE;
+    const int rpg = BLOCK_STRIDE / nbs;
+    const int ixr = ix / nbs;
+    ix = ix % nbs;
+
     int r0 = get_group_id(0);
     int r1 = get_group_id(1);
     // one z slice per (token, expert slot)
@@ -282,80 +318,102 @@ kernel void kernel_mul_mv_id_iq3_s_f32(
         return;
     }
     const int i11  = idx % ne11;
-    int first_row = (r0 * N_SIMDGROUP + get_sub_group_id()) * N_DST;
+    const int base_row  = (r0 * N_SIMDGROUP + get_sub_group_id()) * rpg * MVID_NDST;
+    const int first_row = base_row + ixr * MVID_NDST;
 
-    ulong offset_src0 = (ulong)first_row*nb01 + (ulong)i02*nb02;
+    ulong offset_src0 = (ulong)i02*nb02;
     ulong offset_src1 = (ulong)i11*nb11 + (ulong)iid1*nb12;
 
     global block_iq3_s * x = (global block_iq3_s *) (src0 + offset_src0);
-    global float         * y = (global float         *) (src1 + offset_src1);
+    global float       * y = (global float       *) (src1 + offset_src1);
 
-    float yl[32];
-    float sumf[N_DST] = {0.f};
+    float4 yv[8];
+    float sumf[MVID_NDST] = {0.f};
     float all_sum;
 
     global float * y4 = y + ix * QK_K + 32 * it;
 
-    for (int ib = ix; ib < nb; ib += BLOCK_STRIDE) {
-        for (int i = 0; i < 32; ++i) {
-            yl[i] = y4[i];
+    for (int ib = (ixr < rpg ? ix : nb); ib < nb; ib += nbs) {
+        for (int i = 0; i < 8; ++i) {
+            yv[i] = vload4(i, y4);
         }
 
         global char * xrow = (global char *)(x + ib);
 
         // keep the trip count fixed and clamp instead of skipping: rows past
-        // ne01 re-read row 0, and their sums are dropped at the store
-        for (int row = 0; row < N_DST; row++) {
-            int rsafe = (first_row + row < ne01) ? row : 0;
+        // ne01 re-read the last row, and their sums are dropped at the store
+        for (int row = 0; row < MVID_NDST; row++) {
+            int rsafe = min(first_row + row, ne01 - 1);
             global block_iq3_s * xb = (global block_iq3_s *)(xrow + rsafe*nb01);
 
             uchar nib = (it & 1) ? (xb->scales[it >> 1] >> 4) : (xb->scales[it >> 1] & 0xf);
             float db  = (float)xb->d * (float)(1 + 2*nib);
 
-            uchar qhb = xb->qh[it];
-            global uchar * qsb = xb->qs + 8*it;
-            global uchar * sgb = xb->signs + 4*it;
+            uint qhb = xb->qh[it];
 
-            float acc = 0.f;
-#if IQ_MV_VEC
             // block is 110 bytes: qs starts at +2 and signs at +74, so both runs
             // are ushort aligned but not uint aligned
-            ushort4 qv = vload4(0, (global ushort *)qsb);
-            ushort2 sv = vload2(0, (global ushort *)sgb);
+            ushort4 qv = vload4(0, (global ushort *)(xb->qs + 8*it));
+            ushort2 sv = vload2(0, (global ushort *)(xb->signs + 4*it));
             ushort  qp[4] = { qv.s0, qv.s1, qv.s2, qv.s3 };
-            ushort  sp[2] = { sv.s0, sv.s1 };
-#endif
+            uint    sw = (uint)sv.s0 | ((uint)sv.s1 << 16);
+
+            float acc = 0.f;
             for (int l = 0; l < 4; ++l) {
-#if IQ_MV_VEC
-                uint i1 = (uint)(qp[l] & 0xff) | (((uint)qhb << (8-2*l)) & 256);
-                uint i2 = (uint)(qp[l] >>    8) | (((uint)qhb << (7-2*l)) & 256);
-                uchar sg = (l & 1) ? (uchar)(sp[l>>1] >> 8) : (uchar)(sp[l>>1] & 0xff);
-#else
-                uint i1 = (uint)qsb[2*l+0] | (((uint)qhb << (8-2*l)) & 256);
-                uint i2 = (uint)qsb[2*l+1] | (((uint)qhb << (7-2*l)) & 256);
-                uchar sg = sgb[l];
-#endif
-                uint g1 = iq3s_grid[i1];
-                uint g2 = iq3s_grid[i2];
-                for (int j = 0; j < 4; ++j) {
-                    acc += yl[8*l+j+0] * (float)((g1 >> (8*j)) & 0xFF) * ((sg & (1 << j))     ? -1.f : 1.f);
-                    acc += yl[8*l+j+4] * (float)((g2 >> (8*j)) & 0xFF) * ((sg & (1 << (j+4))) ? -1.f : 1.f);
-                }
+                const uint i1 = (uint)(qp[l] & 0xff) | ((qhb << (8-2*l)) & 256);
+                const uint i2 = (uint)(qp[l] >>   8) | ((qhb << (7-2*l)) & 256);
+                const uint sg = sw >> (8*l);
+                acc += dot(yv[2*l+0], iqid_vals(IQID_GRID(i1), sg, 0u))
+                     + dot(yv[2*l+1], iqid_vals(IQID_GRID(i2), sg, 4u));
             }
 
             sumf[row] += db * acc;
         }
 
-        y4 += BLOCK_STRIDE * QK_K;
+        y4 += nbs * QK_K;
     }
 
     global float * dst_f32 = (global float *) dst + (ulong)idx*ne0 + (ulong)iid1*ne1*ne0;
 
-    for (int row = 0; row < N_DST; ++row) {
-        all_sum = sub_group_reduce_add(sumf[row]);
-        if (first_row + row < ne01) {
-            if (get_sub_group_local_id() == 0) {
-                dst_f32[first_row + row] = all_sum;
+#if IQID_SHUFFLE && MVID_NDST == 8
+    if ((nbs & (nbs - 1)) == 0) {
+        // Reduce-scatter: the 8 lanes of a super block (it) each end up holding one row,
+        // three xor steps halving the row vector; the remaining lanes of the row group
+        // (nbs*8, a power of two) are folded by a plain butterfly.
+        const uint lane = get_sub_group_local_id();
+        const float4 lo4 = (float4)(sumf[0], sumf[1], sumf[2], sumf[3]);
+        const float4 hi4 = (float4)(sumf[4], sumf[5], sumf[6], sumf[7]);
+        const bool   u1  = (lane & 1u) != 0;
+        const float4 k4  = u1 ? hi4 : lo4;
+        const float4 x4  = u1 ? lo4 : hi4;
+        const float4 s4  = k4 + (float4)(iqid_shx(x4.s0, 1u), iqid_shx(x4.s1, 1u), iqid_shx(x4.s2, 1u), iqid_shx(x4.s3, 1u));
+        const bool   u2  = (lane & 2u) != 0;
+        const float2 k2  = u2 ? s4.hi : s4.lo;
+        const float2 x2  = u2 ? s4.lo : s4.hi;
+        const float2 s2  = k2 + (float2)(iqid_shx(x2.s0, 2u), iqid_shx(x2.s1, 2u));
+        const bool   u3  = (lane & 4u) != 0;
+        float s1 = (u3 ? s2.s1 : s2.s0) + iqid_shx(u3 ? s2.s0 : s2.s1, 4u);
+        // constant masks, every lane shuffling: a shuffle in a loop crashes the Adreno 850 (E17)
+        // compiler, so the fold over the rest of the row group is unrolled and selected
+        const float f8  = iqid_shx(s1, 8u);
+        s1 += nbs >= 2 ? f8  : 0.f;
+        const float f16 = iqid_shx(s1, 16u);
+        s1 += nbs >= 4 ? f16 : 0.f;
+        const float f32 = iqid_shx(s1, 32u);
+        s1 += nbs >= 8 ? f32 : 0.f;
+        const int r = first_row + (int)(((lane & 1u) << 2) | (lane & 2u) | ((lane >> 2) & 1u));
+        if (ix == 0 && ixr < rpg && r < ne01) {
+            dst_f32[r] = s1;
+        }
+        return;
+    }
+#endif
+    for (int g = 0; g < rpg; ++g) {
+        for (int row = 0; row < MVID_NDST; ++row) {
+            all_sum = sub_group_reduce_add(ixr == g ? sumf[row] : 0.f);
+            const int r = base_row + g * MVID_NDST + row;
+            if (r < ne01 && get_sub_group_local_id() == 0) {
+                dst_f32[r] = all_sum;
             }
         }
     }
