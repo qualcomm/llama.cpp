@@ -38,7 +38,7 @@ typedef struct {
 #define N_SG 2  // subgroups per work group
 #define N_SIMDWIDTH 16
 #elif defined (ADRENO_GPU)
-#define N_DST 4
+#define N_DST 8 // 8 rows amortize the per-lane activation load; 16 was only 3% faster on X2
 #define N_SG 2
 #define N_SIMDWIDTH 64
 #endif
@@ -46,18 +46,29 @@ typedef struct {
 // 8 lanes cover one super block, one sub block each
 #define BLOCK_STRIDE (N_SIMDWIDTH/8)
 
+// The nibble's codebook value through a select chain over the table packed as
+// int8 immediates. A __constant table indexed by a divergent nibble is a real
+// load per weight; this is ALU only (-18% kernel time on X2, as for
+// IQ4XS_MV_CB 3 in mul_mv_iq4_xs_f32_flat.cl).
+inline float iq4nl_cbsel_id(uint n) {
+    const uint t01 = (n & 4u) ? 0xF6EADDCFu : 0xBFAD9881u;
+    const uint t23 = (n & 4u) ? 0x71594535u : 0x26190D01u;
+    const uint t   = (n & 8u) ? t23 : t01;
+    return (float)(char)((t >> ((n & 3u) * 8u)) & 0xFFu);
+}
+
 // One packed uint holds 4 quant bytes = 8 weights. yl points at the activation
 // for the first low nibble; the matching high nibbles are 16 slots further on.
 inline float iq4xs_word(uint w, private float * yl) {
     float acc = 0.f;
-    acc += yl[ 0] * kvalues_iq4nl[(w      ) & 0xf];
-    acc += yl[16] * kvalues_iq4nl[(w >>  4) & 0xf];
-    acc += yl[ 1] * kvalues_iq4nl[(w >>  8) & 0xf];
-    acc += yl[17] * kvalues_iq4nl[(w >> 12) & 0xf];
-    acc += yl[ 2] * kvalues_iq4nl[(w >> 16) & 0xf];
-    acc += yl[18] * kvalues_iq4nl[(w >> 20) & 0xf];
-    acc += yl[ 3] * kvalues_iq4nl[(w >> 24) & 0xf];
-    acc += yl[19] * kvalues_iq4nl[(w >> 28) & 0xf];
+    acc += yl[ 0] * iq4nl_cbsel_id((w      ) & 0xf);
+    acc += yl[16] * iq4nl_cbsel_id((w >>  4) & 0xf);
+    acc += yl[ 1] * iq4nl_cbsel_id((w >>  8) & 0xf);
+    acc += yl[17] * iq4nl_cbsel_id((w >> 12) & 0xf);
+    acc += yl[ 2] * iq4nl_cbsel_id((w >> 16) & 0xf);
+    acc += yl[18] * iq4nl_cbsel_id((w >> 20) & 0xf);
+    acc += yl[ 3] * iq4nl_cbsel_id((w >> 24) & 0xf);
+    acc += yl[19] * iq4nl_cbsel_id((w >> 28) & 0xf);
     return acc;
 }
 
