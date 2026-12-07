@@ -4285,7 +4285,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
             } else if (backend_ctx->gpu_family == ADRENO) {
                 sgs  = 64;
                 nsg  = 2;
-                ndst = 4;
+                ndst = 8;
             } else {
                 GGML_ASSERT(false && "TODO: Unknown GPU");
             }
