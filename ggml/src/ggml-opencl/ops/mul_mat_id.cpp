@@ -4316,9 +4316,11 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
         case GGML_TYPE_IQ1_M: {
             // AoS expert blocks, one GEMV per (token, expert slot); the kernels are the
-            // dense AoS GEMVs with MUL_MAT_ID addressing (unsloth UD-IQ1/IQ2 quants).
+            // dense AoS GEMVs with MUL_MAT_ID addressing (unsloth UD-IQ1/IQ2/IQ3 quants).
             cl_mem grid_img = nullptr;
             cl_kernel gemm  = nullptr;
             switch (src0->type) {
@@ -4335,6 +4337,14 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                 case GGML_TYPE_IQ2_S:
                     kernel = backend_ctx->mul_mat_id.kernel_mul_mv_id_iq2_s_f32;
                     gemm   = backend_ctx->mul_mat_id.kernel_gemm_moe_iq2_s_f32_aos;
+                    break;
+                case GGML_TYPE_IQ3_XXS:
+                    kernel = backend_ctx->mul_mat_id.kernel_mul_mv_id_iq3_xxs_f32;
+                    gemm   = backend_ctx->mul_mat_id.kernel_gemm_moe_iq3_xxs_f32_aos;
+                    break;
+                case GGML_TYPE_IQ3_S:
+                    kernel = backend_ctx->mul_mat_id.kernel_mul_mv_id_iq3_s_f32;
+                    gemm   = backend_ctx->mul_mat_id.kernel_gemm_moe_iq3_s_f32_aos;
                     break;
                 default:
                     kernel = backend_ctx->mul_mat_id.kernel_mul_mv_id_iq1_m_f32;

@@ -6779,10 +6779,11 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                     return ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
                 }
             }
-            // iq4_xs / iq2 / iq1_m: general per-slot GEMV over AoS expert blocks (unsloth UD quants)
+            // iq4_xs / iq3 / iq2 / iq1_m: general per-slot GEMV over AoS expert blocks (unsloth UD quants)
             if (op->src[0]->type == GGML_TYPE_IQ4_XS  || op->src[0]->type == GGML_TYPE_IQ2_XXS ||
                 op->src[0]->type == GGML_TYPE_IQ2_XS  || op->src[0]->type == GGML_TYPE_IQ2_S   ||
-                op->src[0]->type == GGML_TYPE_IQ1_M) {
+                op->src[0]->type == GGML_TYPE_IQ1_M   || op->src[0]->type == GGML_TYPE_IQ3_XXS ||
+                op->src[0]->type == GGML_TYPE_IQ3_S) {
                 return op->src[1]->type == GGML_TYPE_F32 && op->src[0]->ne[0] % 256 == 0 &&
                        ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
             }
