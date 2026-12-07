@@ -4289,6 +4289,12 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
             } else {
                 GGML_ASSERT(false && "TODO: Unknown GPU");
             }
+            {
+                // short rows: the kernel puts its spare super-block lanes on more row groups
+                const int bstride = sgs / 8;
+                const int nbs     = std::min((int)(ne00 / 256), bstride);  // QK_K
+                ndst *= bstride / nbs;
+            }
 
             CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0->data_device));
             CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &offset0));
