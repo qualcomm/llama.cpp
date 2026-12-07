@@ -4370,6 +4370,13 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
             } else {
                 GGML_ASSERT(false && "TODO: Unknown GPU");
             }
+            if (src0->type != GGML_TYPE_IQ3_S && src0->type != GGML_TYPE_IQ1_M) {
+                // MVID_NDST (8) rows per row group; on short rows the kernel puts its spare
+                // super-block lanes on more row groups, same arithmetic as the kernel
+                const int bstride = sgs / 8;
+                const int nbs     = std::min((int)(ne00 / 256), bstride);  // QK_K
+                ndst = 8 * (bstride / nbs);
+            }
 
             CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0->data_device));
             CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &offset0));
