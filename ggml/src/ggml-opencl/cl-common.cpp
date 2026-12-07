@@ -947,6 +947,7 @@ static bool ggml_cl_iq3xxs_soa_on(const ggml_backend_opencl_context * backend_ct
 
 bool ggml_cl_iq3xxs_is_split(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t) {
     return t->type == GGML_TYPE_IQ3_XXS
+        && t->ne[2] == 1 && t->ne[3] == 1  // MoE expert stacks stay AoS
         && ggml_cl_iq3xxs_soa_on(backend_ctx)
         && backend_ctx->repack.kernel_convert_block_iq3_xxs_ns != nullptr
         // the decode GEMV reads adjacent rows as one word; see the IQ3_S note
@@ -956,6 +957,7 @@ bool ggml_cl_iq3xxs_is_split(const ggml_backend_opencl_context * backend_ctx, co
 
 bool ggml_cl_iq3s_is_split(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t) {
     return t->type == GGML_TYPE_IQ3_S
+        && t->ne[2] == 1 && t->ne[3] == 1  // MoE expert stacks stay AoS
         && ggml_cl_iq3s_soa_on(backend_ctx)
         && backend_ctx->repack.kernel_convert_block_iq3_s_ns != nullptr
         // the decode GEMV pairs adjacent rows into one ushort load, so an odd
