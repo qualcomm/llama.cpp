@@ -46,6 +46,18 @@ typedef struct {
 // 8 lanes cover one super block, one sub block each
 #define BLOCK_STRIDE (N_SIMDWIDTH/8)
 
+#ifdef cl_khr_subgroup_shuffle
+#pragma OPENCL EXTENSION cl_khr_subgroup_shuffle : enable
+#define IQID_SHUFFLE 1
+#define iqid_shx(v, m) sub_group_shuffle_xor((v), (m))
+#elif defined(cl_qcom_subgroup_shuffle)
+#pragma OPENCL EXTENSION cl_qcom_subgroup_shuffle : enable
+#define IQID_SHUFFLE 1
+#define iqid_shx(v, m) qcom_sub_group_shuffle_xor((v), (m), CLK_SUB_GROUP_SHUFFLE_WIDTH_WAVE_SIZE_QCOM, 0.0f)
+#else
+#define IQID_SHUFFLE 0
+#endif
+
 // The nibble's codebook value through a select chain over the table packed as
 // int8 immediates. A __constant table indexed by a divergent nibble is a real
 // load per weight; this is ALU only (-18% kernel time on X2, as for
@@ -121,12 +133,22 @@ kernel void kernel_mul_mv_id_iq4_xs_f32(
     global float * y        = (global float *) (src1 + (ulong)i11*nb11 + (ulong)i12*nb12);
     global float * dst_f32  = (global float *) (dst + ((ulong)idx*ne0 + (ulong)i12*ne1*ne0)*sizeof(float));
 
-    const int ix = get_sub_group_local_id()/8;  // super block index
+    int       ix = get_sub_group_local_id()/8;  // super block index
     const int it = get_sub_group_local_id()%8;  // sub block inside the super block
 
     const int nb = ne00/QK_K;
 
-    const int first_row = (get_group_id(0)*N_SG + get_sub_group_id()) * N_DST;
+    // A short row (ne00 < BLOCK_STRIDE super blocks, e.g. the 512-wide MoE down) would leave
+    // the spare ix lanes idle: give them more rows instead. rpg row groups of N_DST rows per
+    // subgroup; the host sizes the grid with the same rpg. Lanes past rpg*nbs (nb not a power
+    // of two) do no work.
+    const int nbs = nb < BLOCK_STRIDE ? nb : BLOCK_STRIDE;
+    const int rpg = BLOCK_STRIDE / nbs;
+    const int ixr = ix / nbs;
+    ix = ix % nbs;
+
+    const int base_row  = (get_group_id(0)*N_SG + get_sub_group_id()) * rpg * N_DST;
+    const int first_row = base_row + ixr * N_DST;
 
     global block_iq4_xs * x = (global block_iq4_xs *) (src0_cur + (ulong)first_row*nb01);
 
@@ -135,7 +157,7 @@ kernel void kernel_mul_mv_id_iq4_xs_f32(
 
     global float * y4 = y + ix * QK_K + 32 * it;
 
-    for (int ib = ix; ib < nb; ib += BLOCK_STRIDE) {
+    for (int ib = (ixr < rpg ? ix : nb); ib < nb; ib += nbs) {
         for (int i = 0; i < 32; ++i) {
             yl[i] = y4[i];
         }
@@ -162,13 +184,45 @@ kernel void kernel_mul_mv_id_iq4_xs_f32(
             sumf[row] += dl * acc;
         }
 
-        y4 += BLOCK_STRIDE * QK_K;
+        y4 += nbs * QK_K;
     }
 
-    for (int row = 0; row < N_DST; ++row) {
-        const float tot = sub_group_reduce_add(sumf[row]);
-        if (get_sub_group_local_id() == 0 && first_row + row < ne01) {
-            dst_f32[first_row + row] = tot;
+#if IQID_SHUFFLE && N_DST == 8
+    if ((nbs & (nbs - 1)) == 0) {
+        // Reduce-scatter: the 8 lanes of a super block (it) each end up holding one row, three
+        // xor steps halving the row vector; the remaining lanes of the row group (nbs*8, a power
+        // of two) are folded by a plain butterfly. 10 shuffles for 8 rows instead of a full
+        // reduction per row (rpg times that on short rows).
+        const uint lane = get_sub_group_local_id();
+        const float4 lo4 = (float4)(sumf[0], sumf[1], sumf[2], sumf[3]);
+        const float4 hi4 = (float4)(sumf[4], sumf[5], sumf[6], sumf[7]);
+        const bool   u1  = (lane & 1u) != 0;
+        const float4 k4  = u1 ? hi4 : lo4;
+        const float4 x4  = u1 ? lo4 : hi4;
+        const float4 s4  = k4 + (float4)(iqid_shx(x4.s0, 1u), iqid_shx(x4.s1, 1u), iqid_shx(x4.s2, 1u), iqid_shx(x4.s3, 1u));
+        const bool   u2  = (lane & 2u) != 0;
+        const float2 k2  = u2 ? s4.hi : s4.lo;
+        const float2 x2  = u2 ? s4.lo : s4.hi;
+        const float2 s2  = k2 + (float2)(iqid_shx(x2.s0, 2u), iqid_shx(x2.s1, 2u));
+        const bool   u3  = (lane & 4u) != 0;
+        float s1 = (u3 ? s2.s1 : s2.s0) + iqid_shx(u3 ? s2.s0 : s2.s1, 4u);
+        for (uint m = 8u; m < (uint)nbs * 8u; m <<= 1) {
+            s1 += iqid_shx(s1, m);
+        }
+        const int r = first_row + (int)(((lane & 1u) << 2) | (lane & 2u) | ((lane >> 2) & 1u));
+        if (ix == 0 && ixr < rpg && r < ne01) {
+            dst_f32[r] = s1;
+        }
+        return;
+    }
+#endif
+    for (int g = 0; g < rpg; ++g) {
+        for (int row = 0; row < N_DST; ++row) {
+            const float tot = sub_group_reduce_add(ixr == g ? sumf[row] : 0.f);
+            const int   r   = base_row + g * N_DST + row;
+            if (get_sub_group_local_id() == 0 && r < ne01) {
+                dst_f32[r] = tot;
+            }
         }
     }
 }
