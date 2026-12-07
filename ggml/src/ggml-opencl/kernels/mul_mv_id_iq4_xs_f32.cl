@@ -206,9 +206,14 @@ kernel void kernel_mul_mv_id_iq4_xs_f32(
         const float2 s2  = k2 + (float2)(iqid_shx(x2.s0, 2u), iqid_shx(x2.s1, 2u));
         const bool   u3  = (lane & 4u) != 0;
         float s1 = (u3 ? s2.s1 : s2.s0) + iqid_shx(u3 ? s2.s0 : s2.s1, 4u);
-        for (uint m = 8u; m < (uint)nbs * 8u; m <<= 1) {
-            s1 += iqid_shx(s1, m);
-        }
+        // constant masks, every lane shuffling: a shuffle in a loop crashes the Adreno 850 (E17)
+        // compiler, so the fold over the rest of the row group is unrolled and selected
+        const float f8  = iqid_shx(s1, 8u);
+        s1 += nbs >= 2 ? f8  : 0.f;
+        const float f16 = iqid_shx(s1, 16u);
+        s1 += nbs >= 4 ? f16 : 0.f;
+        const float f32 = iqid_shx(s1, 32u);
+        s1 += nbs >= 8 ? f32 : 0.f;
         const int r = first_row + (int)(((lane & 1u) << 2) | (lane & 2u) | ((lane >> 2) & 1u));
         if (ix == 0 && ixr < rpg && r < ne01) {
             dst_f32[r] = s1;
