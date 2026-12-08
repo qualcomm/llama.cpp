@@ -2215,6 +2215,14 @@ static bool ggml_opencl_should_fuse_rope_set_rows(const ggml_tensor * rope,
 }
 
 static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx, const struct ggml_cgraph * cgraph, int node_idx, std::initializer_list<enum ggml_op> ops) {
+    // A scaled matmul gets its scale applied by ggml_cl_mul_mat_ext after the matmul;
+    // a fused kernel would skip that step, so never fuse one.
+    for (int k = 0; k < (int) ops.size() && node_idx + k < cgraph->n_nodes; k++) {
+        const ggml_tensor * n = cgraph->nodes[node_idx + k];
+        if ((n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(n, 0)) {
+            return false;
+        }
+    }
     // ROPE + VIEW + SET_ROWS uses ggml_can_fuse_subgraph (the VIEW is a no-op
     // node) instead of the contiguous ggml_can_fuse below.
     if (ops.size() == 3 && ops.begin()[0] == GGML_OP_ROPE &&
@@ -6137,7 +6145,9 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
         }
     }
 
-    if (ggml_get_src_scale(op, 0)) {
+    // A weight scale (src scale 0) is applied after the matmul by ggml_cl_mul_mat_ext, as
+    // upstream does since #33240. An activation scale has no implementation here.
+    if (ggml_get_src_scale(op, 1)) {
         return false;
     }
 
