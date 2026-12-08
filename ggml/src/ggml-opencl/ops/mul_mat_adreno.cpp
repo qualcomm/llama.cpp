@@ -12657,8 +12657,25 @@ void ggml_cl_mul_mat_q4_K_glu_fused(ggml_backend_t backend, ggml_tensor * gate_t
     // (monotone there) and no other model is in the class, so it costs nothing measured.
     // A second long-K model should be swept before trusting it as a general rule.
     // GGML_OPENCL_GLU_NSG_Q4K overrides for A/B.
+    //
+    // 2026-12-08: the long-K class starts at K = 6144, not 4096. K = 4096 is NOT in it:
+    // there nsg=1 is the worst point on both devices measured (tg128, 2 passes):
+    //
+    //     model                    K/M          dev    nsg1         nsg2         nsg4          nsg8
+    //     Qwen3-8B Q4_K_M          4096/12288   X1E    6.69/6.85    9.39/9.92    11.03/12.10   11.10/12.08
+    //     Qwen3.5-9B UD-Q4_K_XL    4096/12288   X1E    7.14/7.54    8.82/9.38     9.66/10.26    9.64/10.24
+    //     Qwen3.5-9B UD-Q4_K_XL    4096/12288   X2     18.11/18.11  19.30/19.27  19.05/19.11   19.26/19.29
+    //
+    // On the X1-85 this one kernel made x2ue decode Qwen3-8B at 0.67x of upstream.
+    // Muse-Glimmer-30B (K = 6656) stays in the class.
+    //
+    // 🔴 Not on X2E. There, nsg > 1 at M % 128 == 0 is the class ggml_opencl_can_fuse
+    // declines as WRONG (Falcon-H1, K < 4096 gate). Moving K = 4096 out of the nsg=1
+    // class would fuse it at nsg=8 on exactly that generation, so X2E keeps 4096
+    // (its K = 4096 cost is 6%, not 40%).
+    const int long_k = backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ? 4096 : 6144;
     size_t maxwg = backend_ctx->get_kernel_workgroup_size(kernel);
-    size_t nsg_y = (K >= 4096) ? 1 : ((M % 128 != 0) ? 4 : 8);
+    size_t nsg_y = (K >= long_k) ? 1 : ((M % 128 != 0) ? 4 : 8);
     // Adreno 850: 2 subgroups beat 8 for the M % 128 == 0 class (gemma-4-E4B K=2560
     // M=10240: tg +1.4..1.8%, greedy output unchanged).
     if (backend_ctx->adreno_850 && nsg_y == 8) { nsg_y = 2; }

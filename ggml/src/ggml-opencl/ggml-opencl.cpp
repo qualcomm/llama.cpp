@@ -2412,7 +2412,7 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
             return false;
         }
         // 🔴 Decline the class the dispatcher would run at nsg=8 (see the nsg_y
-        // heuristic in ggml_cl_mul_mat_q4_K_glu_fused: K >= 4096 -> 1, else
+        // heuristic in ggml_cl_mul_mat_q4_K_glu_fused: K >= 4096 on X2E -> 1, else
         // M % 128 != 0 -> 4, else 8). That class is the ONLY one in which the fused
         // kernel has been observed to compute wrong values, and it is not worth
         // anything to keep.
