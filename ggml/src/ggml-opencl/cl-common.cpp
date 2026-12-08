@@ -1284,13 +1284,16 @@ bool enable_adreno_trans_weight_q5_K(const ggml_backend_opencl_context *backend_
 // Whether a bin weight layout is on: GGML_OPENCL_<type>_BIN=0 / =1 decides where set,
 // otherwise it is on for the X2E, the generation its speculative-verify and decode paths
 // were measured on, and off elsewhere.
-static bool ggml_cl_bin_layout_on(const ggml_backend_opencl_context * backend_ctx, const char * env, bool coopmat = false) {
+static bool ggml_cl_bin_layout_on(const ggml_backend_opencl_context * backend_ctx, const char * env, bool coopmat = false,
+                                  bool a8x = false) {
     const char * v = getenv(env);
     if (v != nullptr && v[0] != '\0') {
         return v[0] != '0';
     }
-    // The 850's coopmat GEMM reads the bin layout.
-    return backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || coopmat;
+    // The 850's coopmat GEMM reads the bin layout. On the A8X parts (840) the bin layout is on
+    // only for the types whose decode GEMV over it is measured there (q4_0, q4_K).
+    return backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || coopmat ||
+           (a8x && backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X);
 }
 
 // The noshuffle q4_K GEMV binds the whole weight as one image1d_buffer of
@@ -1444,7 +1447,7 @@ bool use_q4_0_bin_kernels(const ggml_backend_opencl_context *backend_ctx, const 
     // speculative verify widths run this backend's own kernels over the bin plane, at or above
     // the noshuffle layout's speed. Read once: set_tensor and the dispatch must agree.
     static const bool enabled = ggml_cl_bin_layout_on(backend_ctx, "GGML_OPENCL_Q4_0_BIN",
-        backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_0_f32_coopmat != nullptr);
+        backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_0_f32_coopmat != nullptr, /*a8x=*/true);
     if (!enabled) {
         return false;
     }
@@ -1478,7 +1481,7 @@ bool use_q4_k_bin_kernels(const ggml_backend_opencl_context *backend_ctx, const 
     // bin GEMM padded to its tile (MTP k=7 52.6 -> 53.9 t/s). Read once: set_tensor and the
     // dispatch must agree on the layout.
     static const bool enabled = ggml_cl_bin_layout_on(backend_ctx, "GGML_OPENCL_Q4_K_BIN",
-        backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat != nullptr);
+        backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat != nullptr, /*a8x=*/true);
     if (!enabled) {
         return false;
     }

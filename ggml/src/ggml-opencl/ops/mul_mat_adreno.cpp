@@ -5058,10 +5058,18 @@ static void ggml_cl_mul_mat_q4_0_f32_adreno_ila(ggml_backend_t backend, const gg
         static const bool bin_gemv2_off = ggml_cl_env_flag_zero("GGML_OPENCL_Q4_0_BIN_GEMV2");
         if (!bin_gemv2_off && (M % 2) == 0 &&
             backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_0_f32_bin && backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_0_f32_splitk_bin) {
+            // Target ~1.5 workgroups per CU: 24 on the 16-CU X2-90, 18 on the 12-CU A8X parts
+            // (840/850), where the M ceiling follows the noshuffle q4_0 split-K rule (2560).
+            const bool is_x2e = backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E;
+            const bool is_a8x = backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X;
+            static const int bin_split_wgs  = []{ const char * e = getenv("GGML_OPENCL_Q4_0_BIN_SPLITK_WGS");  return e ? atoi(e) : 0; }();
+            static const int bin_split_maxm = []{ const char * e = getenv("GGML_OPENCL_Q4_0_BIN_SPLITK_MAXM"); return e ? atoi(e) : 0; }();
+            const int  target_wg = bin_split_wgs > 0 ? bin_split_wgs : (is_x2e ? 24 : 18);
+            const int  max_m     = bin_split_maxm > 0 ? bin_split_maxm : (is_x2e ? 4096 : 2560);
             const int  base_wg = (int)CEIL_DIV(M / 2, 64);
-            int ksplit = (24 + base_wg - 1) / base_wg;
+            int ksplit = (target_wg + base_wg - 1) / base_wg;
             ksplit = ksplit < 1 ? 1 : (ksplit > 8 ? 8 : ksplit);
-            const bool split = backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E && M <= 4096 && ksplit > 1;
+            const bool split = (is_x2e || is_a8x) && M <= max_m && ksplit > 1;
             const size_t gx = (size_t)CEIL_DIV(M / 2, 64) * 64;
             if (split) {
                 backend_ctx->prealloc_splitk_partial.allocate(context, (size_t)ksplit * M * sizeof(float));
@@ -8538,10 +8546,15 @@ static void ggml_cl_mul_mat_q4_k_f32_adreno_ila(ggml_backend_t backend, const gg
 
         // Split K across workgroups where the output alone cannot fill the GPU: the same
         // rule and slice counts as this backend's noshuffle q4_K GEMV (X2E, m <= 2560).
+        // The A8X parts (840/850) take the same rule.
         static const bool bin_splitk_off = ggml_cl_env_flag_zero("GGML_OPENCL_Q4_K_BIN_SPLITK");
-        if (!bin_splitk_off && backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E && ne01 <= 2560 &&
+        static const int  q4k_bin_split_maxm = []{ const char * e = getenv("GGML_OPENCL_Q4_K_BIN_SPLITK_MAXM"); return e ? atoi(e) : 0; }();
+        static const int  q4k_bin_split_k    = []{ const char * e = getenv("GGML_OPENCL_Q4_K_BIN_SPLITK_K");    return e ? atoi(e) : 0; }();
+        const bool q4k_bin_split_gen = backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ||
+                                       backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X;
+        if (!bin_splitk_off && q4k_bin_split_gen && ne01 <= (q4k_bin_split_maxm > 0 ? q4k_bin_split_maxm : 2560) &&
             backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_k_f32_32b_trans_splitk != nullptr) {
-            const cl_int ksplit = (ne01 <= 512) ? 8 : 4;
+            const cl_int ksplit = q4k_bin_split_k > 0 ? q4k_bin_split_k : ((ne01 <= 512) ? 8 : 4);
             backend_ctx->prealloc_splitk_partial.allocate(context, (size_t)ksplit * ne01 * sizeof(float));
             cl_mem partial = backend_ctx->prealloc_splitk_partial.buffer;
 
