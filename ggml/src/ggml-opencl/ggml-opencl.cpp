@@ -6711,13 +6711,17 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                     // there. gemma-4-E4B Q4_K_M on the X1-85 against the CPU head, interleaved:
                     // MTP n-max 7 agentic TG4 23.0 / 22.9 / 22.8 vs 23.2 / 22.8 / 22.1, no-spec
                     // 15.8 / 15.8 vs 14.4 / 14.0; KLD vs the CPU head mean 3e-5, max 1.1e-3, same
-                    // top 99.79%. (The flat GPU GEMV gave 18.3 there.) A Q6_K head would run the
-                    // flat GEMV and keeps the pin.
+                    // top 99.79%. (The flat GPU GEMV gave 18.3 there.)
+                    // X1E also for a Q6_K head. On the X1-85, GPU head vs CPU head, interleaved,
+                    // tg128: Qwen3-8B 6.41 -> 6.62, Qwen3-4B 19.5 -> 20.6, Llama-3.2-3B 22.9 ->
+                    // 24.6, Phi-4-mini 19.0 -> 21.0; pp512 unchanged. KLD vs the CPU head
+                    // (wikitext, 8 x 512) mean 1e-4 .. 1.6e-3, same top 97.5 .. 99.6%.
                     const bool lmhead_gen_default =
                         backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ||
                         backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X ||
                         (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E && ht == GGML_TYPE_Q4_K &&
-                         q4k_gemv_tiled_enabled(backend_ctx));
+                         q4k_gemv_tiled_enabled(backend_ctx)) ||
+                        (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E && ht == GGML_TYPE_Q6_K);
                     const bool lmhead_gpu = lmhead_env
                         ? (lmhead_env[0] != '\0' && lmhead_env[0] != '0')
                         : (lmhead_type_validated && lmhead_gen_default);
