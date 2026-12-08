@@ -116,10 +116,19 @@ static void ggml_opencl_fa_apply_env_overrides() {
 // Copy the default table into the mutable runtime buffer and apply any
 // GGML_OPENCL_FA_TUNE overrides. A per-generation table can be added here
 // once it has been tuned on hardware.
-void ggml_cl_init_fa_dims_table() {
+void ggml_cl_init_fa_dims_table(bool x1e) {
     const size_t count = sizeof(g_fa_dims_adreno_default) / sizeof(g_fa_dims_adreno_default[0]);
     for (size_t i = 0; i < count; ++i) {
         g_fa_dims_runtime[i] = g_fa_dims_adreno_default[i];
+        // X1E keeps the BM=64 / N_SPLIT=2 entry for DK=DV=128. The BM=16 retune above
+        // assumes prefill takes the decompose route, but the X1E decompose floor is
+        // DK 256, so on the X1-85 fa=1 prefill runs this tile and BM=16 makes it ~3x
+        // slower. X1-85 pp512, BM=16 -> BM=64 (upstream): Llama-3.2-3B Q4_0 320 -> 390
+        // (391) at d0, 103 -> 224 (232) at d2048; Qwen3-4B Q4_K_M 190 -> 232 (231), 61
+        // -> 133 (137). Decode GPU time at d2048 is identical in both.
+        if (x1e && g_fa_dims_runtime[i].dk == 128 && g_fa_dims_runtime[i].dv == 128) {
+            g_fa_dims_runtime[i] = { 128, 128, 64, 32, 2, 64 };
+        }
     }
     g_opencl_fa_dims = { g_fa_dims_runtime, count };
     ggml_opencl_fa_apply_env_overrides();

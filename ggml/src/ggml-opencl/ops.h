@@ -1419,7 +1419,7 @@ struct ggml_opencl_mul_mat_id_kernels {
     cl_kernel kernel_mul_mv_id_f16_f32 = nullptr;
 };
 
-void ggml_cl_init_fa_dims_table();
+void ggml_cl_init_fa_dims_table(bool x1e);
 bool ggml_opencl_ensure_fa_f32_f16_prefill_512(
         ggml_backend_opencl_context * backend_ctx, bool split);
 bool ggml_opencl_ensure_fa_f32_f16_vec_512(ggml_backend_opencl_context * backend_ctx);
