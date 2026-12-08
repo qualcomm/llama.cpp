@@ -624,6 +624,12 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     if (const char * env = getenv("GGML_OPENCL_FUSE_RMS_ADD")) {
         backend_ctx->fuse_rms_add = atoi(env) != 0;
     }
+    if (const char * env = getenv("GGML_OPENCL_FUSE_RMS_ADD_SCALE")) {
+        backend_ctx->fuse_rms_add_scale = atoi(env) != 0;
+    }
+    if (const char * env = getenv("GGML_OPENCL_FUSE_RMS_ROPE")) {
+        backend_ctx->fuse_rms_rope = atoi(env) != 0;
+    }
     if (const char * env = getenv("GGML_OPENCL_F16_MROW")) {
         backend_ctx->f16_mrow = atoi(env) != 0;
     }
@@ -988,6 +994,114 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
         if (!ggml_is_contiguous_rows(mul->src[0]) || !ggml_is_contiguous_rows(mul->src[1])) {
             return false;
         }
+    } else if (ops.size() == 4 && ops.begin()[0] == GGML_OP_RMS_NORM && ops.begin()[1] == GGML_OP_MUL &&
+               ops.begin()[2] == GGML_OP_ADD && ops.begin()[3] == GGML_OP_MUL) {
+        // ((rms_norm(x) * w) + residual) * s, with s a broadcast SCALAR. The
+        // Gemma-4 per-layer l_out = (post_norm residual) * layer_output_scale.
+        // Same constraints as the 3-op rms_norm+mul+add plus a scalar tail-mul.
+        const ggml_tensor *rms_norm = cgraph->nodes[node_idx];
+        const ggml_tensor *mul      = cgraph->nodes[node_idx+1];
+        const ggml_tensor *add      = cgraph->nodes[node_idx+2];
+        const ggml_tensor *mul2     = cgraph->nodes[node_idx+3];
+        const ggml_tensor *w        = mul->src[0]  == rms_norm ? mul->src[1]  : mul->src[0];
+        const ggml_tensor *b        = add->src[0]  == mul      ? add->src[1]  : add->src[0];
+        const ggml_tensor *s        = mul2->src[0] == add      ? mul2->src[1] : mul2->src[0];
+
+        GGML_ASSERT(rms_norm->src[0]->type == GGML_TYPE_F32);
+        GGML_ASSERT(rms_norm->type == GGML_TYPE_F32);
+
+        if (w->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
+            b->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 ||
+            s->type != GGML_TYPE_F32 || mul2->type != GGML_TYPE_F32) {
+            return false;
+        }
+
+        if (rms_norm->src[0]->ne[0] % 4 != 0) {
+            return false;
+        }
+
+        // tail multiply must be by a single broadcast scalar; mul2 must consume add
+        if (ggml_nelements(s) != 1 || !ggml_is_contiguous(s)) {
+            return false;
+        }
+        if (mul2->src[0] != add && mul2->src[1] != add) {
+            return false;
+        }
+
+        // if rms_norm is the B operand of mul, broadcast is not handled
+        if (rms_norm == mul->src[1] && !ggml_are_same_shape(mul->src[0], rms_norm)) {
+            return false;
+        }
+
+        // the residual must match the normed output shape (no add broadcast)
+        if (!ggml_are_same_shape(b, add)) {
+            return false;
+        }
+
+        if (!ggml_is_contiguous_rows(mul->src[0]) || !ggml_is_contiguous_rows(mul->src[1]) ||
+            !ggml_is_contiguous_rows(b)) {
+            return false;
+        }
+    } else if (ops.size() == 3 && ops.begin()[0] == GGML_OP_RMS_NORM && ops.begin()[1] == GGML_OP_MUL && ops.begin()[2] == GGML_OP_ROPE) {
+        // rope(rms_norm(x) * w), fused. The per-head Q/K norm + learned-weight
+        // multiply (Gemma/Qwen q_norm/k_norm) folded into the rope kernel.
+        const ggml_tensor *rms_norm = cgraph->nodes[node_idx];
+        const ggml_tensor *mul      = cgraph->nodes[node_idx+1];
+        const ggml_tensor *rope     = cgraph->nodes[node_idx+2];
+        const ggml_tensor *w        = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
+
+        GGML_ASSERT(rms_norm->src[0]->type == GGML_TYPE_F32);
+        GGML_ASSERT(rms_norm->type == GGML_TYPE_F32);
+
+        // f32 source only (rope reads/writes f32 here)
+        if (w->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
+            rope->src[0]->type != GGML_TYPE_F32 || rope->type != GGML_TYPE_F32) {
+            return false;
+        }
+
+        // mul must consume the rms_norm output (so the rope sees rmsnorm(x)*w)
+        if (mul->src[0] != rms_norm && mul->src[1] != rms_norm) {
+            return false;
+        }
+        // rope must consume the mul output
+        if (rope->src[0] != mul) {
+            return false;
+        }
+
+        // only plain NORM / NEOX rope; mrope/vision have extra section params
+        const int mode = ((const int32_t *) rope->op_params)[2];
+        if ((mode & GGML_ROPE_TYPE_MROPE) || mode == GGML_ROPE_TYPE_VISION) {
+            return false;
+        }
+
+        // ggml_rope_set_offset (op_params[15]) rotates a sub-range of the row. The
+        // fused rms+rope kernels take no n_offs argument, so they would rotate the
+        // whole row and silently drop the offset; decline offset ropes here.
+        if (((const int32_t *) rope->op_params)[15] != 0) {
+            return false;
+        }
+
+        // the reduction runs one 64-wide subgroup per row
+        if (rms_norm->src[0]->ne[0] % 4 != 0 || rms_norm->src[0]->ne[0] < 64) {
+            return false;
+        }
+
+        // if rms_norm is the B operand of mul, broadcast is not handled
+        if (rms_norm == mul->src[1] && !ggml_are_same_shape(mul->src[0], rms_norm)) {
+            return false;
+        }
+
+        // rms_norm assumes contiguous rows; weight indexed per element
+        if (!ggml_is_contiguous_rows(rms_norm->src[0]) || !ggml_is_contiguous(w)) {
+            return false;
+        }
+
+        // the kernel reads the weight as src3[i0 % ne_w0], i.e. one row broadcast
+        // over every row of the norm input. A multi-row weight would silently use
+        // row 0 for all rows. Real q/k_norm weights are 1-D (per head_dim).
+        if (ggml_nrows(w) != 1) {
+            return false;
+        }
     } else if (ops.size() == 3 && ops.begin()[0] == GGML_OP_NORM && ops.begin()[1] == GGML_OP_MUL && ops.begin()[2] == GGML_OP_ADD) {
         const ggml_tensor *norm = cgraph->nodes[node_idx];
         const ggml_tensor *mul  = cgraph->nodes[node_idx+1];
@@ -1126,9 +1240,25 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
         // Fuse rms_norm + mul(weight) + add(residual). Checked before the
         // rms_norm+mul fuse so the 3-op pattern wins over its 2-op prefix.
         // Default on, opt-out GGML_OPENCL_FUSE_RMS_ADD=0.
+        // ((rms_norm(x)*w) + residual) * scalar: Gemma-4's per-layer output scale.
+        // Checked before the 3-op pattern so the longer one wins.
+        if (!backend_ctx->disable_fusion && backend_ctx->fuse_rms_add && backend_ctx->fuse_rms_add_scale &&
+            ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_MUL })) {
+            ggml_opencl_op_rms_norm_mul_add_scale_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2], cgraph->nodes[i+3]);
+            i += 3;
+            continue;
+        }
         if (!backend_ctx->disable_fusion && backend_ctx->fuse_rms_add &&
             ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD })) {
             ggml_opencl_op_rms_norm_mul_add_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
+            i += 2;
+            continue;
+        }
+        // rope(rms_norm(x)*w): the per-head Q/K norm of Gemma/Qwen folded into the
+        // rope kernel. Checked before the 2-op rms_norm+mul fuse.
+        if (!backend_ctx->disable_fusion && backend_ctx->fuse_rms_rope &&
+            ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE })) {
+            ggml_cl_rope_rms_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
             i += 2;
             continue;
         }

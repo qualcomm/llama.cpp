@@ -140,6 +140,7 @@ struct ggml_opencl_rms_norm_kernels {
     cl_kernel kernel_rms_norm;
     cl_kernel kernel_rms_norm_mul;
     cl_kernel kernel_rms_norm_mul_add;
+    cl_kernel kernel_rms_norm_mul_add_scale;
 };
 
 struct ggml_opencl_l2_norm_kernels {
@@ -189,6 +190,8 @@ struct ggml_opencl_rope_kernels {
     cl_kernel kernel_rope_norm_f16;
     cl_kernel kernel_rope_neox_f32;
     cl_kernel kernel_rope_neox_f16;
+    cl_kernel kernel_rope_norm_f32_rms;
+    cl_kernel kernel_rope_neox_f32_rms;
     cl_kernel kernel_rope_multi_f32;
     cl_kernel kernel_rope_multi_f16;
     cl_kernel kernel_rope_vision_f32;
@@ -1024,6 +1027,8 @@ void ggml_cl_mul_mat_q5_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
 // fused ops
 void ggml_opencl_op_rms_norm_fused(ggml_backend_t backend, ggml_tensor * rms_norm_tensor, ggml_tensor * mul_tensor);
 void ggml_opencl_op_rms_norm_mul_add_fused(ggml_backend_t backend, ggml_tensor * rms_norm_tensor, ggml_tensor * mul_tensor, ggml_tensor * add_tensor);
+void ggml_opencl_op_rms_norm_mul_add_scale_fused(ggml_backend_t backend, ggml_tensor * rms_norm_tensor, ggml_tensor * mul_tensor, ggml_tensor * add_tensor, ggml_tensor * mul2_tensor);
+void ggml_cl_rope_rms_fused(ggml_backend_t backend, ggml_tensor * rms_norm_tensor, ggml_tensor * mul_tensor, ggml_tensor * rope_tensor);
 void ggml_opencl_op_norm_fused(ggml_backend_t backend, ggml_tensor * norm_tensor, ggml_tensor * mul_tensor, ggml_tensor * add_tensor);
 void ggml_opencl_op_group_norm_fused(ggml_backend_t backend, ggml_tensor * gn_tensor, ggml_tensor * mul_tensor, ggml_tensor * add_tensor);
 void ggml_cl_moe_combine_fused(ggml_backend_t backend, const ggml_tensor * mul, const ggml_tensor * dst);
