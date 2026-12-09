@@ -5806,6 +5806,8 @@ static ggml_cl_rec_entry * ggml_cl_rec_cache_lookup(ggml_backend_opencl_context 
 
 static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
+    // a routing tensor of an earlier graph may share an address with one of this graph
+    backend_ctx->moe_reorder_ids = nullptr;
 
     // One-shot decode-graph dump to discover fusable op adjacencies.
     // GGML_OPENCL_DUMP_GRAPH=1 prints, for each compute node: index, op, name,

@@ -1274,6 +1274,8 @@ struct ggml_backend_opencl_context {
 
     // prealloc buffers for MoE router table preprocess
     bool toggle_reorder = false;
+    // the routing table the post-router tables were last built from; cleared per graph
+    const ggml_tensor * moe_reorder_ids = nullptr;
     ggml_cl_buffer prealloc_router_ids;   // aligned copy of a router table at an unaligned offset
     ggml_cl_buffer prealloc_post_router;
     ggml_cl_buffer prealloc_emap;
