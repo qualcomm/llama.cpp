@@ -3897,7 +3897,8 @@ static void ggml_cl_fa_kq_p8_dispatch(ggml_backend_t backend,
                                       const ggml_tensor * dst,
                                       int64_t q0, int64_t nqc, int64_t n_kv, int64_t dk,
                                       int64_t n_head, int64_t n_head_kv,
-                                      float scale, float max_bias, bool kq_int8, int64_t p_pitch) {
+                                      float scale, float max_bias, bool kq_int8, int64_t p_pitch,
+                                      int use_quantized_v) {
     ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
     const int p_pitch_i = (int)p_pitch;
     const int row_blk   = (int)(p_pitch / 32);
@@ -4073,6 +4074,7 @@ static void ggml_cl_fa_kq_p8_dispatch(ggml_backend_t backend,
     CL_CHECK(clSetKernelArg(kf, a++, sizeof(int),      &nblk));
     CL_CHECK(clSetKernelArg(kf, a++, sizeof(int),      &row_blk));
     CL_CHECK(clSetKernelArg(kf, a++, sizeof(int),      &N));
+    CL_CHECK(clSetKernelArg(kf, a++, sizeof(int),      &use_quantized_v));
     size_t gws2[3] = {(size_t)64 * (size_t)N, (size_t)D_B, 1};
     size_t lws2[3] = {64, 1, 1};
     backend_ctx->enqueue_ndrange_kernel(kf, 3, gws2, lws2, dst);
@@ -4679,7 +4681,10 @@ static bool ggml_cl_flash_attn_decompose(
         return (e && e[0]) ? (int64_t)atoll(e) : (int64_t)256;
     }();
     const bool kv_pitch_do_round = kv_pitch_round > 0 && n_kv > kv_pitch_round_min && dv <= kv_pitch_round_max_dv;
-    const int64_t kv_pitch = (kv_pitch_do_round ? ((n_kv + kv_pitch_round - 1) & ~(kv_pitch_round - 1)) : n_kv) + kv_pitch_pad;
+    // The int8 KQV reads two ints after the last block scale of each P row (its first and last
+    // block that mixes visible and masked rows), so that path keeps at least 64 bytes of pad.
+    const int64_t kv_pitch = (kv_pitch_do_round ? ((n_kv + kv_pitch_round - 1) & ~(kv_pitch_round - 1)) : n_kv) +
+                             (kqv_int8 ? MAX(kv_pitch_pad, (int64_t)64) : kv_pitch_pad);
     if (kqv_int8_set || kqv_int8) {
         // Report once why the path did or did not take: four conditions, and a silent decline
         // is indistinguishable from a kernel that ran and did nothing.
@@ -4757,6 +4762,10 @@ static bool ggml_cl_flash_attn_decompose(
     if (e17_dec && !kqv_direct) {
         FA_DECLINE("e17 decode without the direct KQV");
     }
+    // The S8 V^T scale of a 32-row block covers its masked rows too, so masked V (a stale or
+    // non-finite cell) could change the result. The P producers mark the blocks that mix visible
+    // and masked rows and the int8 KQV sums those again from the cache's own V.
+    const int use_quantized_v = (kqv_int8 && !kqv_direct) ? 1 : 0;
 
     static const bool debug = ggml_cl_env_flag("GGML_OPENCL_FA_DECOMPOSE_DEBUG");
     if (debug) {
@@ -4859,7 +4868,7 @@ static bool ggml_cl_flash_attn_decompose(
         if (kq_p8) {
             GGML_ASSERT(defer_norm);
             ggml_cl_fa_kq_p8_dispatch(backend, k, q, mask, sinks, dst, q0, nqc, n_kv, dk, n_head, n_head_kv,
-                                      scale, max_bias, kq_int8, kv_pitch);
+                                      scale, max_bias, kq_int8, kv_pitch, use_quantized_v);
         } else {
         ggml_cl_fa_scratch_tensor(kq, extra_kq, backend_ctx->prealloc_fa_kq.buffer,
                                   GGML_TYPE_F32, GGML_OP_MUL_MAT, n_kv, nqc, n_head, "fa_kq");
@@ -4942,7 +4951,7 @@ static bool ggml_cl_flash_attn_decompose(
                                 defer_norm ? backend_ctx->prealloc_fa_sums.buffer : nullptr,
                                 kqv_int8 ? backend_ctx->prealloc_fa_pq.buffer : nullptr,
                                 kqv_int8 ? backend_ctx->prealloc_fa_pd.buffer : nullptr,
-                                (int)kv_pitch);
+                                (int)kv_pitch, use_quantized_v);
         }
         } // !kq_p8
 
@@ -5023,6 +5032,18 @@ static bool ggml_cl_flash_attn_decompose(
             {
                 const int kv_pitch_i = (int)kv_pitch;
                 CL_CHECK(clSetKernelArg(kk, i++, sizeof(int), &kv_pitch_i));
+            }
+            {
+                // the cache's own V, for the blocks that mix visible and masked rows
+                ggml_tensor_extra_cl * extra_v = (ggml_tensor_extra_cl *)v->extra;
+                const cl_ulong off_v = extra_v->offset + v->view_offs;
+                const cl_ulong v_nb1 = v->nb[1], v_nb2 = v->nb[2];
+                const int v_q8 = v->type == GGML_TYPE_Q8_0 ? 1 : 0;
+                CL_CHECK(clSetKernelArg(kk, i++, sizeof(cl_mem),   &extra_v->data_device));
+                CL_CHECK(clSetKernelArg(kk, i++, sizeof(cl_ulong), &off_v));
+                CL_CHECK(clSetKernelArg(kk, i++, sizeof(cl_ulong), &v_nb1));
+                CL_CHECK(clSetKernelArg(kk, i++, sizeof(cl_ulong), &v_nb2));
+                CL_CHECK(clSetKernelArg(kk, i++, sizeof(int),      &v_q8));
             }
             // Matched to kernel_mul_mm_q8_kqv: 64 d rows x fa_kqv_tn queries per workgroup, d-block
             // fastest, then the query heads of one GQA group, then the query tile, then the KV

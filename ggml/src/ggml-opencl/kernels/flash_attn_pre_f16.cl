@@ -196,7 +196,11 @@ __kernel void flash_attn_v_transpose_f16(
         const int kv = k0 + ly + r;
         half val = (half) 0.0f;
         if (d < dv && kv < n_kv) {
-            val = ((const global half *) (v_head + (ulong) kv * v_nb1))[d];
+            // A masked row can hold a stale inf or nan. Read as zero so the block's S8 scale stays
+            // finite: masked rows have zero weight and a block mixing visible rows is summed
+            // again from V by the int8 KQV.
+            const ushort h = ((const global ushort *) (v_head + (ulong) kv * v_nb1))[d];
+            val = (h & 0x7c00) == 0x7c00 ? (half) 0.0f : as_half(h);
         }
         tile[ly + r][lx] = val;
     }
@@ -255,7 +259,11 @@ __kernel void flash_attn_v_transpose_q8(
         const int kv = k0 + ly + r;
         half val = (half) 0.0f;
         if (d < dv && kv < n_kv) {
-            val = ((const global half *) (v_head + (ulong) kv * v_nb1))[d];
+            // A masked row can hold a stale inf or nan. Read as zero so the block's S8 scale stays
+            // finite: masked rows have zero weight and a block mixing visible rows is summed
+            // again from V by the int8 KQV.
+            const ushort h = ((const global ushort *) (v_head + (ulong) kv * v_nb1))[d];
+            val = (h & 0x7c00) == 0x7c00 ? (half) 0.0f : as_half(h);
         }
         tile[ly + r][lx] = val;
     }
@@ -332,7 +340,9 @@ __kernel void flash_attn_v_transpose_q8_q8_0(
         float val = 0.0f;
         if (d < dv && kv < n_kv) {
             const global char * blk = v_head + (ulong) kv * v_nb1 + (ulong) (d / 32) * 34;
-            val = vload_half(0, (const global half *) blk) * (float) blk[2 + (d % 32)];
+            // a stale masked row can hold an inf or nan scale: read it as zero (see above)
+            const ushort h = *(const global ushort *) blk;
+            val = (h & 0x7c00) == 0x7c00 ? 0.0f : vload_half(0, (const global half *) blk) * (float) blk[2 + (d % 32)];
         }
         tile[ly + r][lx] = val;
     }

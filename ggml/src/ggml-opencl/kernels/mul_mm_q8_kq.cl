@@ -258,7 +258,7 @@ kernel void kernel_mul_mm_q8_kq_p8(
         global const half  * qd,        // Q scales, [head][n_q][dk/32]
         global       uchar * qp,        // u8 P, [head][n_q][p_pitch]
         global       float * bmax,      // per 32-row block max,          [head][n_q][p_pitch/32]
-        global       float * bsum,      // per block sum of exp(s - bmax), [head][n_q][p_pitch/32]
+        global       float * bsum,      // per block sum of exp(s - bmax), [head][n_q][p_pitch/32], negated for mixed blocks
         global const char  * mask,      // f16 [>=n_kv][n_q] view, row stride mask_nb1 bytes
         ulong                offset_mask,
         ulong                mask_nb1,
@@ -382,11 +382,15 @@ kernel void kernel_mul_mm_q8_kq_p8(
                 const int kvb = kvblk0 + b*32;
                 __local float * src = p8_lds + j*64 + b*32;
                 const global half * mp = mrow + (size_t)n*mstride + kvb;
-                float4 s = vload4(0, src)*scale + slope*convert_float4(vload4(0, mp));
+                half4  mh     = vload4(0, mp);
+                int    masked = any(as_ushort4(mh) == (ushort4)(0xfc00));
+                float4 s = vload4(0, src)*scale + slope*convert_float4(mh);
                 vstore4(s, 0, src);
                 float amax = fmax(fmax(s.x, s.y), fmax(s.z, s.w));
                 for (int c = 1; c < 8; ++c) {
-                    s = vload4(c, src)*scale + slope*convert_float4(vload4(c, mp));
+                    mh      = vload4(c, mp);
+                    masked |= any(as_ushort4(mh) == (ushort4)(0xfc00));
+                    s = vload4(c, src)*scale + slope*convert_float4(mh);
                     vstore4(s, c, src);
                     amax = fmax(amax, fmax(fmax(s.x, s.y), fmax(s.z, s.w)));
                 }
@@ -400,6 +404,10 @@ kernel void kernel_mul_mm_q8_kq_p8(
                         const float4 e = exp(vload4(c, src) - amax);
                         sum += (e.x + e.y) + (e.z + e.w);
                         vstore4(convert_uchar4_sat_rte(e*255.0f), c, qdst);
+                    }
+                    // A negative sum marks a block with both visible and -INF masked entries.
+                    if (masked) {
+                        sum = -sum;
                     }
                 } else {
                     for (int c = 0; c < 8; ++c) {
@@ -421,7 +429,7 @@ kernel void kernel_mul_mm_q8_kq_p8(
         global const half  * qd,        // Q scales, [head][n_q][dk/32]
         global       uchar * qp,        // u8 P, [head][n_q][p_pitch]
         global       float * bmax,      // per 32-row block max,          [head][n_q][p_pitch/32]
-        global       float * bsum,      // per block sum of exp(s - bmax), [head][n_q][p_pitch/32]
+        global       float * bsum,      // per block sum of exp(s - bmax), [head][n_q][p_pitch/32], negated for mixed blocks
         global const char  * mask,      // f16 [>=n_kv][n_q] view, row stride mask_nb1 bytes
         ulong                offset_mask,
         ulong                mask_nb1,
@@ -539,8 +547,10 @@ kernel void kernel_mul_mm_q8_kq_p8(
                     float16 s0 = vload16(0, src);
                     float16 s1 = vload16(1, src);
                     const global half * mp = mrow + (size_t)n*mstride + kvb;
-                    const float16 m0v = convert_float16(vload16(0, mp));
-                    const float16 m1v = convert_float16(vload16(1, mp));
+                    const half16  mh0 = vload16(0, mp);
+                    const half16  mh1 = vload16(1, mp);
+                    const float16 m0v = convert_float16(mh0);
+                    const float16 m1v = convert_float16(mh1);
                     s0 = s0*scale + slope*m0v;
                     s1 = s1*scale + slope*m1v;
                     const float16 mx16 = fmax(s0, s1);
@@ -562,6 +572,10 @@ kernel void kernel_mul_mm_q8_kq_p8(
                         const float4  a4  = a8.lo + a8.hi;
                         const float2  a2  = a4.lo + a4.hi;
                         sum = a2.x + a2.y;
+                        // A negative sum marks a block with both visible and -INF masked entries.
+                        if (any(as_ushort16(mh0) == (ushort16)(0xfc00)) || any(as_ushort16(mh1) == (ushort16)(0xfc00))) {
+                            sum = -sum;
+                        }
                         q0 = convert_uchar16_sat_rte(e0*255.0f);
                         q1 = convert_uchar16_sat_rte(e1*255.0f);
                     }
