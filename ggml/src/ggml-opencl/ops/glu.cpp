@@ -515,7 +515,10 @@ void ggml_cl_gated_delta_net_impl(ggml_backend_t backend, ggml_tensor * dst,
     const cl_uint H_k   = (cl_uint) src_q->ne[1];
     const cl_uint rq3   = (cl_uint)(src_v->ne[3] / src_q->ne[3]);
     // v-heads h and h + H_k share k-head h: one prep workgroup serves both when H_v == 2 H_k
-    const cl_uint hpair = (H_v_u == 2 * H_k) ? 2 : 1;
+    // GGML_OPENCL_GDN_HPAIR=1 gives each v-head its own workgroup (twice the workgroups, the
+    // shared k products computed twice).
+    static const int hpair_env = ggml_cl_env_int("GGML_OPENCL_GDN_HPAIR", 0);
+    const cl_uint hpair = (H_v_u == 2 * H_k && hpair_env != 1) ? 2 : 1;
     const cl_uint n_chunks_u = (cl_uint) n_chunks;
     const cl_uint n_tokens_u = (cl_uint) n_tokens;
     const cl_uint sq1 = (cl_uint)(src_q->nb[1] / sizeof(float)), sq2 = (cl_uint)(src_q->nb[2] / sizeof(float)), sq3 = (cl_uint)(src_q->nb[3] / sizeof(float));
