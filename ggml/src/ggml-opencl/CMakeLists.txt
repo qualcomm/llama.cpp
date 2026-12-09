@@ -69,6 +69,7 @@ ggml_add_backend_library(${TARGET_NAME}
                          ops/lightning_indexer.cpp
                          ops/top_k.cpp
                          ops/top_k_mask.cpp
+                         ops/topk_moe.cpp
                          ops/argsort.cpp
                          ops/dsv4_hc.cpp
                          ops/sum_rows.cpp
@@ -447,6 +448,7 @@ set(GGML_OPENCL_KERNELS
     gemv_moe_mxfp4_f32_ns
     moe_reorder_b
     moe_combine
+    topk_moe
     moe_sort_by_expert
     mul_mm_f32_f32_l4_lm
     mul_mm_f16_f32_l4_lm
