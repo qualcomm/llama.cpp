@@ -14074,6 +14074,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 260, n, 8192, {1, 1}, {1, 1}));
         }
     }
+    // q4_0 dense GEMM over a weight whose rows are not a multiple of 64 (partly idle last tile)
+    for (int n : {9, 33, 512}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 1000, n, 1024, {1, 1}, {1, 1}));
+    }
 
     // qwen4-35b-a3b q5_0 shared expert: gate/up 512 x 2048 (narrow -> split-K GEMV) and down 2048 x 512
     for (int n : {1, 2, 3}) {
