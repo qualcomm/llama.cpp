@@ -123,3 +123,46 @@ kernel void kernel_mul_mat_f16_f32(
         }
     }
 }
+
+// dst[0, i1, i2, i3] = sum_k src0[k, 0, i2/r2, i3/r3] * src1[k, i1, i2, i3] for a short K
+// (a depthwise conv written as im2col + mul_mat): one work-item per output, i1 fastest.
+kernel void kernel_mul_mat_f16_f32_tinyk(
+        global const char * src0,
+        ulong offset0,
+        global const char * src1,
+        ulong offset1,
+        global char * dst,
+        ulong offsetd,
+        int ne00,
+        int ne11,
+        int ne12,
+        int ne13,
+        ulong nb02,
+        ulong nb03,
+        ulong nb10,
+        ulong nb11,
+        ulong nb12,
+        ulong nb13,
+        ulong nb1,
+        ulong nb2,
+        ulong nb3,
+        int r2,
+        int r3
+) {
+    const int idx = get_global_id(0);
+    if (idx >= ne11*ne12*ne13) {
+        return;
+    }
+    const int i1 = idx % ne11;
+    const int i2 = (idx / ne11) % ne12;
+    const int i3 = idx / (ne11*ne12);
+
+    global const half  * w = (global const half *)(src0 + offset0 + (i2/r2)*nb02 + (i3/r3)*nb03);
+    global const char  * x = src1 + offset1 + i1*nb11 + i2*nb12 + i3*nb13;
+
+    float sum = 0.0f;
+    for (int k = 0; k < ne00; ++k) {
+        sum += (float) w[k] * *(global const float *)(x + k*nb10);
+    }
+    *(global float *)(dst + offsetd + i1*nb1 + i2*nb2 + i3*nb3) = sum;
+}

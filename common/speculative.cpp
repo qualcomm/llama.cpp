@@ -13,6 +13,7 @@
 #include "../src/llama-ext.h" // staging API: llama_set_embeddings_nextn / llama_get_embeddings_nextn_ith (used by MTP)
 
 #include <algorithm>
+#include <chrono>
 #include <array>
 #include <cassert>
 #include <cstdlib>
@@ -1861,6 +1862,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     }
 };
 
+// probe: LLAMA_MTP_TIMING=1 prints where the drafter's host time goes
+struct mtp_probe_t {
+    double t[8] = {0}; long n[8] = {0};
+    bool on = std::getenv("LLAMA_MTP_TIMING") != nullptr;
+    static double now() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+};
+static mtp_probe_t g_mtp_probe;
+#define MTP_T0() const double _mtp_t0 = g_mtp_probe.on ? mtp_probe_t::now() : 0.0
+#define MTP_T1(i) do { if (g_mtp_probe.on) { g_mtp_probe.t[i] += mtp_probe_t::now() - _mtp_t0; g_mtp_probe.n[i]++; } } while (0)
+
 struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
 
@@ -2003,6 +2014,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     ~common_speculative_impl_draft_mtp() override {
         auto * ctx_dft = this->params.ctx_dft;
+        if (g_mtp_probe.on) {
+            static const char * nm[8] = { "decode_pairs", "process decode", "draft decode", "draft sample", "draft h_row", "unused", "draft() total", "process() total" };
+            for (int k = 0; k < 8; ++k) {
+                fprintf(stderr, "mtp_probe %-16s n=%6ld total %9.1f ms avg %7.3f ms\n", nm[k], g_mtp_probe.n[k], g_mtp_probe.t[k], g_mtp_probe.n[k] ? g_mtp_probe.t[k] / g_mtp_probe.n[k] : 0.0);
+            }
+            if (ctx_dft) {
+                llama_perf_context_print(ctx_dft);
+            }
+        }
         if (dev_rows) {
             llama_set_ctx_state_src(ctx_dft, nullptr);
             llama_set_embeddings_nextn_dev(this->params.ctx_tgt, false);
@@ -2071,7 +2091,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 llama_set_nextn_layer_offset(ctx_dft, head);
             }
 
+            MTP_T0();
             const int32_t rc = llama_decode(ctx_dft, batch);
+            MTP_T1(0);
             if (rc != 0) {
                 SPC_ERR("llama_decode(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
                         head, (int) rc, (int) pos_of(0));
@@ -2157,6 +2179,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     bool process(const llama_batch & batch_in, const std::vector<int32_t> * rows = nullptr) override {
+        MTP_T0();
+        const bool r = process_impl(batch_in, rows);
+        MTP_T1(7);
+        return r;
+    }
+
+    bool process_impl(const llama_batch & batch_in, const std::vector<int32_t> * rows) {
         if (batch_in.n_tokens <= 0) {
             return true;
         }
@@ -2248,7 +2277,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     llama_set_nextn_layer_offset(ctx_dft, head);
                 }
 
+                MTP_T0();
                 const int32_t rc = llama_decode(ctx_dft, batch);
+                MTP_T1(1);
                 if (rc != 0) {
                     SPC_ERR("llama_decode(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
                             head, (int) rc, (int) batch_in.pos[0]);
@@ -2311,6 +2342,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
+        MTP_T0();
+        draft_impl(dparams);
+        MTP_T1(6);
+    }
+
+    void draft_impl(common_speculative_draft_params_vec & dparams) {
         auto & ctx_dft = params.ctx_dft;
 
         common_batch_clear(batch);
@@ -2378,7 +2415,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 llama_set_nextn_layer_offset(ctx_dft, i);
             }
 
+            MTP_T0();
             int ret = llama_decode(ctx_dft, batch);
+            MTP_T1(2);
             if (ret != 0) {
                 SPC_ERR("llama_decode[%d] returned %d\n", i, ret);
                 break;
@@ -2396,8 +2435,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 auto * smpl = smpls[seq_id].get();
 
+                double _mtp_ts = g_mtp_probe.on ? mtp_probe_t::now() : 0.0;
                 const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
+                if (g_mtp_probe.on) { const double t = mtp_probe_t::now(); g_mtp_probe.t[3] += t - _mtp_ts; g_mtp_probe.n[3]++; _mtp_ts = t; }
                 const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
+                if (g_mtp_probe.on) { g_mtp_probe.t[4] += mtp_probe_t::now() - _mtp_ts; g_mtp_probe.n[4]++; }
 
                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
 

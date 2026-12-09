@@ -556,7 +556,8 @@ static void populateProfilingInfo(
         ProfilingInfo& info, cl_event evt, cl_kernel kernel, cl_uint work_dim,
         size_t global_size[3], size_t local_size[3],
         const ggml_tensor * tensor) {
-    info.op_name     = tensor->name;
+    // helper launches (e.g. the MoE scratch copy) pass no tensor
+    info.op_name     = tensor ? tensor->name : "(helper)";
     info.kernel      = kernel;
     info.evt         = evt;
 
@@ -579,10 +580,9 @@ static void populateProfilingInfo(
         info.global_size[i] = global_size[i];
     }
 
-    info.output_size[0] = tensor->ne[0];
-    info.output_size[1] = tensor->ne[1];
-    info.output_size[2] = tensor->ne[2];
-    info.output_size[3] = tensor->ne[3];
+    for (int i = 0; i < 4; ++i) {
+        info.output_size[i] = tensor ? tensor->ne[i] : 0;
+    }
 }
 
 struct ggml_backend_opencl_context;
@@ -903,6 +903,7 @@ struct ggml_cl_rec_entry {
     uint64_t                              uid  = 0;        // cgraph->uid when last matched
     std::vector<ggml_cl_node_fingerprint> fp;
     cl_recording_qcom                     rec  = nullptr;  // null until the graph is seen a second time
+    std::vector<cl_recording_qcom>        more;            // further chunks of a graph larger than one recording
     std::vector<cl_mem>                   kept;            // per-call objects the recording uses
     uint64_t                              last = 0;        // last use, for eviction
 };
@@ -1156,6 +1157,14 @@ struct ggml_backend_opencl_context {
     bool                            rec_fa_blocked = false; // a FLASH_ATTN_EXT path could not be recorded
     int                             rec_dispatch_count = 0; // dispatches in the last capture
     cl_int                          rec_enqueue_err = CL_SUCCESS; // first failed enqueue in the current capture
+    // A graph with more dispatches than one recording holds (CL_DEVICE_RECORDABLE_QUEUE_MAX_SIZE_QCOM,
+    // 4096 on the 840 against ~2.2k for Qwen4-35B-A3B decode) is captured as several recordings,
+    // switched every rec_chunk_cap dispatches and replayed in order.
+    cl_recording_qcom               rec_cur = nullptr;      // recording being captured into
+    std::vector<cl_recording_qcom>  rec_done;               // finished chunks of the current capture
+    cl_uint                         rec_chunk_cap = 0;      // dispatches per chunk, 0 = no limit
+    cl_uint                         rec_chunk_n = 0;        // dispatches in rec_cur
+    bool                            rec_chunk_err = false;  // a chunk switch failed during this capture
 
     // On-disk compiled-program cache (opt-in via GGML_OPENCL_KERNEL_CACHE_DIR).
     cl_program_cache_state program_cache;
@@ -1411,6 +1420,7 @@ struct ggml_backend_opencl_context {
     int       q6k_flat_num_args = 17;  // 18 when built with ADRENO_OLD_COMPILER
     int       q6k_mc2_ndst = 0;   // N_DST each variant was built with
     int       q6k_mc4_ndst = 0;
+    int       q6k_mc3_ndst = 0;
     // [size_idx][kda][tgpp] where size_idx: 0=S_V=16, 1=32, 2=64, 3=128; kda: 0 or 1.
     // tgpp 0 = TG variant (COLS_PER_LANE_GROUP=1), tgpp 1 = prefill variant (COLS_PER_LANE_GROUP=4).
     // [size_idx][kda][tgpp][replay]; replay 1 = the -DREPLAY=1 build for ggml_gated_delta_net_ext
@@ -1578,6 +1588,18 @@ struct ggml_backend_opencl_context {
             if (rec_enqueue_err != CL_SUCCESS) {
                 return;
             }
+            if (rec_chunk_cap != 0 && rec_chunk_n >= rec_chunk_cap && !rec_chunk_err) {
+                cl_int err = clEndRecordingQCOM(rec_cur);
+                cl_recording_qcom next = err == CL_SUCCESS ? clNewRecordingQCOM(rec_queue, &err) : nullptr;
+                if (err != CL_SUCCESS || next == nullptr) {
+                    rec_chunk_err = true;   // the capture is dropped after it ends
+                } else {
+                    rec_done.push_back(rec_cur);
+                    rec_cur     = next;
+                    rec_chunk_n = 0;
+                }
+            }
+            rec_chunk_n++;
             rec_dispatch_count++;
             const cl_int err = clEnqueueNDRangeKernel(rec_queue, kernel, work_dim, NULL, global_work_size, local_work_size, 0, NULL, NULL);
             if (err != CL_SUCCESS) {
@@ -1861,6 +1883,9 @@ struct ggml_backend_opencl_context {
             for (auto & e : rec_cache) {
                 if (e.rec && clReleaseRecordingQCOM) {
                     clReleaseRecordingQCOM(e.rec);
+                    for (cl_recording_qcom r : e.more) {
+                        clReleaseRecordingQCOM(r);
+                    }
                     g_cl_rec_live--;
                 }
                 ggml_cl_rec_release_list(e.kept);

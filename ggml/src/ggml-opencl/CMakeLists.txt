@@ -298,6 +298,7 @@ set(GGML_OPENCL_KERNELS
     mul_mv_id_f32_f32
     mul_mm_id_f32_f32
     mul_mv_id_q8_0_f32
+    mul_mv_id_iq4_xs_f32
     mul_mv_id_f16_f32
     mul_mv_id_q8_0_f32_flat
     mul_mv_id_mxfp4_f32
@@ -491,6 +492,7 @@ if (GGML_OPENCL_USE_ADRENO_KERNELS)
         gemm_moe_mxfp4_f32_ns_coopmat
         gemm_moe_mxfp4_f32_ns_coopmat_rp
         gemm_moe_q4_0_f32_ns_coopmat
+        gemm_moe_iq_f32_coopmat
         gemm_moe_q4_1_f32_ns_coopmat
         gemm_moe_q4_k_f32_ns_coopmat
         gemm_moe_q5_0_f32_ns_coopmat

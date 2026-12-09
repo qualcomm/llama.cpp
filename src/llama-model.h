@@ -927,6 +927,11 @@ struct llama_model {
     struct ggml_tensor * fc   = nullptr;
     struct ggml_tensor * d2t = nullptr;  // draft to target vocabulary mapping
 
+    // MTP drafter: lm-head rows of a reduced draft vocabulary and their target token ids
+    // (opt-in, LLAMA_MTP_DRAFT_VOCAB = a file of token ids)
+    struct ggml_tensor * output_mtp_draft = nullptr;
+    struct ggml_tensor * mtp_d2t          = nullptr;
+
     // dspark
     struct ggml_tensor * dspark_markov_w1   = nullptr;
     struct ggml_tensor * dspark_markov_w2   = nullptr;
@@ -1138,6 +1143,9 @@ struct llama_model_base : public llama_model {
 
     // helper: make the prism.hadamard rotation and sign tensors for the folded weights
     void load_tensors_hadamard();
+
+    // helper: gather the lm-head rows of a reduced MTP draft vocabulary
+    void load_tensors_mtp_draft_vocab(llama_model_loader & ml);
 
     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);

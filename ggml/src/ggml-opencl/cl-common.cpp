@@ -663,6 +663,15 @@ bool use_adreno_kernels(const ggml_backend_opencl_context *backend_ctx, const gg
     // dispatches per decoded token), and decode is host bound -- ggml host work
     // between enqueues measures ~43 us/dispatch against ~93 ms/token of GPU work,
     // so uncached getenv here is paid hundreds of times per token.
+    // A long-K q4_0 weight narrower than the floor is a projection, not a GQA K/V: qwen4exp's
+    // 260-row hc_*_down_inject (K = 8192, two per layer) ran the generic l4_lm GEMM at ~1
+    // TFLOP/s, 15% of the X2-90 Qwen4-35B-A3B Q4_0 pp512 GPU time. Its noshuffle split-K GEMV
+    // keeps decode about level with the flat one; q4_1 stays out (its noshuffle GEMV has no
+    // split-K and ran 5x slower on this shape).
+    if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E && tensor->type == GGML_TYPE_Q4_0 &&
+        tensor->ne[0] >= 8192 && threshold_ne1 > 256) {
+        threshold_ne1 = 256;
+    }
     static const char * const e_ne1 = getenv("GGML_OPENCL_ADRENO_MIN_NE1");
     static const char * const e_ne0 = getenv("GGML_OPENCL_ADRENO_MIN_NE0");
     if (e_ne1) { threshold_ne1 = atoi(e_ne1); }
@@ -843,6 +852,8 @@ bool ggml_cl_iq1m_is_split(const ggml_backend_opencl_context * backend_ctx, cons
         && backend_ctx->repack.kernel_convert_block_iq1_m_ns != nullptr
         // the decode GEMV reads adjacent rows as one word; see the IQ3_S note
         && t->ne[1] % 2 == 0
+        // MoE expert stacks stay AoS: kernel_mul_mv_id_*_f32 reads blocks.
+        && t->ne[2] == 1 && t->ne[3] == 1
         && use_adreno_kernels(backend_ctx, t);
 }
 
@@ -889,6 +900,8 @@ bool ggml_cl_iq2s_is_split(const ggml_backend_opencl_context * backend_ctx, cons
         && backend_ctx->repack.kernel_convert_block_iq2_s_ns != nullptr
         // the decode GEMV reads adjacent rows as one word; see the IQ3_S note
         && t->ne[1] % 2 == 0
+        // MoE expert stacks stay AoS: kernel_mul_mv_id_*_f32 reads blocks.
+        && t->ne[2] == 1 && t->ne[3] == 1
         && use_adreno_kernels(backend_ctx, t);
 }
 
@@ -907,6 +920,8 @@ bool ggml_cl_iq2xxs_is_split(const ggml_backend_opencl_context * backend_ctx, co
         && backend_ctx->repack.kernel_convert_block_iq2_xxs_ns != nullptr
         // the decode GEMV reads adjacent rows as one word; see the IQ3_S note
         && t->ne[1] % 2 == 0
+        // MoE expert stacks stay AoS: kernel_mul_mv_id_*_f32 reads blocks.
+        && t->ne[2] == 1 && t->ne[3] == 1
         && use_adreno_kernels(backend_ctx, t);
 }
 
@@ -924,6 +939,8 @@ bool ggml_cl_iq2xs_is_split(const ggml_backend_opencl_context * backend_ctx, con
         && backend_ctx->repack.kernel_convert_block_iq2_xs_ns != nullptr
         // the decode GEMV reads adjacent rows as one word; see the IQ3_S note
         && t->ne[1] % 2 == 0
+        // MoE expert stacks stay AoS: kernel_mul_mv_id_*_f32 reads blocks.
+        && t->ne[2] == 1 && t->ne[3] == 1
         && use_adreno_kernels(backend_ctx, t);
 }
 
@@ -939,6 +956,7 @@ static bool ggml_cl_iq3xxs_soa_on(const ggml_backend_opencl_context * backend_ct
 
 bool ggml_cl_iq3xxs_is_split(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t) {
     return t->type == GGML_TYPE_IQ3_XXS
+        && t->ne[2] == 1 && t->ne[3] == 1  // MoE expert stacks stay AoS
         && ggml_cl_iq3xxs_soa_on(backend_ctx)
         && backend_ctx->repack.kernel_convert_block_iq3_xxs_ns != nullptr
         // the decode GEMV reads adjacent rows as one word; see the IQ3_S note
@@ -948,6 +966,7 @@ bool ggml_cl_iq3xxs_is_split(const ggml_backend_opencl_context * backend_ctx, co
 
 bool ggml_cl_iq3s_is_split(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t) {
     return t->type == GGML_TYPE_IQ3_S
+        && t->ne[2] == 1 && t->ne[3] == 1  // MoE expert stacks stay AoS
         && ggml_cl_iq3s_soa_on(backend_ctx)
         && backend_ctx->repack.kernel_convert_block_iq3_s_ns != nullptr
         // the decode GEMV pairs adjacent rows into one ushort load, so an odd
@@ -966,6 +985,8 @@ bool ggml_cl_iq4xs_is_split(const ggml_backend_opencl_context * backend_ctx, con
         // count is declined HERE rather than per dispatch: a tensor that gets
         // split but that some path then cannot read is silent garbage.
         && t->ne[1] % 2 == 0
+        // MoE expert stacks stay AoS: kernel_mul_mv_id_iq4_xs_f32 reads blocks.
+        && t->ne[2] == 1 && t->ne[3] == 1
         && use_adreno_kernels(backend_ctx, t);
 }
 bool adreno_art_compiler_quirks(const ggml_backend_opencl_context *backend_ctx) {

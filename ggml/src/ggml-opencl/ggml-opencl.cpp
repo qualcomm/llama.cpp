@@ -5311,6 +5311,337 @@ void ggml_cl_unary_mul_fused(ggml_backend_t backend, const ggml_tensor * un, ggm
     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size_ptr, dst);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Short-chain fusions for the qwen4exp decode step. Each chain is two to four launches over a
+// few hundred floats; folding them removes ~400 launches per token. GGML_OPENCL_FUSE_TINY is a
+// bitmask (default all on, 0 = off): 1 sigmoid+scale into DSV4_HC_POST, 2 scale+silu,
+// 4 rms_norm+scale, 8 GDN gate+beta, 16 shared-expert sigmoid+mul+add.
+enum {
+    GGML_CL_TINY_HC_POST   = 1,
+    GGML_CL_TINY_SCALE_SILU = 2,
+    GGML_CL_TINY_RMS_SCALE = 4,
+    GGML_CL_TINY_GDN_GATE  = 8,
+    GGML_CL_TINY_SHEXP     = 16,
+};
+
+static int ggml_cl_fuse_tiny_mask() {
+    static const int mask = [] {
+        const char * e = getenv("GGML_OPENCL_FUSE_TINY");
+        return (e && e[0]) ? atoi(e) : 31;
+    }();
+    return mask;
+}
+
+// the next node after i that launches a kernel, or -1
+static int ggml_cl_next_compute_node(const struct ggml_cgraph * cgraph, int i) {
+    for (++i; i < cgraph->n_nodes; ++i) {
+        if (!ggml_opencl_node_is_noop(cgraph->nodes[i])) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static bool ggml_cl_is_unary(const ggml_tensor * t, ggml_unary_op op) {
+    return t->op == GGML_OP_UNARY && ggml_get_unary_op(t) == op;
+}
+
+// x and y cover the same bytes (an in-place op); anything else that overlaps is a hazard
+// once two ops run as one kernel
+static bool ggml_cl_tensors_same_range(const ggml_tensor * x, const ggml_tensor * y) {
+    const ggml_tensor_extra_cl * ex = (const ggml_tensor_extra_cl *) x->extra;
+    const ggml_tensor_extra_cl * ey = (const ggml_tensor_extra_cl *) y->extra;
+    return ex && ey && ex->data_device == ey->data_device &&
+           ex->offset + x->view_offs == ey->offset + y->view_offs && ggml_nbytes(x) == ggml_nbytes(y);
+}
+
+static cl_ulong ggml_cl_off(const ggml_tensor * t) {
+    return ((const ggml_tensor_extra_cl *) t->extra)->offset + t->view_offs;
+}
+
+static cl_mem ggml_cl_mem(const ggml_tensor * t) {
+    return ((const ggml_tensor_extra_cl *) t->extra)->data_device;
+}
+
+// SIGMOID -> SCALE -> DSV4_HC_POST (the scale result is the post weights). Returns the last node.
+static int ggml_cl_try_fuse_hc_post_sig(ggml_backend_t backend, const struct ggml_cgraph * cgraph, int i) {
+    ggml_tensor * sig = cgraph->nodes[i];
+    if (!ggml_cl_is_unary(sig, GGML_UNARY_OP_SIGMOID)) {
+        return -1;
+    }
+    const int j = ggml_cl_next_compute_node(cgraph, i);
+    const int k = j < 0 ? -1 : ggml_cl_next_compute_node(cgraph, j);
+    if (k < 0) {
+        return -1;
+    }
+    ggml_tensor * sc   = cgraph->nodes[j];
+    ggml_tensor * post = cgraph->nodes[k];
+    if (sc->op != GGML_OP_SCALE || post->op != GGML_OP_DSV4_HC_POST || sc->src[0] != sig || post->src[2] != sc) {
+        return -1;
+    }
+    const ggml_tensor * raw = sig->src[0];
+    if (raw->type != GGML_TYPE_F32 || sig->type != GGML_TYPE_F32 || sc->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(raw, sc) || !ggml_is_contiguous(sc)) {
+        return -1;
+    }
+    const int idxs[3] = { i, j, k };
+    const enum ggml_op ops[3] = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+    const int outs[1] = { k };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 3, ops, outs, 1)) {
+        return -1;
+    }
+    // the sigmoid input is dead after the sigmoid, so the post output may have been placed on it
+    if (ggml_cl_tensors_overlap(post, raw)) {
+        return -1;
+    }
+    ggml_cl_dsv4_hc_post_sig(backend, post, raw, ggml_get_op_params_f32(sc, 0), ggml_get_op_params_f32(sc, 1));
+    return k;
+}
+
+// SCALE -> SILU over a view of the scale's leading elements. Both results are kept.
+static int ggml_cl_try_fuse_scale_silu(ggml_backend_t backend, const struct ggml_cgraph * cgraph, int i) {
+    ggml_tensor * sc = cgraph->nodes[i];
+    if (sc->op != GGML_OP_SCALE) {
+        return -1;
+    }
+    const int j = ggml_cl_next_compute_node(cgraph, i);
+    if (j < 0) {
+        return -1;
+    }
+    ggml_tensor * su = cgraph->nodes[j];
+    if (!ggml_cl_is_unary(su, GGML_UNARY_OP_SILU)) {
+        return -1;
+    }
+    const ggml_tensor * v = su->src[0];
+    if (v->op != GGML_OP_VIEW || v->view_src != sc || v->view_offs != 0) {
+        return -1;
+    }
+    const ggml_tensor * x = sc->src[0];
+    if (x->type != GGML_TYPE_F32 || sc->type != GGML_TYPE_F32 || su->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(x) || !ggml_is_contiguous(sc) || !ggml_is_contiguous(v) || !ggml_is_contiguous(su)) {
+        return -1;
+    }
+    const int64_t n   = ggml_nelements(sc);
+    const int64_t n_u = ggml_nelements(su);
+    if (n % 4 != 0 || n_u % 4 != 0 || n_u > n ||
+        ggml_cl_off(x) % 16 != 0 || ggml_cl_off(sc) % 16 != 0 || ggml_cl_off(su) % 16 != 0) {
+        return -1;
+    }
+    const int idxs[2] = { i, j };
+    const enum ggml_op ops[2] = { GGML_OP_SCALE, GGML_OP_UNARY };
+    const int outs[2] = { i, j };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 2, ops, outs, 2)) {
+        return -1;
+    }
+    if ((ggml_cl_tensors_overlap(sc, x) && !ggml_cl_tensors_same_range(sc, x)) ||
+        ggml_cl_tensors_overlap(su, x) || ggml_cl_tensors_overlap(su, sc)) {
+        return -1;
+    }
+    auto * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+    cl_kernel kernel = backend_ctx->scale.kernel_scale_silu_f32_4;
+    const cl_mem   mx = ggml_cl_mem(x), ms = ggml_cl_mem(sc), mu = ggml_cl_mem(su);
+    const cl_ulong ox = ggml_cl_off(x), os = ggml_cl_off(sc), ou = ggml_cl_off(su);
+    const float scale = ggml_get_op_params_f32(sc, 0);
+    const float bias  = ggml_get_op_params_f32(sc, 1);
+    const int n4 = (int) (n / 4), n4_u = (int) (n_u / 4);
+    CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &mx));
+    CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_ulong), &ox));
+    CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem),   &ms));
+    CL_CHECK(clSetKernelArg(kernel, 3, sizeof(cl_ulong), &os));
+    CL_CHECK(clSetKernelArg(kernel, 4, sizeof(cl_mem),   &mu));
+    CL_CHECK(clSetKernelArg(kernel, 5, sizeof(cl_ulong), &ou));
+    CL_CHECK(clSetKernelArg(kernel, 6, sizeof(float),    &scale));
+    CL_CHECK(clSetKernelArg(kernel, 7, sizeof(float),    &bias));
+    CL_CHECK(clSetKernelArg(kernel, 8, sizeof(int),      &n4));
+    CL_CHECK(clSetKernelArg(kernel, 9, sizeof(int),      &n4_u));
+    size_t lws[] = { 64, 1, 1 };
+    size_t gws[] = { (size_t) CEIL_DIV(n4, 64) * 64, 1, 1 };
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, gws, lws, su);
+    return j;
+}
+
+// RMS_NORM -> SCALE (the gated delta net's q/k l2 norm)
+static int ggml_cl_try_fuse_rms_scale(ggml_backend_t backend, const struct ggml_cgraph * cgraph, int i) {
+    ggml_tensor * rms = cgraph->nodes[i];
+    if (rms->op != GGML_OP_RMS_NORM) {
+        return -1;
+    }
+    const int j = ggml_cl_next_compute_node(cgraph, i);
+    if (j < 0) {
+        return -1;
+    }
+    ggml_tensor * sc = cgraph->nodes[j];
+    if (sc->op != GGML_OP_SCALE || sc->src[0] != rms || ggml_get_op_params_f32(sc, 1) != 0.0f) {
+        return -1;
+    }
+    const ggml_tensor * x = rms->src[0];
+    if (x->type != GGML_TYPE_F32 || rms->type != GGML_TYPE_F32 || sc->type != GGML_TYPE_F32 ||
+        x->ne[0] % 4 != 0 || !ggml_is_contiguous(rms) || !ggml_is_contiguous(sc)) {
+        return -1;
+    }
+    const int idxs[2] = { i, j };
+    const enum ggml_op ops[2] = { GGML_OP_RMS_NORM, GGML_OP_SCALE };
+    const int outs[1] = { j };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 2, ops, outs, 1) || ggml_cl_tensors_overlap(sc, x)) {
+        return -1;
+    }
+    ggml_cl_rms_norm_scaled(backend, x, rms, sc, ggml_get_op_params_f32(sc, 0));
+    return j;
+}
+
+// ADD(alpha, dt) -> SOFTPLUS -> MUL(., a) ... SIGMOID(beta): the gated delta net's gate and beta
+static int ggml_cl_try_fuse_gdn_gate(ggml_backend_t backend, const struct ggml_cgraph * cgraph, int i) {
+    ggml_tensor * add = cgraph->nodes[i];
+    if (add->op != GGML_OP_ADD) {
+        return -1;
+    }
+    const int j = ggml_cl_next_compute_node(cgraph, i);
+    const int k = j < 0 ? -1 : ggml_cl_next_compute_node(cgraph, j);
+    const int l = k < 0 ? -1 : ggml_cl_next_compute_node(cgraph, k);
+    if (l < 0) {
+        return -1;
+    }
+    ggml_tensor * sp  = cgraph->nodes[j];
+    ggml_tensor * mul = cgraph->nodes[k];
+    ggml_tensor * sig = cgraph->nodes[l];
+    if (!ggml_cl_is_unary(sp, GGML_UNARY_OP_SOFTPLUS) || mul->op != GGML_OP_MUL || !ggml_cl_is_unary(sig, GGML_UNARY_OP_SIGMOID) ||
+        sp->src[0] != add || mul->src[0] != sp) {
+        return -1;
+    }
+    const ggml_tensor * alpha = add->src[0];
+    const ggml_tensor * dt    = add->src[1];
+    const ggml_tensor * ga    = mul->src[1];
+    const ggml_tensor * beta  = sig->src[0];
+    const int64_t H = alpha->ne[0];
+    const int64_t T = alpha->ne[1] * alpha->ne[2] * alpha->ne[3];
+    const ggml_tensor * ts[] = { alpha, dt, ga, beta, add, sp, mul, sig };
+    for (const ggml_tensor * t : ts) {
+        if (t->type != GGML_TYPE_F32) {
+            return -1;
+        }
+    }
+    // alpha: rows of H contiguous floats; dt and a: H contiguous floats broadcast over the rows
+    if (H % 4 != 0 || alpha->nb[0] != sizeof(float) || alpha->ne[3] != 1 || alpha->nb[2] != alpha->nb[1] * alpha->ne[1] ||
+        alpha->nb[1] % 16 != 0 || ggml_cl_off(alpha) % 16 != 0 ||
+        !ggml_is_contiguous(dt) || dt->ne[0] != H || ggml_nelements(dt) != H || ggml_cl_off(dt) % 16 != 0 ||
+        !ggml_is_contiguous(ga) || ga->ne[0] != H || ggml_nelements(ga) != H || ggml_cl_off(ga) % 16 != 0 ||
+        !ggml_is_contiguous(mul) || !ggml_are_same_shape(mul, alpha) || ggml_cl_off(mul) % 16 != 0) {
+        return -1;
+    }
+    // beta: [1, H, T] with any element and token strides, written out contiguous
+    if (beta->ne[0] != 1 || beta->ne[1] != H || beta->ne[2] * beta->ne[3] != T ||
+        (beta->ne[3] != 1 && beta->nb[3] != beta->nb[2] * beta->ne[2]) || !ggml_is_contiguous(sig)) {
+        return -1;
+    }
+    const int idxs[4] = { i, j, k, l };
+    const enum ggml_op ops[4] = { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_UNARY };
+    const int outs[2] = { k, l };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 4, ops, outs, 2)) {
+        return -1;
+    }
+    if (ggml_cl_tensors_overlap(mul, alpha) || ggml_cl_tensors_overlap(mul, beta) ||
+        ggml_cl_tensors_overlap(sig, alpha) || ggml_cl_tensors_overlap(sig, beta) || ggml_cl_tensors_overlap(mul, sig)) {
+        return -1;
+    }
+    auto * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+    cl_kernel kernel = backend_ctx->softplus.kernel_gdn_gate_beta_f32_4;
+    const cl_mem   m_a = ggml_cl_mem(alpha), m_dt = ggml_cl_mem(dt), m_ga = ggml_cl_mem(ga), m_b = ggml_cl_mem(beta);
+    const cl_mem   m_g = ggml_cl_mem(mul), m_bo = ggml_cl_mem(sig);
+    const cl_ulong o_a = ggml_cl_off(alpha), o_dt = ggml_cl_off(dt), o_ga = ggml_cl_off(ga), o_b = ggml_cl_off(beta);
+    const cl_ulong o_g = ggml_cl_off(mul), o_bo = ggml_cl_off(sig);
+    const cl_ulong nba1 = alpha->nb[1], nbb1 = beta->nb[1], nbb2 = beta->nb[2];
+    const int n_head = (int) H, n_tok = (int) T;
+    int a = 0;
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &m_a));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &o_a));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &nba1));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &m_dt));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &o_dt));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &m_ga));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &o_ga));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &m_b));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &o_b));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &nbb1));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &nbb2));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &m_g));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &o_g));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &m_bo));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &o_bo));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &n_head));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &n_tok));
+    size_t lws[] = { (size_t) (H / 4), 1, 1 };
+    size_t gws[] = { (size_t) (H / 4), (size_t) T, 1 };
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, gws, lws, sig);
+    return l;
+}
+
+// SIGMOID(g) -> MUL(b, .) -> ADD(a, .): a shared expert scaled by its one-per-token gate and added
+static int ggml_cl_try_fuse_shexp_gate(ggml_backend_t backend, const struct ggml_cgraph * cgraph, int i) {
+    ggml_tensor * sig = cgraph->nodes[i];
+    if (!ggml_cl_is_unary(sig, GGML_UNARY_OP_SIGMOID)) {
+        return -1;
+    }
+    const int j = ggml_cl_next_compute_node(cgraph, i);
+    const int k = j < 0 ? -1 : ggml_cl_next_compute_node(cgraph, j);
+    if (k < 0) {
+        return -1;
+    }
+    ggml_tensor * mul = cgraph->nodes[j];
+    ggml_tensor * add = cgraph->nodes[k];
+    if (mul->op != GGML_OP_MUL || add->op != GGML_OP_ADD) {
+        return -1;
+    }
+    const ggml_tensor * b = mul->src[0] == sig ? mul->src[1] : mul->src[0];
+    const ggml_tensor * a = add->src[0] == mul ? add->src[1] : add->src[0];
+    const ggml_tensor * g = sig->src[0];
+    if ((mul->src[0] != sig && mul->src[1] != sig) || (add->src[0] != mul && add->src[1] != mul)) {
+        return -1;
+    }
+    const int64_t N = b->ne[0];
+    const ggml_tensor * ts[] = { g, sig, b, mul, a, add };
+    for (const ggml_tensor * t : ts) {
+        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) {
+            return -1;
+        }
+    }
+    if (g->ne[0] != 1 || N % 4 != 0 || !ggml_are_same_shape(a, b) || !ggml_are_same_shape(add, b) ||
+        b->ne[1] != g->ne[1] || b->ne[2] != g->ne[2] || b->ne[3] != g->ne[3] ||
+        ggml_cl_off(a) % 16 != 0 || ggml_cl_off(b) % 16 != 0 || ggml_cl_off(add) % 16 != 0) {
+        return -1;
+    }
+    const int idxs[3] = { i, j, k };
+    const enum ggml_op ops[3] = { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+    const int outs[1] = { k };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 3, ops, outs, 1)) {
+        return -1;
+    }
+    if (ggml_cl_tensors_overlap(add, g) ||
+        (ggml_cl_tensors_overlap(add, a) && !ggml_cl_tensors_same_range(add, a)) ||
+        (ggml_cl_tensors_overlap(add, b) && !ggml_cl_tensors_same_range(add, b))) {
+        return -1;
+    }
+    auto * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+    cl_kernel kernel = backend_ctx->sigmoid.kernel_sigmoid_mul_add_f32_4;
+    const cl_mem   m_a = ggml_cl_mem(a), m_b = ggml_cl_mem(b), m_g = ggml_cl_mem(g), m_d = ggml_cl_mem(add);
+    const cl_ulong o_a = ggml_cl_off(a), o_b = ggml_cl_off(b), o_g = ggml_cl_off(g), o_d = ggml_cl_off(add);
+    const int n4 = (int) (N / 4);
+    const int n4_tot = (int) (ggml_nelements(add) / 4);
+    CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &m_a));
+    CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_ulong), &o_a));
+    CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem),   &m_b));
+    CL_CHECK(clSetKernelArg(kernel, 3, sizeof(cl_ulong), &o_b));
+    CL_CHECK(clSetKernelArg(kernel, 4, sizeof(cl_mem),   &m_g));
+    CL_CHECK(clSetKernelArg(kernel, 5, sizeof(cl_ulong), &o_g));
+    CL_CHECK(clSetKernelArg(kernel, 6, sizeof(cl_mem),   &m_d));
+    CL_CHECK(clSetKernelArg(kernel, 7, sizeof(cl_ulong), &o_d));
+    CL_CHECK(clSetKernelArg(kernel, 8, sizeof(int),      &n4));
+    CL_CHECK(clSetKernelArg(kernel, 9, sizeof(int),      &n4_tot));
+    size_t lws[] = { 64, 1, 1 };
+    size_t gws[] = { (size_t) CEIL_DIV(n4_tot, 64) * 64, 1, 1 };
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, gws, lws, add);
+    return k;
+}
+
 // Walk the cgraph and dispatch each node's kernels. When backend_ctx->rec_active
 // is set, the per-op enqueue helper records into the recordable queue instead of
 // the live queue (so this same path both executes normally and captures a
@@ -5443,6 +5774,20 @@ static void ggml_backend_opencl_exec_graph_nodes(ggml_backend_t backend, ggml_cg
             ggml_cl_mul_mat_f32_gelu_fused(backend, node, cgraph->nodes[i+1]);
             i += 1;
             continue;
+        }
+
+        if (!backend_ctx->disable_fusion && ggml_cl_fuse_tiny_mask() != 0) {
+            const int tiny = ggml_cl_fuse_tiny_mask();
+            int last = -1;
+            if (last < 0 && (tiny & GGML_CL_TINY_HC_POST))    { last = ggml_cl_try_fuse_hc_post_sig(backend, cgraph, i); }
+            if (last < 0 && (tiny & GGML_CL_TINY_SHEXP))      { last = ggml_cl_try_fuse_shexp_gate(backend, cgraph, i); }
+            if (last < 0 && (tiny & GGML_CL_TINY_SCALE_SILU)) { last = ggml_cl_try_fuse_scale_silu(backend, cgraph, i); }
+            if (last < 0 && (tiny & GGML_CL_TINY_RMS_SCALE))  { last = ggml_cl_try_fuse_rms_scale(backend, cgraph, i); }
+            if (last < 0 && (tiny & GGML_CL_TINY_GDN_GATE))   { last = ggml_cl_try_fuse_gdn_gate(backend, cgraph, i); }
+            if (last > 0) {
+                i = last;
+                continue;
+            }
         }
 
         // Fuse unary(sigmoid|silu) + mul — the gated-attention epilogue (muse-glimmer,
@@ -5734,6 +6079,9 @@ static void ggml_cl_rec_cache_clear(ggml_backend_opencl_context * backend_ctx) {
     for (auto & e : backend_ctx->rec_cache) {
         if (e.rec) {
             backend_ctx->clReleaseRecordingQCOM(e.rec);
+            for (cl_recording_qcom r : e.more) {
+                backend_ctx->clReleaseRecordingQCOM(r);
+            }
             g_cl_rec_live--;
         }
         ggml_cl_rec_release_list(e.kept);
@@ -5791,6 +6139,9 @@ static ggml_cl_rec_entry * ggml_cl_rec_cache_lookup(ggml_backend_opencl_context 
         }
         if (cache[lru].rec) {
             backend_ctx->clReleaseRecordingQCOM(cache[lru].rec);
+            for (cl_recording_qcom r : cache[lru].more) {
+                backend_ctx->clReleaseRecordingQCOM(r);
+            }
             g_cl_rec_live--;
         }
         ggml_cl_rec_release_list(cache[lru].kept);
@@ -5864,13 +6215,10 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
     entry->last = ++backend_ctx->rec_tick;
 
     if (entry->rec == nullptr) {
-        // Size guard: avoid overrunning the driver's max recording size. Most
-        // compute nodes emit a single dispatch; a small headroom factor covers
-        // ops that emit a few. If the estimate exceeds the cap, run normally.
         // A graph without compute nodes has nothing to record (and an empty
-        // recording cannot be enqueued).
-        if (entry->fp.empty() || (backend_ctx->rec_max_size != 0 &&
-            entry->fp.size() * 2 > backend_ctx->rec_max_size)) {
+        // recording cannot be enqueued). A graph larger than the driver's max
+        // recording size is captured in chunks (see rec_chunk_cap).
+        if (entry->fp.empty()) {
             ggml_backend_opencl_exec_graph_nodes(backend, cgraph);
             return GGML_STATUS_SUCCESS;
         }
@@ -5901,6 +6249,12 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
 
         backend_ctx->rec_dispatch_count = 0;
         backend_ctx->rec_enqueue_err    = CL_SUCCESS;
+        backend_ctx->rec_cur       = rec;
+        backend_ctx->rec_done.clear();
+        backend_ctx->rec_chunk_n   = 0;
+        backend_ctx->rec_chunk_err = false;
+        // headroom under the driver cap: one op may emit a few dispatches past the check
+        backend_ctx->rec_chunk_cap = backend_ctx->rec_max_size != 0 ? backend_ctx->rec_max_size * 3 / 4 : 0;
         backend_ctx->rec_active = true;
         g_cl_rec_queue     = backend_ctx->rec_queue;
         g_cl_rec_poison    = nullptr;
@@ -5915,12 +6269,26 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
         if (backend_ctx->rec_enqueue_err != CL_SUCCESS && g_cl_rec_poison == nullptr) {
             g_cl_rec_poison = "a dispatch the driver would not record";
         }
+        rec = backend_ctx->rec_cur; // the last chunk; the earlier ones are in rec_done
+        backend_ctx->rec_cur = nullptr;
+        std::vector<cl_recording_qcom> chunks = std::move(backend_ctx->rec_done);
+        backend_ctx->rec_done.clear();
+        auto release_chunks = [&]() {
+            for (cl_recording_qcom r : chunks) {
+                backend_ctx->clReleaseRecordingQCOM(r);
+            }
+            chunks.clear();
+        };
+        if (backend_ctx->rec_chunk_err && !g_cl_rec_poison) {
+            g_cl_rec_poison = "a recording chunk switch failing";
+        }
 
         if (g_cl_rec_poison) {
             // Not recordable: drop the capture and run the graph normally. What the ops did on
             // the live queue while capturing only touched their own scratch.
             backend_ctx->clEndRecordingQCOM(rec);
             backend_ctx->clReleaseRecordingQCOM(rec);
+            release_chunks();
             ggml_cl_rec_release_list(g_cl_rec_cap_kept);
             if (ggml_cl_graph_has_fa(cgraph) && backend_ctx->rec_enqueue_err == CL_SUCCESS) {
                 backend_ctx->rec_fa_blocked = true;
@@ -5940,20 +6308,22 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
             // enqueued (CL_INVALID_OPERATION). Run the graph normally.
             backend_ctx->clEndRecordingQCOM(rec);
             backend_ctx->clReleaseRecordingQCOM(rec);
+            release_chunks();
             ggml_cl_rec_release_list(g_cl_rec_cap_kept);
             ggml_backend_opencl_exec_graph_nodes(backend, cgraph);
             return GGML_STATUS_SUCCESS;
         }
 
         if (s_log && s_record_count < 2) {
-            fprintf(stderr, "ggml_opencl: recorded %d dispatches (%zu compute nodes, max %u)\n",
-                backend_ctx->rec_dispatch_count, entry->fp.size(), backend_ctx->rec_max_size);
+            fprintf(stderr, "ggml_opencl: recorded %d dispatches in %zu recording(s) (%zu compute nodes, max %u)\n",
+                backend_ctx->rec_dispatch_count, chunks.size() + 1, entry->fp.size(), backend_ctx->rec_max_size);
         }
 
         err = backend_ctx->clEndRecordingQCOM(rec);
         if (err != CL_SUCCESS) {
             if (s_log) GGML_LOG_INFO("ggml_opencl: clEndRecordingQCOM failed (err %d) — disabling recordable queue\n", err);
             backend_ctx->clReleaseRecordingQCOM(rec);
+            release_chunks();
             ggml_cl_rec_release_list(g_cl_rec_cap_kept);
             backend_ctx->rec_enabled = false;
             ggml_cl_rec_cache_clear(backend_ctx);
@@ -5961,7 +6331,10 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
             ggml_backend_opencl_exec_graph_nodes(backend, cgraph);
             return GGML_STATUS_SUCCESS;
         }
-        entry->rec  = rec;
+        // replay order: the earlier chunks, then the last one
+        chunks.push_back(rec);
+        entry->rec  = chunks[0];
+        entry->more.assign(chunks.begin() + 1, chunks.end());
         entry->kept = std::move(g_cl_rec_cap_kept);
         g_cl_rec_cap_kept.clear();
         g_cl_rec_live++;
@@ -5982,6 +6355,9 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
         0, NULL,   // local work sizes
         0, NULL, NULL);
     CL_CHECK(err);
+    for (cl_recording_qcom r : entry->more) {
+        CL_CHECK(backend_ctx->clEnqueueRecordingQCOM(backend_ctx->queue, r, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, NULL));
+    }
     s_replay_count++;
 
     if (s_log && (s_replay_count % 64) == 0) {
@@ -6796,6 +7172,14 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                 if (op->src[1]->type == GGML_TYPE_F32) {
                     return ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
                 }
+            }
+            // iq4_xs / iq3 / iq2 / iq1_m: general per-slot GEMV over AoS expert blocks (unsloth UD quants)
+            if (op->src[0]->type == GGML_TYPE_IQ4_XS  || op->src[0]->type == GGML_TYPE_IQ2_XXS ||
+                op->src[0]->type == GGML_TYPE_IQ2_XS  || op->src[0]->type == GGML_TYPE_IQ2_S   ||
+                op->src[0]->type == GGML_TYPE_IQ1_M   || op->src[0]->type == GGML_TYPE_IQ3_XXS ||
+                op->src[0]->type == GGML_TYPE_IQ3_S) {
+                return op->src[1]->type == GGML_TYPE_F32 && op->src[0]->ne[0] % 256 == 0 &&
+                       ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
             }
             // q4_0, q8_0 and mxfp4 have general MUL_MAT_ID support,
             // the quantizations here currently do not - they are only supported by Adreno with certain shapes
