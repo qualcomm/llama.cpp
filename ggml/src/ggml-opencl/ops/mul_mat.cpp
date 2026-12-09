@@ -181,6 +181,8 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
             build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
 
         CL_CHECK((backend_ctx->mul_mat.kernel_mul_mat_q4_0_f32_8x_flat = clCreateKernel(prog, "kernel_mul_mat_q4_0_f32_8x_flat", &err), err));
+        backend_ctx->mul_mat.kernel_mul_mat_q4_0_f32_8x_flat_ks = clCreateKernel(prog, "kernel_mul_mat_q4_0_f32_8x_flat_ks", &err);
+        if (err != CL_SUCCESS) { backend_ctx->mul_mat.kernel_mul_mat_q4_0_f32_8x_flat_ks = nullptr; }
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -9062,6 +9064,56 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
             CL_CHECK(clSetKernelArg(kernel, 12, sizeof(int),      &ne1));
             CL_CHECK(clSetKernelArg(kernel, 13, sizeof(int),      &r2));
             CL_CHECK(clSetKernelArg(kernel, 14, sizeof(int),      &r3));
+
+            // K split for a narrow single-column GEMV over a long K: qwen4exp's 260-row
+            // hc_*_down_inject (K = 8192, declined by the Adreno layout) launches 33
+            // subgroups, ~62 GB/s on the X2-90. Slice z reduces a K range into its own
+            // M-row slice of the split-K scratch and kernel_gemv_splitk_reduce_f32 sums them.
+            // GGML_OPENCL_Q4_MV_KSPLIT: 0/1 = off, N = force N slices.
+            if (backend_ctx->gpu_family == ADRENO && kernel == backend_ctx->mul_mat.kernel_mul_mat_q4_0_f32_8x_flat &&
+                backend_ctx->mul_mat.kernel_mul_mat_q4_0_f32_8x_flat_ks && backend_ctx->mul_mat.kernel_gemv_splitk_reduce_f32 &&
+                ne11 == 1 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 && src1->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(src1)) {
+                static const int env_ks = ggml_cl_env_int("GGML_OPENCL_Q4_MV_KSPLIT", -1);
+                const int wgs = (int)CEIL_DIV(ne01, ndst);
+                const int nb  = ne00 / 32;
+                int s = 1;
+                if (env_ks > 1) {
+                    s = std::min(env_ks, nb);
+                } else if (env_ks < 0 && wgs < 64) {
+                    while (wgs * s * 2 <= 256 && nb / (s * 2) >= 64) {
+                        s *= 2;
+                    }
+                }
+                if (s > 1) {
+                    const int kbs = CEIL_DIV(nb, s);
+                    s = CEIL_DIV(nb, kbs);
+                    backend_ctx->prealloc_splitk_partial.allocate(backend_ctx->context, (size_t)s * (size_t)ne01 * sizeof(float));
+                    cl_kernel ks = backend_ctx->mul_mat.kernel_mul_mat_q4_0_f32_8x_flat_ks;
+                    CL_CHECK(clSetKernelArg(ks, 0, sizeof(cl_mem),   &extra0_q4_0->q));
+                    CL_CHECK(clSetKernelArg(ks, 1, sizeof(cl_mem),   &extra0_q4_0->d));
+                    CL_CHECK(clSetKernelArg(ks, 2, sizeof(cl_mem),   &extra1->data_device));
+                    CL_CHECK(clSetKernelArg(ks, 3, sizeof(cl_ulong), &offset1));
+                    CL_CHECK(clSetKernelArg(ks, 4, sizeof(cl_mem),   &backend_ctx->prealloc_splitk_partial.buffer));
+                    CL_CHECK(clSetKernelArg(ks, 5, sizeof(int),      &ne00));
+                    CL_CHECK(clSetKernelArg(ks, 6, sizeof(int),      &ne01));
+                    CL_CHECK(clSetKernelArg(ks, 7, sizeof(int),      &kbs));
+                    size_t gws[] = {(size_t)wgs*nth0, 1, (size_t)s};
+                    size_t lws[] = {(size_t)nth0, 1, 1};
+                    backend_ctx->enqueue_ndrange_kernel(ks, 3, gws, lws, dst);
+
+                    cl_kernel rk = backend_ctx->mul_mat.kernel_gemv_splitk_reduce_f32;
+                    CL_CHECK(clSetKernelArg(rk, 0, sizeof(cl_mem),   &backend_ctx->prealloc_splitk_partial.buffer));
+                    CL_CHECK(clSetKernelArg(rk, 1, sizeof(cl_mem),   &extrad->data_device));
+                    CL_CHECK(clSetKernelArg(rk, 2, sizeof(cl_ulong), &offsetd));
+                    CL_CHECK(clSetKernelArg(rk, 3, sizeof(int),      &ne01));
+                    CL_CHECK(clSetKernelArg(rk, 4, sizeof(int),      &s));
+                    size_t r_global[1] = { CEIL_DIV((size_t)ne01, (size_t)64) * 64 };
+                    size_t r_local[1]  = { 64 };
+                    backend_ctx->enqueue_ndrange_kernel(rk, 1, r_global, r_local, dst);
+                    return;
+                }
+            }
 #else // GGML_OPENCL_SOA_Q
             if (backend_ctx->gpu_family == INTEL) {
                 // Use 1D local size. Each workgroup is a SIMD group. Each SIMD
