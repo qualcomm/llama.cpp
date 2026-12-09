@@ -6105,6 +6105,32 @@ void ggml_cl_mul_mat_q4_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             return;
         }
 
+        // 2..8 columns that no narrow kernel takes: the cooperative-K GEMMs need
+        // ne01 % 64 == 0 and the mc3 GEMV is off where it miscompiles (the 850), so a
+        // 260-row qwen4exp hc_*_down_inject at the MTP verify width fell to the prefill
+        // GEMM below with a single workgroup column: 1.09 ms per call on the 850 against
+        // ~20 us for one single-column GEMV. Run that GEMV once per column instead.
+        // GGML_OPENCL_Q40_SMALLN_GEMV=0 opts out; =N sets the widest batch it serves.
+        static const int q40_smalln = ggml_cl_env_int("GGML_OPENCL_Q40_SMALLN_GEMV", 8);
+        static const char * q40_cok_env_s = getenv("GGML_OPENCL_Q40_GEMM_COK");
+        const bool q40_cok_takes_it = ((q40_cok_env_s == nullptr) || (atoi(q40_cok_env_s) != 0))
+                                   && (ne01 % 64 == 0) && (ne00 % 32 == 0);
+        if (ne1 >= 2 && ne1 <= q40_smalln && !q40_cok_takes_it &&
+            src1->ne[2] == 1 && src1->ne[3] == 1 && dst->ne[2] == 1 && dst->ne[3] == 1 &&
+            src1->nb[1] == (size_t) K * sizeof(float) && dst->nb[1] == (size_t) M * sizeof(float) &&
+            ((size_t) K * sizeof(float)) % backend_ctx->alignment == 0 && offset1 % backend_ctx->alignment == 0) {
+            for (int c = 0; c < ne1; ++c) {
+                ggml_tensor src1_c = *src1;
+                ggml_tensor dst_c  = *dst;
+                src1_c.ne[1] = 1;
+                dst_c.ne[1]  = 1;
+                src1_c.view_offs += (size_t) c * src1->nb[1];
+                dst_c.view_offs  += (size_t) c * dst->nb[1];
+                ggml_cl_mul_mat_q4_0_f32_adreno(backend, src0, &src1_c, &dst_c);
+            }
+            return;
+        }
+
         cl_mem b_sub_buf = nullptr;
         cl_mem b_sub_buf_trans = nullptr;
         cl_mem b_img = nullptr;
