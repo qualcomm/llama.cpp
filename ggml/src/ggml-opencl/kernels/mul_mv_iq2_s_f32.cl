@@ -269,35 +269,37 @@ kernel void kernel_mul_mv_id_iq2_s_f32(
 
         // keep the trip count fixed and clamp instead of skipping: rows past
         // ne01 re-read the last row, and their sums are dropped at the store
+        // every row's words before any math: the 8 rows' loads go out together.
+        // The block is 82 bytes with qs at +2, so both 4-byte runs are ushort aligned.
+        ushort2 qa[MVID_NDST];
+        ushort2 ga[MVID_NDST];
+        uchar   sa[MVID_NDST];
+        uchar   ha[MVID_NDST];
+        half    da[MVID_NDST];
         for (int row = 0; row < MVID_NDST; row++) {
             int rsafe = min(first_row + row, ne01 - 1);
             global block_iq2_s * xb = (global block_iq2_s *)(xrow + rsafe*nb01);
+            qa[row] = vload2(0, (global ushort *)(xb->qs + 4*it));
+            ga[row] = vload2(0, (global ushort *)(xb->qs + 32 + 4*it));
+            sa[row] = xb->scales[it];
+            ha[row] = xb->qh[it];
+            da[row] = xb->d;
+        }
 
-            uchar scb = xb->scales[it];
-            float dlo = (float)xb->d * (0.5f + (float)(scb & 0xf)) * 0.25f;
-            float dhi = (float)xb->d * (0.5f + (float)(scb >>  4)) * 0.25f;
+        for (int row = 0; row < MVID_NDST; row++) {
+            uchar scb = sa[row];
+            float dlo = (float)da[row] * (0.5f + (float)(scb & 0xf)) * 0.25f;
+            float dhi = (float)da[row] * (0.5f + (float)(scb >>  4)) * 0.25f;
 
-            uchar qhb = xb->qh[it];
-            global uchar * qsb = xb->qs + 4*it;
-            global uchar * sgb = xb->qs + 32 + 4*it;
+            uchar qhb = ha[row];
+            ushort qp[2] = { qa[row].s0, qa[row].s1 };
+            ushort sp[2] = { ga[row].s0, ga[row].s1 };
 
             float alo = 0.f, ahi = 0.f;
-#if IQ_MV_VEC
-            // block is 82 bytes with qs at +2, so both runs are ushort aligned
-            ushort2 qv = vload2(0, (global ushort *)qsb);
-            ushort2 sv = vload2(0, (global ushort *)sgb);
-            ushort  qp[2] = { qv.s0, qv.s1 };
-            ushort  sp[2] = { sv.s0, sv.s1 };
-#endif
             for (int l = 0; l < 4; ++l) {
-#if IQ_MV_VEC
                 uchar qb = (l & 1) ? (uchar)(qp[l>>1] >> 8) : (uchar)(qp[l>>1] & 0xff);
                 uchar sg = (l & 1) ? (uchar)(sp[l>>1] >> 8) : (uchar)(sp[l>>1] & 0xff);
                 uint  gi = (uint)qb | (((uint)qhb << (8-2*l)) & 0x300);
-#else
-                uint  gi = (uint)qsb[l] | (((uint)qhb << (8-2*l)) & 0x300);
-                uchar sg = sgb[l];
-#endif
                 float a = dot(yv[2*l+0], iqid_vals(IQID_GRID(2*gi+0), sg, 0u))
                         + dot(yv[2*l+1], iqid_vals(IQID_GRID(2*gi+1), sg, 4u));
                 if (l < 2) alo += a; else ahi += a;
