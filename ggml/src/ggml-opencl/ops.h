@@ -235,6 +235,10 @@ struct ggml_opencl_top_k_mask_kernels {
     cl_kernel kernel_top_k_mask_fill[2];
 };
 
+struct ggml_opencl_topk_moe_kernels {
+    cl_kernel kernel_topk_moe_late_softmax = nullptr;  // fused router top-k + softmax
+};
+
 struct ggml_opencl_lightning_indexer_kernels {
     cl_kernel kernel_lightning_indexer;
 };
@@ -1031,6 +1035,8 @@ void ggml_cl_moe_bias_glu_fused(ggml_backend_t backend, ggml_tensor * gate_mm, c
                                 ggml_tensor * up_mm, const ggml_tensor * up_add, const ggml_tensor * glu);
 void ggml_cl_moe_bias_combine_fused(ggml_backend_t backend, const ggml_tensor * add,
                                     const ggml_tensor * mul, const ggml_tensor * dst);
+void ggml_cl_topk_moe_late_softmax_fused(ggml_backend_t backend, const ggml_tensor * srt,
+                                         const ggml_tensor * ids, const ggml_tensor * weights);
 void ggml_cl_mul_mat_q4_K_glu_fused(ggml_backend_t backend, ggml_tensor * gate_tensor, ggml_tensor * up_tensor, ggml_tensor * glu_tensor);
 
 // kernel loaders
@@ -1097,6 +1103,7 @@ void ggml_cl_load_kernels_argmax(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_lightning_indexer(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_top_k(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_top_k_mask(ggml_backend_opencl_context * backend_ctx);
+void ggml_cl_load_kernels_topk_moe(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_argsort(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_dsv4_hc(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_sum_rows(ggml_backend_opencl_context * backend_ctx);

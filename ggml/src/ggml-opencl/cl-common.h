@@ -693,6 +693,10 @@ struct ggml_backend_opencl_context {
     // whether fuse moe combine
     cl_uint fuse_moe_combine;
 
+    // whether to fuse the MoE router top-k (late and early softmax gating) into one kernel
+    cl_uint fuse_topk_moe;
+    cl_uint fuse_topk_moe_early;
+
     // whether to fold the MoE bias adds into swiglu_oai
     cl_uint fuse_moe_bias_glu;
 
@@ -866,6 +870,7 @@ struct ggml_backend_opencl_context {
     ggml_opencl_argmax_kernels argmax = {};
     ggml_opencl_top_k_kernels top_k = {};
     ggml_opencl_top_k_mask_kernels top_k_mask = {};
+    ggml_opencl_topk_moe_kernels topk_moe = {};
     ggml_opencl_lightning_indexer_kernels lightning_indexer = {};
     ggml_opencl_argsort_kernels argsort = {};
     ggml_opencl_dsv4_hc_kernels dsv4_hc = {};

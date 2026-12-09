@@ -885,6 +885,7 @@ void load_cl_kernels(ggml_backend_opencl_context * backend_ctx) {
     ggml_cl_load_kernels_lightning_indexer(backend_ctx);
     ggml_cl_load_kernels_top_k(backend_ctx);
     ggml_cl_load_kernels_top_k_mask(backend_ctx);
+    ggml_cl_load_kernels_topk_moe(backend_ctx);
     ggml_cl_load_kernels_mul_mat_id(backend_ctx);
     ggml_cl_load_kernels_mul_mat_adreno(backend_ctx);
     ggml_cl_load_kernels_unary_ext(backend_ctx);
