@@ -52,13 +52,18 @@ __kernel void gemv_noshuffle_q5_k_f32_32b_trans(
     uint i01  = get_global_id(0);
     uint sgid = get_local_id(1);
     uint slid = get_sub_group_local_id();
+    // Optional K split over the z dimension (narrow weights): slice z reduces sub-blocks
+    // z*N_SIMDGROUP + sgid + n*N_SIMDGROUP*nz into dst + z*ne01; the host sums the slices.
+    // One slice (the default launch) is the original kernel.
+    uint kz = get_group_id(2);
+    uint nz = get_num_groups(2);
 
     int num_subblocks = ne00 / 32;
 
     __private float sum = 0.0f;
 
     // Loop over sub-blocks of 32 elements, N_SIMDGROUP sub-blocks per iter.
-    for (uint ib = sgid; ib < num_subblocks; ib += N_SIMDGROUP) {
+    for (uint ib = kz * N_SIMDGROUP + sgid; ib < num_subblocks; ib += N_SIMDGROUP * nz) {
         uint sb = ib / 8;
         uint j  = ib % 8;
 
@@ -135,7 +140,7 @@ __kernel void gemv_noshuffle_q5_k_f32_32b_trans(
 
     // 1 output per thread in subgroup 0
     if (sgid == 0) {
-        dst = dst + (offsetd >> 2);
+        dst = dst + (offsetd >> 2) + (size_t) kz * ne01;
         dst[i01] = sum;
     }
 }
