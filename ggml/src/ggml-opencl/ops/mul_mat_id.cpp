@@ -485,6 +485,7 @@ static void moe_router_reoerder(ggml_backend_t backend, const ggml_tensor * src,
     CL_CHECK(err);
 
     backend_ctx->prealloc_post_router.allocate(backend_ctx->context, sizeof(int) * max_post_router_tile * n_tile_size);
+    backend_ctx->moe_reorder_ids = src;
     region.origin = 0;
     region.size = sizeof(int) * max_post_router_tile * n_tile_size;
     cl_mem post_router_buf = clCreateSubBuffer(backend_ctx->prealloc_post_router.buffer, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
@@ -920,6 +921,17 @@ bool ggml_cl_moe_small_batch(const ggml_backend_opencl_context * backend_ctx, in
 }
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+// The post-router tables are rebuilt when an ARGSORT raised toggle_reorder, which only a graph
+// that routes in the same graph does. Ids from anywhere else (a graph input, a test) would run
+// on tables built for other ids, or on none at all: CL_INVALID_MEM_OBJECT on the 850, a hang on
+// the X2. Also rebuild when the routing tensor is not the one the tables came from.
+static bool ggml_cl_moe_reorder_needed(const ggml_backend_opencl_context * backend_ctx,
+                                       const ggml_tensor * src0, const ggml_tensor * src2) {
+    return strstr(src0->name, "as") != NULL || backend_ctx->toggle_reorder ||
+           backend_ctx->moe_reorder_ids != src2 ||
+           backend_ctx->prealloc_post_router.buffer == nullptr || backend_ctx->prealloc_emap.buffer == nullptr;
+}
+
 // Prefill over AoS IQ experts (iq4_xs / iq2_* / iq1_m): group the tokens by expert with the shared
 // reorder pipeline and run the tiled GEMM, which reads each expert weight once per 32-token tile;
 // the per-slot GEMV re-reads it for every token. Returns false (caller runs the GEMV) for small
@@ -967,7 +979,7 @@ static bool ggml_cl_moe_gemm_iq_aos(ggml_backend_t backend, const ggml_tensor * 
     const int max_post_router_tile = (ne20 * ne21 / n_tile_size) + ne02;
     cl_int status;
 
-    if ((strstr(src0->name, "as") != NULL) || backend_ctx->toggle_reorder) {
+    if (ggml_cl_moe_reorder_needed(backend_ctx, src0, src2)) {
         moe_router_reoerder(backend, src2, ne20);
         backend_ctx->toggle_reorder = false;
     }
