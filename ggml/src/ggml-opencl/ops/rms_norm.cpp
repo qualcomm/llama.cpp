@@ -118,12 +118,16 @@ void ggml_opencl_op_rms_norm_mul_add_fused(ggml_backend_t backend, ggml_tensor *
 }
 
 void ggml_cl_rms_norm(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    UNUSED(src1);
+    ggml_cl_rms_norm_scaled(backend, src0, dst, dst, 1.0f);
+}
+
+// rms_norm(src0) * oscale into out; norm is the RMS_NORM node (its eps), out the tensor written
+void ggml_cl_rms_norm_scaled(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * norm, ggml_tensor * dst, float oscale) {
     GGML_ASSERT(src0);
     GGML_ASSERT(src0->extra);
     GGML_ASSERT(dst);
     GGML_ASSERT(dst->extra);
-
-    UNUSED(src1);
 
     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
 
@@ -137,7 +141,7 @@ void ggml_cl_rms_norm(ggml_backend_t backend, const ggml_tensor * src0, const gg
     cl_ulong offsetd = extrad->offset + dst->view_offs;
 
     float eps;
-    memcpy(&eps, dst->op_params, sizeof(float));
+    memcpy(&eps, norm->op_params, sizeof(float));
 
     const int ne00 = src0 ? src0->ne[0] : 0;
     const int ne01 = src0 ? src0->ne[1] : 0;
@@ -186,8 +190,9 @@ void ggml_cl_rms_norm(ggml_backend_t backend, const ggml_tensor * src0, const gg
     CL_CHECK(clSetKernelArg(kernel,  9, sizeof(cl_ulong),  &nb02));
     CL_CHECK(clSetKernelArg(kernel, 10, sizeof(cl_ulong),  &nb03));
     CL_CHECK(clSetKernelArg(kernel, 11, sizeof(float),     &eps));
+    CL_CHECK(clSetKernelArg(kernel, 12, sizeof(float),     &oscale));
     // This is local memory - the size depends on subgroup size.
-    CL_CHECK(clSetKernelArg(kernel, 12, sizeof(float)*nth/sgs,  NULL));
+    CL_CHECK(clSetKernelArg(kernel, 13, sizeof(float)*nth/sgs,  NULL));
 
     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
 }

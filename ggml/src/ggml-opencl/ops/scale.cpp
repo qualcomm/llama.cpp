@@ -18,6 +18,7 @@ void ggml_cl_load_kernels_scale(ggml_backend_opencl_context * backend_ctx) {
 
         CL_CHECK((backend_ctx->scale.kernel_scale_f32    = clCreateKernel(prog, "kernel_scale_f32", &err), err));
         CL_CHECK((backend_ctx->scale.kernel_scale_f32_4  = clCreateKernel(prog, "kernel_scale_f32_4", &err), err));
+        CL_CHECK((backend_ctx->scale.kernel_scale_silu_f32_4 = clCreateKernel(prog, "kernel_scale_silu_f32_4", &err), err));
         CL_CHECK((backend_ctx->scale.kernel_scale_f32_nc = clCreateKernel(prog, "kernel_scale_f32_nc", &err), err));
         CL_CHECK((backend_ctx->scale.kernel_scale_f16    = clCreateKernel(prog, "kernel_scale_f16", &err), err));
         CL_CHECK((backend_ctx->scale.kernel_scale_f16_4  = clCreateKernel(prog, "kernel_scale_f16_4", &err), err));

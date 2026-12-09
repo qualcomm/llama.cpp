@@ -103,3 +103,31 @@ kernel void kernel_scale_f16_nc(
         *y = convert_half(convert_float(*x) * scale + bias);
     }
 }
+
+// dst_s = src*scale + bias over n4 float4s, and dst_u = silu(dst_s) over the first n4_u of them
+// (qwen4exp's hc down/inject: one scale over both, then silu over the down rows)
+kernel void kernel_scale_silu_f32_4(
+        global const float4 * src0,
+        ulong                 offset0,
+        global       float4 * dst_s,
+        ulong                 offset_s,
+        global       float4 * dst_u,
+        ulong                 offset_u,
+        float                 scale,
+        float                 bias,
+        int                   n4,
+        int                   n4_u
+) {
+    src0  = (global const float4 *)((global const char *)src0 + offset0);
+    dst_s = (global       float4 *)((global       char *)dst_s + offset_s);
+    dst_u = (global       float4 *)((global       char *)dst_u + offset_u);
+    const int i = get_global_id(0);
+    if (i >= n4) {
+        return;
+    }
+    const float4 v = src0[i] * scale + bias;
+    dst_s[i] = v;
+    if (i < n4_u) {
+        dst_u[i] = v / (1.0f + exp(-v));
+    }
+}

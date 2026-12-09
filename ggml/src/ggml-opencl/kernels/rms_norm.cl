@@ -40,6 +40,7 @@ kernel void kernel_rms_norm(
         ulong nb02,
         ulong nb03,
         float eps,
+        float oscale, // a SCALE op folded in: 1.0f leaves the result unchanged
         local float * sum // Note, the size depends on number of subgroups
 ) {
     src0 = (global void*)((global char*)src0 + offset0);
@@ -86,11 +87,11 @@ kernel void kernel_rms_norm(
     global float4 * y = (global float4 *) (dst + i03*ne02*ne01*ne00 + i02*ne01*ne00 + i01*ne00);
     global float * y_scalar = (global float *) y;
     for (int i00 = get_local_id(0); i00 < ne00/4; i00 += get_local_size(0)) {
-        y[i00] = x[i00] * scale;
+        y[i00] = x[i00] * scale * oscale;
     }
     if (get_local_id(0) == 0) {
         for (int i00 = 4 * (ne00 / 4); i00 < ne00; i00++) {
-            y_scalar[i00] = x_scalar[i00] * scale;
+            y_scalar[i00] = x_scalar[i00] * scale * oscale;
         }
     }
 }

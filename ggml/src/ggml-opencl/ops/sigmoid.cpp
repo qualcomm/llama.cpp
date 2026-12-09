@@ -17,6 +17,7 @@ void ggml_cl_load_kernels_sigmoid(ggml_backend_opencl_context * backend_ctx) {
             build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
 
         CL_CHECK((backend_ctx->sigmoid.kernel_sigmoid_f32 = clCreateKernel(prog, "kernel_sigmoid_f32", &err), err));
+        CL_CHECK((backend_ctx->sigmoid.kernel_sigmoid_mul_add_f32_4 = clCreateKernel(prog, "kernel_sigmoid_mul_add_f32_4", &err), err));
         CL_CHECK((backend_ctx->sigmoid.kernel_sigmoid_f16 = clCreateKernel(prog, "kernel_sigmoid_f16", &err), err));
         CL_CHECK((backend_ctx->sigmoid.kernel_sigmoid_f32_nc = clCreateKernel(prog, "kernel_sigmoid_f32_nc", &err), err));
         CL_CHECK((backend_ctx->sigmoid.kernel_sigmoid_f16_nc = clCreateKernel(prog, "kernel_sigmoid_f16_nc", &err), err));
