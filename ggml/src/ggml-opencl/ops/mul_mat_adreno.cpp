@@ -9335,6 +9335,16 @@ void ggml_cl_mul_mat_q4_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         if (splitk_wide) {
             const size_t maxwg = backend_ctx->get_kernel_workgroup_size(kernel);
             while (nsg_y > 4 && 64 * nsg_y > maxwg) { nsg_y >>= 1; }
+            // A short K has fewer 32-wide K units than subgroups: qwen4exp's hc_*_up
+            // (8192 x 256) gives 8 units to 16 subgroups, so half the workgroup idles
+            // and still pays the 16-way reduction (26 us/call, ~45 GB/s on the 850).
+            // GGML_OPENCL_Q4K_GEMV_SHORTK_NSG=N forces the split for K <= 512.
+            static const int shortk_nsg_env = ggml_cl_env_int("GGML_OPENCL_Q4K_GEMV_SHORTK_NSG", -1);
+            if (shortk_nsg_env > 0 && ne00 <= 512) {
+                nsg_y = std::min((size_t) shortk_nsg_env, nsg_y);
+            } else {
+                while (nsg_y > 4 && nsg_y > (size_t)(ne00 / 32)) { nsg_y >>= 1; }
+            }
         }
         size_t local_work_size[3] = {64, nsg_y, 1};
         size_t global_work_size[3] = {(size_t)CEIL_DIV(use_tiled ? ne01 : (use_q4k_o4 ? ne01/4 : ne01/2), 64)*64, nsg_y, 1};
@@ -10381,14 +10391,50 @@ static void ggml_cl_mul_mat_q5_K_f32_adreno_ila(ggml_backend_t backend, const gg
         CL_CHECK(clSetKernelArg(kernel, 3, sizeof(cl_mem),   &extra0_q5_k->dm));
         CL_CHECK(clSetKernelArg(kernel, 4, sizeof(cl_mem),   &extra0_q5_k->s));
         CL_CHECK(clSetKernelArg(kernel, 5, sizeof(cl_mem),   &b_img));
-        CL_CHECK(clSetKernelArg(kernel, 6, sizeof(cl_mem),   &extrad->data_device));
-        CL_CHECK(clSetKernelArg(kernel, 7, sizeof(cl_ulong), &offsetd));
+        // K split over z for a narrow weight: the 512-row q5_K shared-expert gate/up of
+        // Qwen4-35B-A3B UD-IQ1_M launch 8 workgroups (21 us/call, ~34 GB/s on the 850).
+        // Each slice keeps >= 2 passes of the 8 subgroups. GGML_OPENCL_Q5K_32BT_KSPLIT:
+        // 0/1 = off, N = force N slices.
+        static const int q5k_ks_env = ggml_cl_env_int("GGML_OPENCL_Q5K_32BT_KSPLIT", -1);
+        const int nsub = ne00 / 32;
+        const int wgs  = ne01 / 64;
+        int ks = 1;
+        if (backend_ctx->mul_mat.kernel_gemv_splitk_reduce_f32) {
+            if (q5k_ks_env > 1) {
+                ks = std::min(q5k_ks_env, std::max(1, nsub / 8));
+            } else if (q5k_ks_env < 0) {
+                while (wgs * ks * 2 <= 48 && nsub / (8 * ks * 2) >= 2) {
+                    ks *= 2;
+                }
+            }
+        }
+        cl_mem   out_buf = extrad->data_device;
+        cl_ulong out_off = offsetd;
+        if (ks > 1) {
+            backend_ctx->prealloc_splitk_partial.allocate(context, (size_t) ks * ne01 * sizeof(float));
+            out_buf = backend_ctx->prealloc_splitk_partial.buffer;
+            out_off = 0;
+        }
+        CL_CHECK(clSetKernelArg(kernel, 6, sizeof(cl_mem),   &out_buf));
+        CL_CHECK(clSetKernelArg(kernel, 7, sizeof(cl_ulong), &out_off));
         CL_CHECK(clSetKernelArg(kernel, 8, sizeof(cl_int),   &ne00));
         CL_CHECK(clSetKernelArg(kernel, 9, sizeof(cl_int),   &ne01));
 
         size_t local_work_size[3]  = { 64, 8, 1 };
-        size_t global_work_size[3] = { (size_t)ne01, 8, 1 };
+        size_t global_work_size[3] = { (size_t)ne01, 8, (size_t) ks };
         backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+
+        if (ks > 1) {
+            cl_kernel kr = backend_ctx->mul_mat.kernel_gemv_splitk_reduce_f32;
+            CL_CHECK(clSetKernelArg(kr, 0, sizeof(cl_mem),   &out_buf));
+            CL_CHECK(clSetKernelArg(kr, 1, sizeof(cl_mem),   &extrad->data_device));
+            CL_CHECK(clSetKernelArg(kr, 2, sizeof(cl_ulong), &offsetd));
+            CL_CHECK(clSetKernelArg(kr, 3, sizeof(cl_int),   &ne01));
+            CL_CHECK(clSetKernelArg(kr, 4, sizeof(cl_int),   &ks));
+            size_t lr[3] = {64, 1, 1};
+            size_t gr[3] = {(size_t) CEIL_DIV(ne01, 64) * 64, 1, 1};
+            backend_ctx->enqueue_ndrange_kernel(kr, 3, gr, lr, dst);
+        }
 
         CL_CHECK(clReleaseMemObject(b_img));
         CL_CHECK(clReleaseMemObject(b_sub_buf));
