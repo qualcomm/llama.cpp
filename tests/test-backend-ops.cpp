@@ -14077,6 +14077,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_0, GGML_TYPE_F32,  512, n, 2048, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_0, GGML_TYPE_F32, 2048, n,  512, {1, 1}, {1, 1}));
     }
+    // qwen4-35b-a3b UD-IQ1_M: q5_K shared expert 512 x 2048 and q4_K hc_*_up 8192 x 256 (short K)
+    for (int n : {1, 2, 3}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32,  512, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 8192, n,  256, {1, 1}, {1, 1}));
+    }
 
     // q4_0 small-N multi-column GEMV (the spec/MTP verify batch and 2..4-way
     // multi-slot decode). Same blind spot as the f32 route above: the generic
@@ -17077,6 +17082,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (int n : {1, 2, 3}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_0, GGML_TYPE_F32,  512, n, 2048, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_0, GGML_TYPE_F32, 2048, n,  512, {1, 1}, {1, 1}));
+    }
+    // qwen4-35b-a3b UD-IQ1_M: q5_K shared expert 512 x 2048 and q4_K hc_*_up 8192 x 256 (short K)
+    for (int n : {1, 2, 3}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32,  512, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 8192, n,  256, {1, 1}, {1, 1}));
     }
 
     // qwen4-35b-a3b decode: 256 experts, 8 used, 2048 <-> 512; gate/up and down
