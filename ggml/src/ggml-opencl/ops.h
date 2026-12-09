@@ -50,6 +50,7 @@ struct ggml_opencl_sub_kernels {
 struct ggml_opencl_scale_kernels {
     cl_kernel kernel_scale_f32;
     cl_kernel kernel_scale_f32_4;
+    cl_kernel kernel_scale_silu_f32_4;
     cl_kernel kernel_scale_f32_nc;
     cl_kernel kernel_scale_f16;
     cl_kernel kernel_scale_f16_4;
@@ -104,6 +105,7 @@ struct ggml_opencl_sigmoid_kernels {
     cl_kernel kernel_sigmoid_f16_nc;
     // x2ue
     cl_kernel kernel_sigmoid_mul_f32;
+    cl_kernel kernel_sigmoid_mul_add_f32_4;
     cl_kernel kernel_silu_mul_f32;
 };
 
@@ -419,6 +421,7 @@ struct ggml_opencl_unary_ext_kernels {
 
 struct ggml_opencl_softplus_kernels {
     cl_kernel kernel_softplus_f32;
+    cl_kernel kernel_gdn_gate_beta_f32_4;
     cl_kernel kernel_softplus_f32_4;
     cl_kernel kernel_softplus_f32_nc;
     cl_kernel kernel_softplus_f16;
@@ -1477,6 +1480,7 @@ void ggml_cl_arange(ggml_backend_t backend, const ggml_tensor * src0, const ggml
 void ggml_cl_clamp(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_norm(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_rms_norm(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+void ggml_cl_rms_norm_scaled(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * norm, ggml_tensor * dst, float oscale);
 void ggml_cl_group_norm(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_l2_norm(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_tanh(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
@@ -1525,6 +1529,7 @@ void ggml_cl_top_k(ggml_backend_t backend, const ggml_tensor * src0, const ggml_
 void ggml_cl_top_k_mask(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_argsort(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_dsv4_hc(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+void ggml_cl_dsv4_hc_post_sig(ggml_backend_t backend, ggml_tensor * dst, const ggml_tensor * post_raw, float post_scale, float post_bias);
 void ggml_cl_sum_rows(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_cumsum(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_glu(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);

@@ -154,3 +154,45 @@ kernel void kernel_softplus_f16_nc(
         *hy = convert_half_rte(softplus_f32(x));
     }
 }
+
+// The gated-delta-net decay gate and beta in one launch:
+//   gate[h, t] = softplus(alpha[h, t] + dt[h]) * a[h],  beta_out[h, t] = sigmoid(beta[h, t])
+// alpha rows are contiguous (row stride nba1); beta elements sit at h*nbb1 + t*nbb2.
+// One work-item per 4 heads of one token.
+kernel void kernel_gdn_gate_beta_f32_4(
+        global const char * alpha,
+        ulong               offset_a,
+        ulong               nba1,
+        global const char * dt,
+        ulong               offset_dt,
+        global const char * a,
+        ulong               offset_ga,
+        global const char * beta,
+        ulong               offset_b,
+        ulong               nbb1,
+        ulong               nbb2,
+        global       char * gate,
+        ulong               offset_g,
+        global       char * beta_out,
+        ulong               offset_bo,
+        int                 n_head,
+        int                 n_tok
+) {
+    const int j = get_global_id(0);
+    const int t = get_global_id(1);
+    if (4*j >= n_head || t >= n_tok) {
+        return;
+    }
+    const float4 x  = vload4(j, (global const float *)(alpha + offset_a + t*nba1));
+    const float4 b  = vload4(j, (global const float *)(dt + offset_dt));
+    const float4 ga = vload4(j, (global const float *)(a + offset_ga));
+    const float4 g  = softplus_f32_4(x + b) * ga;
+    vstore4(g, j, (global float *)(gate + offset_g) + t*n_head);
+
+    global float * bo = (global float *)(beta_out + offset_bo) + t*n_head;
+    for (int c = 0; c < 4; ++c) {
+        const int h = 4*j + c;
+        const float v = *(global const float *)(beta + offset_b + h*nbb1 + t*nbb2);
+        bo[h] = 1.0f / (1.0f + exp(-v));
+    }
+}
