@@ -9362,7 +9362,7 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
 
             // K split for a narrow single-column GEMV over a long K: qwen4exp's 256/260-row
             // hc_*_down_inject (K = 8192, declined by the Adreno layout) launched 33 workgroups,
-            // ~60 GB/s on the X2-90 and the 850 (2.9-3.0 ms per token). Each K chunk runs as one
+            // ~60 GB/s on the X2-90 (2.9 ms per token). Each K chunk runs as one
             // "batch" (whole blocks of weight and activation offset, its own M-row slice of the
             // split-K scratch) and kernel_gemv_splitk_reduce_f32 sums the slices.
             // GGML_OPENCL_Q8_MV_KSPLIT: 0/1 = off, N = force N chunks.
@@ -9374,7 +9374,9 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
                 int s = 1;
                 if (env_ks > 1) {
                     s = ne00 % (32 * env_ks) == 0 ? env_ks : 1;
-                } else if (env_ks != 0 && env_ks != 1 && wgs < 64) {
+                } else if (env_ks != 0 && env_ks != 1 && wgs < 64 && !backend_ctx->adreno_850) {
+                    // Not on the 850: 260 x 8192 runs 30 us unsplit there against 37 us split,
+                    // and Qwen4-35B-A3B UD-IQ1_M decode is +1.7% with it off.
                     while (wgs * s * 2 <= 384 && ne00 % (32 * s * 2) == 0 && ne00 / (s * 2) >= 1024) {
                         s *= 2;
                     }
