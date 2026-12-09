@@ -9359,6 +9359,60 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
             CL_CHECK(clSetKernelArg(kernel, 16, sizeof(int),      &ne1));
             CL_CHECK(clSetKernelArg(kernel, 17, sizeof(int),      &r2));
             CL_CHECK(clSetKernelArg(kernel, 18, sizeof(int),      &r3));
+
+            // K split for a narrow single-column GEMV over a long K: qwen4exp's 256/260-row
+            // hc_*_down_inject (K = 8192, declined by the Adreno layout) launched 33 workgroups,
+            // ~60 GB/s on the X2-90 and the 850 (2.9-3.0 ms per token). Each K chunk runs as one
+            // "batch" (whole blocks of weight and activation offset, its own M-row slice of the
+            // split-K scratch) and kernel_gemv_splitk_reduce_f32 sums the slices.
+            // GGML_OPENCL_Q8_MV_KSPLIT: 0/1 = off, N = force N chunks.
+            if (backend_ctx->gpu_family == ADRENO && kernel == backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat &&
+                ne11 == 1 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 && src1->type == GGML_TYPE_F32 &&
+                src1->nb[0] == sizeof(float) && backend_ctx->mul_mat.kernel_gemv_splitk_reduce_f32) {
+                static const int env_ks = ggml_cl_env_int("GGML_OPENCL_Q8_MV_KSPLIT", -1);
+                const int wgs = (int)CEIL_DIV(ne01, ndst);
+                int s = 1;
+                if (env_ks > 1) {
+                    s = ne00 % (32 * env_ks) == 0 ? env_ks : 1;
+                } else if (env_ks != 0 && env_ks != 1 && wgs < 64) {
+                    while (wgs * s * 2 <= 384 && ne00 % (32 * s * 2) == 0 && ne00 / (s * 2) >= 1024) {
+                        s *= 2;
+                    }
+                }
+                if (s > 1) {
+                    backend_ctx->prealloc_splitk_partial.allocate(backend_ctx->context, (size_t)s * (size_t)ne01 * sizeof(float));
+                    const int      kc    = ne00 / s;
+                    const cl_ulong nb02c = (cl_ulong)(kc / 32) * 34;   // a chunk of whole q8_0 blocks
+                    const cl_ulong nb12c = (cl_ulong)kc * sizeof(float);
+                    const cl_ulong zero  = 0;
+                    const int      one   = 1;
+                    CL_CHECK(clSetKernelArg(kernel,  4, sizeof(cl_mem),   &backend_ctx->prealloc_splitk_partial.buffer));
+                    CL_CHECK(clSetKernelArg(kernel,  5, sizeof(cl_ulong), &zero));
+                    CL_CHECK(clSetKernelArg(kernel,  6, sizeof(int),      &kc));
+                    CL_CHECK(clSetKernelArg(kernel,  9, sizeof(cl_ulong), &nb02c));
+                    CL_CHECK(clSetKernelArg(kernel, 10, sizeof(cl_ulong), &zero));
+                    CL_CHECK(clSetKernelArg(kernel, 11, sizeof(int),      &s));
+                    CL_CHECK(clSetKernelArg(kernel, 13, sizeof(cl_ulong), &nb12c));
+                    CL_CHECK(clSetKernelArg(kernel, 14, sizeof(cl_ulong), &zero));
+                    CL_CHECK(clSetKernelArg(kernel, 16, sizeof(int),      &one));  // ne1: one slice of ne0 per chunk
+                    CL_CHECK(clSetKernelArg(kernel, 17, sizeof(int),      &one));  // r2
+                    CL_CHECK(clSetKernelArg(kernel, 18, sizeof(int),      &one));  // r3
+                    size_t gws[] = {(size_t)wgs*nth0, (size_t)nth1, (size_t)s};
+                    size_t lws[] = {(size_t)nth0, (size_t)nth1, 1};
+                    backend_ctx->enqueue_ndrange_kernel(kernel, 3, gws, lws, dst);
+
+                    cl_kernel rk = backend_ctx->mul_mat.kernel_gemv_splitk_reduce_f32;
+                    CL_CHECK(clSetKernelArg(rk, 0, sizeof(cl_mem),   &backend_ctx->prealloc_splitk_partial.buffer));
+                    CL_CHECK(clSetKernelArg(rk, 1, sizeof(cl_mem),   &extrad->data_device));
+                    CL_CHECK(clSetKernelArg(rk, 2, sizeof(cl_ulong), &offsetd));
+                    CL_CHECK(clSetKernelArg(rk, 3, sizeof(int),      &ne01));
+                    CL_CHECK(clSetKernelArg(rk, 4, sizeof(int),      &s));
+                    size_t r_global[1] = { CEIL_DIV((size_t)ne01, (size_t)64) * 64 };
+                    size_t r_local[1]  = { 64 };
+                    backend_ctx->enqueue_ndrange_kernel(rk, 1, r_global, r_local, dst);
+                    return;
+                }
+            }
 #else
             kernel = backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32;
 
