@@ -114,15 +114,13 @@ inline void mul_vec_q_n_f32_8x_flat(
         int ne0,
         int ne1,
         int r2,
-        int r3,
-        int kb0,                // K blocks [kb0, kb1) of the row
-        int kb1,
-        int im
+        int r3
 ) {
     const ulong nb = ne00/QK4_0;
 
     int r0 = get_group_id(0);
     int r1 = get_group_id(1);
+    int im = get_group_id(2);
 
     // (r0 * N_SIMDGROUP + get_sub_group_id()) is the linear global id of
     // a SIMD group in the grid. Each SIMD group produces N_DST values in the
@@ -153,9 +151,9 @@ inline void mul_vec_q_n_f32_8x_flat(
     int ix = get_sub_group_local_id()/2;
     int il = 8*(get_sub_group_local_id()%2);
 
-    global float * yb = y + (kb0 + ix)*QK4_0 + il;
+    global float * yb = y + ix*QK4_0 + il;
 
-    for (int ib = kb0 + ix; ib < kb1; ib += N_SIMDWIDTH/2) {
+    for (int ib = ix; ib < nb; ib += N_SIMDWIDTH/2) {
         float sumy = 0.f;
 
         sumy += yb[0];
@@ -274,32 +272,5 @@ kernel void kernel_mul_mat_q4_0_f32_8x_flat(
     src1 = (global float*)((global char*)src1 + offset1);
     dst = (global float*)((global char*)dst + offsetd);
 
-    mul_vec_q_n_f32_8x_flat(src0_q, src0_d, src1, dst, ne00, ne01, ne02, ne10, ne12, ne0, ne1, r2, r3,
-                            0, ne00/QK4_0, get_group_id(2));
-}
-
-// Split-K form for a narrow single-column 2D GEMV (qwen4exp's 260-row hc_*_down_inject over
-// K = 8192: 33 subgroups): slice z = get_group_id(2) reduces K blocks [z*kbs, (z+1)*kbs)
-// into dst + z*ne01; the host sums the slices with kernel_gemv_splitk_reduce_f32.
-#ifdef INTEL_GPU
-REQD_SUBGROUP_SIZE_16
-#elif defined (ADRENO_GPU)
-REQD_SUBGROUP_SIZE_64
-#endif
-kernel void kernel_mul_mat_q4_0_f32_8x_flat_ks(
-        global uchar * src0_q,
-        global half  * src0_d,
-        global float * src1,
-        ulong offset1,
-        global float * partial,
-        int ne00,
-        int ne01,
-        int kbs
-) {
-    src1 = (global float*)((global char*)src1 + offset1);
-    const int z  = get_group_id(2);
-    const int nb = ne00/QK4_0;
-    const int k0 = z*kbs;
-    mul_vec_q_n_f32_8x_flat(src0_q, src0_d, src1, partial + (size_t)z*ne01, ne00, ne01, 1, ne00, 1, ne01, 1, 1, 1,
-                            k0, min(k0 + kbs, nb), 0);
+    mul_vec_q_n_f32_8x_flat(src0_q, src0_d, src1, dst, ne00, ne01, ne02, ne10, ne12, ne0, ne1, r2, r3);
 }
