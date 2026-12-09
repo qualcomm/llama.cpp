@@ -11245,6 +11245,80 @@ struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     }
 };
 
+// Masked V rows hold large values: a masked row has zero weight, so it must not change the result.
+// The mask leaves a different number of visible rows per query plus holes masked for every query,
+// so several 32-row blocks mix visible and masked rows.
+struct test_flash_attn_ext_masked_v : public test_flash_attn_ext {
+    float v_masked;
+
+    test_flash_attn_ext_masked_v(int64_t hsk, int64_t hsv, int64_t nh, std::array<int64_t, 2> nr23, int64_t kv, int64_t nb,
+                                 ggml_type type_KV, float v_masked, std::array<int32_t, 4> permute = {0, 1, 2, 3})
+        // permuted: the KV cache layout with packed rows, which the fused KQ + softmax kernels need
+        : test_flash_attn_ext(hsk, hsv, nh, nr23, kv, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, type_KV, type_KV, permute,
+                              /*kv_view =*/ permute == std::array<int32_t, 4>{0, 1, 2, 3}),
+          v_masked(v_masked) {}
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",v_masked=" + std::to_string(v_masked);
+    }
+
+    // visible rows: [0, kv/2 + 13 + q % 7) minus every row r with r % 97 == 5
+    bool visible(int64_t r, int64_t q) const {
+        return r < kv/2 + 13 + q % 7 && r % 97 != 5;
+    }
+
+    bool masked_for_all(int64_t r) const {
+        return r % 97 == 5 || r >= kv/2 + 13 + 6;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        std::vector<ggml_fp16_t> md(ggml_nelements(m));
+        for (int64_t i = 0; i < ggml_nrows(m); ++i) {
+            const int64_t q = i % m->ne[1];
+            for (int64_t r = 0; r < m->ne[0]; ++r) {
+                md[i*m->ne[0] + r] = ggml_fp32_to_fp16(visible(r, q) ? 0.0f : -INFINITY);
+            }
+        }
+        ggml_backend_tensor_set(m, md.data(), 0, md.size()*sizeof(ggml_fp16_t));
+
+        // V is [hsv, kv, nh, nr23[1]], possibly permuted or a view of a larger cache: write through its strides
+        ggml_tensor * v = ggml_get_tensor(ctx, "v");
+        std::vector<uint8_t> vd(ggml_nbytes(v));
+        ggml_backend_tensor_get(v, vd.data(), 0, vd.size());
+        const ggml_fp16_t big = ggml_fp32_to_fp16(v_masked);
+        for (int64_t i3 = 0; i3 < v->ne[3]; ++i3) {
+            for (int64_t i2 = 0; i2 < v->ne[2]; ++i2) {
+                for (int64_t r = 0; r < v->ne[1]; ++r) {
+                    if (!masked_for_all(r)) {
+                        continue;
+                    }
+                    uint8_t * row = vd.data() + i3*v->nb[3] + i2*v->nb[2] + r*v->nb[1];
+                    if (v->type == GGML_TYPE_F16) {
+                        for (int64_t d = 0; d < v->ne[0]; ++d) {
+                            ((ggml_fp16_t *) row)[d] = big;
+                        }
+                    } else {
+                        GGML_ASSERT(v->type == GGML_TYPE_Q8_0);
+                        // block_q8_0: f16 scale + 32 int8
+                        const ggml_fp16_t d = ggml_fp32_to_fp16(v_masked / 127.0f);
+                        for (int64_t b = 0; b < v->ne[0]/32; ++b) {
+                            uint8_t * blk = row + b*(sizeof(ggml_fp16_t) + 32);
+                            memcpy(blk, &d, sizeof(d));
+                            for (int j = 0; j < 32; ++j) {
+                                blk[sizeof(ggml_fp16_t) + j] = (uint8_t) (int8_t) ((j & 1) ? 127 : -127);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ggml_backend_tensor_set(v, vd.data(), 0, vd.size());
+    }
+};
+
 // mask with 2 heads and 2 batches, broadcast over the Q heads and batches
 struct test_flash_attn_ext_mask_bcast : public test_flash_attn_ext {
     using test_flash_attn_ext::test_flash_attn_ext;
@@ -16957,6 +17031,31 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 4));
 
     // FLASH_ATTN_EXT: large logits
+    for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        for (float v_masked : {30000.0f, INFINITY}) {
+            for (int nb : {4, 16, 75, 512}) {
+                test_cases.emplace_back(new test_flash_attn_ext_masked_v(128, 128, 4, {4, 1}, 1024, nb, t, v_masked));
+                test_cases.emplace_back(new test_flash_attn_ext_masked_v(256, 256, 2, {4, 1}, 1024, nb, t, v_masked));
+            }
+            test_cases.emplace_back(new test_flash_attn_ext_masked_v(512, 512, 2, {4, 1}, 1024, 75, t, v_masked));
+            if (std::isfinite(v_masked)) {
+                // a non-finite masked V still reaches the fused kernels as 0*inf
+                test_cases.emplace_back(new test_flash_attn_ext_masked_v( 64,  64, 8, {4, 1}, 2048, 512, t, v_masked));
+            }
+            // the KV cache layout, which the fused KQ + softmax kernels need
+            for (int64_t kv : {1024, 2048}) {
+                for (int nb : {75, 512}) {
+                    test_cases.emplace_back(new test_flash_attn_ext_masked_v(128, 128, 4, {4, 1}, kv, nb, t, v_masked, {0, 2, 1, 3}));
+                    test_cases.emplace_back(new test_flash_attn_ext_masked_v(256, 256, 2, {4, 1}, kv, nb, t, v_masked, {0, 2, 1, 3}));
+                }
+            }
+            if (t == GGML_TYPE_F16) {
+                // q8_0 at head size 512 has no fused fallback, and a q8_0 tensor set here is
+                // converted to SoA, which the decomposed path declines
+                test_cases.emplace_back(new test_flash_attn_ext_masked_v(512, 512, 2, {4, 1}, 1024, 75, t, v_masked, {0, 2, 1, 3}));
+            }
+        }
+    }
     test_cases.emplace_back(new test_flash_attn_ext_large_logits( 64,  64, 16, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext_large_logits(128, 128,  8, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext_large_logits(256, 256,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
