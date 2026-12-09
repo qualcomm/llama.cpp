@@ -663,6 +663,15 @@ bool use_adreno_kernels(const ggml_backend_opencl_context *backend_ctx, const gg
     // dispatches per decoded token), and decode is host bound -- ggml host work
     // between enqueues measures ~43 us/dispatch against ~93 ms/token of GPU work,
     // so uncached getenv here is paid hundreds of times per token.
+    // A long-K q4_0 weight narrower than the floor is a projection, not a GQA K/V: qwen4exp's
+    // 260-row hc_*_down_inject (K = 8192, two per layer) ran the generic l4_lm GEMM at ~1
+    // TFLOP/s, 15% of the X2-90 Qwen4-35B-A3B Q4_0 pp512 GPU time. Its noshuffle split-K GEMV
+    // keeps decode about level with the flat one; q4_1 stays out (its noshuffle GEMV has no
+    // split-K and ran 5x slower on this shape).
+    if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E && tensor->type == GGML_TYPE_Q4_0 &&
+        tensor->ne[0] >= 8192 && threshold_ne1 > 256) {
+        threshold_ne1 = 256;
+    }
     static const char * const e_ne1 = getenv("GGML_OPENCL_ADRENO_MIN_NE1");
     static const char * const e_ne0 = getenv("GGML_OPENCL_ADRENO_MIN_NE0");
     if (e_ne1) { threshold_ne1 = atoi(e_ne1); }

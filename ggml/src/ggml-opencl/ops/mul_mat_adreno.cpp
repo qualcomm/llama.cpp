@@ -6004,8 +6004,11 @@ void ggml_cl_mul_mat_q4_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         // dot prod has to be available
         q4_0_dense_dp4a_on = backend_ctx->has_integer_dot_product && q4_0_dense_dp4a_on;
 
+        // Ragged M: every variant guards rows past m (row_valid) and the texture half-select
+        // needs an even m, so the last 64-row tile runs partly idle. qwen4exp's 260-row
+        // hc_*_down_inject took the f16 GEMM plus an activation transpose here.
         if (q4_0_dense_dp4a_on && backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_0_q8_1_dp4a
-                && N > 8 && (K % 32 == 0) && (M % 64 == 0)) {
+                && N > 8 && (K % 32 == 0) && (M % 2 == 0)) {
             cl_mem a_sub = nullptr;
             region.origin = offset1;
             region.size   = (size_t)K * N * sizeof(float);
@@ -6095,7 +6098,7 @@ void ggml_cl_mul_mat_q4_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             // Must match the compile-time TILESIZE_N of the kernel picked above.
             const int q40_ts = use_narrow ? backend_ctx->q40_dp4a_ts_narrow : 32;
             size_t d_local[3]  = { 64, 1, 1 };
-            size_t d_global[3] = { 64, (size_t)(M / 64), (size_t)CEIL_DIV(N, q40_ts) };
+            size_t d_global[3] = { 64, (size_t)CEIL_DIV(M, 64), (size_t)CEIL_DIV(N, q40_ts) };
             backend_ctx->enqueue_ndrange_kernel(dk, 3, d_global, d_local, dst);
 
             if (q40_img != nullptr) {
