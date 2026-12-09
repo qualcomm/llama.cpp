@@ -585,6 +585,7 @@ struct ggml_opencl_mul_mat_kernels {
     cl_kernel kernel_mul_mat_f16_f32_mrow_h8;
     cl_kernel kernel_mul_mat_f16_f32_mrow_h8r2;
     cl_kernel kernel_mul_mat_f16_f32;
+    cl_kernel kernel_mul_mat_f16_f32_tinyk;
     cl_kernel kernel_mul_mat_f16_f32_l4;
     cl_kernel kernel_mul_mv_f16_f32_pl[2][3] = {};
     cl_kernel kernel_mul_mat_f16_f32_l4_dr;
