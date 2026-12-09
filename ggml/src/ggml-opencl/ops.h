@@ -458,6 +458,7 @@ struct ggml_opencl_ssm_conv_kernels {
     cl_kernel kernel_ssm_conv_f32_f32_4;
     // x2ue
     cl_kernel kernel_ssm_conv_f32_f32_tpi;
+    cl_kernel kernel_ssm_conv_f32_f32_lt;
 };
 
 struct ggml_opencl_gated_delta_net_kernels {
