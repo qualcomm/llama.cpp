@@ -1358,6 +1358,7 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
             build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
 
         CL_CHECK((backend_ctx->mul_mat.kernel_mul_mat_f16_f32 = clCreateKernel(prog, "kernel_mul_mat_f16_f32", &err), err));
+        CL_CHECK((backend_ctx->mul_mat.kernel_mul_mat_f16_f32_tinyk = clCreateKernel(prog, "kernel_mul_mat_f16_f32_tinyk", &err), err));
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -4714,6 +4715,58 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
 
     if (ggml_cl_mul_mv_f16_pl(backend, src0, src1, dst, nullptr)) {
         return;
+    }
+
+    // A one-row f16 weight per batch with a short K (qwen4exp's PLE depthwise conv, im2col +
+    // mul_mat: K = 4, 8192 batches) leaves the row-reduction kernels one useful lane per
+    // workgroup. One work-item per output instead. GGML_OPENCL_MM_TINYK=0 turns it off.
+    {
+        static const bool tinyk_on = [] { const char * e = getenv("GGML_OPENCL_MM_TINYK"); return !(e && e[0] == '0'); }();
+        if (tinyk_on && src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            src0->ne[0] <= 16 && src0->ne[1] == 1 && src0->nb[0] == sizeof(ggml_fp16_t) &&
+            src1->ne[2] % src0->ne[2] == 0 && src1->ne[3] % src0->ne[3] == 0 &&
+            src1->ne[1]*src1->ne[2]*src1->ne[3] >= 256 &&
+            backend_ctx->mul_mat.kernel_mul_mat_f16_f32_tinyk != nullptr) {
+            ggml_tensor_extra_cl * e0 = (ggml_tensor_extra_cl *) src0->extra;
+            ggml_tensor_extra_cl * e1 = (ggml_tensor_extra_cl *) src1->extra;
+            ggml_tensor_extra_cl * ed = (ggml_tensor_extra_cl *) dst->extra;
+            const cl_ulong o0 = e0->offset + src0->view_offs;
+            const cl_ulong o1 = e1->offset + src1->view_offs;
+            const cl_ulong od = ed->offset + dst->view_offs;
+            const int ne00 = (int) src0->ne[0];
+            const int ne11 = (int) src1->ne[1];
+            const int ne12 = (int) src1->ne[2];
+            const int ne13 = (int) src1->ne[3];
+            const int r2 = (int) (src1->ne[2] / src0->ne[2]);
+            const int r3 = (int) (src1->ne[3] / src0->ne[3]);
+            cl_kernel k = backend_ctx->mul_mat.kernel_mul_mat_f16_f32_tinyk;
+            CL_CHECK(clSetKernelArg(k,  0, sizeof(cl_mem),   &e0->data_device));
+            CL_CHECK(clSetKernelArg(k,  1, sizeof(cl_ulong), &o0));
+            CL_CHECK(clSetKernelArg(k,  2, sizeof(cl_mem),   &e1->data_device));
+            CL_CHECK(clSetKernelArg(k,  3, sizeof(cl_ulong), &o1));
+            CL_CHECK(clSetKernelArg(k,  4, sizeof(cl_mem),   &ed->data_device));
+            CL_CHECK(clSetKernelArg(k,  5, sizeof(cl_ulong), &od));
+            CL_CHECK(clSetKernelArg(k,  6, sizeof(int),      &ne00));
+            CL_CHECK(clSetKernelArg(k,  7, sizeof(int),      &ne11));
+            CL_CHECK(clSetKernelArg(k,  8, sizeof(int),      &ne12));
+            CL_CHECK(clSetKernelArg(k,  9, sizeof(int),      &ne13));
+            CL_CHECK(clSetKernelArg(k, 10, sizeof(cl_ulong), &src0->nb[2]));
+            CL_CHECK(clSetKernelArg(k, 11, sizeof(cl_ulong), &src0->nb[3]));
+            CL_CHECK(clSetKernelArg(k, 12, sizeof(cl_ulong), &src1->nb[0]));
+            CL_CHECK(clSetKernelArg(k, 13, sizeof(cl_ulong), &src1->nb[1]));
+            CL_CHECK(clSetKernelArg(k, 14, sizeof(cl_ulong), &src1->nb[2]));
+            CL_CHECK(clSetKernelArg(k, 15, sizeof(cl_ulong), &src1->nb[3]));
+            CL_CHECK(clSetKernelArg(k, 16, sizeof(cl_ulong), &dst->nb[1]));
+            CL_CHECK(clSetKernelArg(k, 17, sizeof(cl_ulong), &dst->nb[2]));
+            CL_CHECK(clSetKernelArg(k, 18, sizeof(cl_ulong), &dst->nb[3]));
+            CL_CHECK(clSetKernelArg(k, 19, sizeof(int),      &r2));
+            CL_CHECK(clSetKernelArg(k, 20, sizeof(int),      &r3));
+            const size_t n = (size_t) ne11 * ne12 * ne13;
+            size_t lws[] = { 64, 1, 1 };
+            size_t gws[] = { CEIL_DIV(n, 64) * 64, 1, 1 };
+            backend_ctx->enqueue_ndrange_kernel(k, 3, gws, lws, dst);
+            return;
+        }
     }
 
     if (ggml_get_op_params_i32(dst, 1) == GGML_HINT_SRC0_IS_HADAMARD && ggml_cl_fwht(backend, src1, dst)) {
