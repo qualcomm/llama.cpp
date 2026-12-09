@@ -125,7 +125,7 @@ void ggml_cl_soft_max(ggml_backend_t backend, const ggml_tensor * src0, const gg
     ggml_cl_soft_max_ex(backend, src0, src1, dst, nullptr);
 }
 
-void ggml_cl_soft_max_ex(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, cl_mem sums, cl_mem qp, cl_mem dp, int qp_pitch) {
+void ggml_cl_soft_max_ex(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, cl_mem sums, cl_mem qp, cl_mem dp, int qp_pitch, int use_quantized_v) {
     GGML_ASSERT(src0);
     GGML_ASSERT(src0->extra);
     GGML_ASSERT(dst);
@@ -265,6 +265,9 @@ void ggml_cl_soft_max_ex(ggml_backend_t backend, const ggml_tensor * src0, const
     CL_CHECK(clSetKernelArg(kernel, a+22, sizeof(float),    &m0));
     CL_CHECK(clSetKernelArg(kernel, a+23, sizeof(float),    &m1));
     CL_CHECK(clSetKernelArg(kernel, a+24, sizeof(int),      &n_head_log2));
+    if (sums && qp && dp) {
+        CL_CHECK(clSetKernelArg(kernel, a+25, sizeof(int),  &use_quantized_v));
+    }
 
     size_t global_work_size[] = {(size_t)ne01*nth, (size_t)ne02, (size_t)ne03};
     size_t local_work_size[] = {(size_t)nth, 1, 1};

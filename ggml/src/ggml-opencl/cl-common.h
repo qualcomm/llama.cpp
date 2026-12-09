@@ -3501,7 +3501,7 @@ int ggml_opencl_find_rope_set_rows_after(const struct ggml_cgraph * cgraph, int 
 void ggml_cl_mul_mat_f32_gelu_fused(ggml_backend_t backend, ggml_tensor * mm_tensor, ggml_tensor * gelu_tensor);
 void ggml_cl_unary_mul_fused(ggml_backend_t backend, const ggml_tensor * un, ggml_tensor * dst);
 void ggml_cl_soft_max(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
-void ggml_cl_soft_max_ex(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, cl_mem sums, cl_mem qp = nullptr, cl_mem dp = nullptr, int qp_pitch = 0);
+void ggml_cl_soft_max_ex(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, cl_mem sums, cl_mem qp = nullptr, cl_mem dp = nullptr, int qp_pitch = 0, int use_quantized_v = 0);
 
 // x2ue: defined in one file, used from others
 cl_program build_program_from_source_ex_cached( ggml_backend_opencl_context * backend_ctx, const char * program_buffer, const std::string & compile_opts, bool fatal, const char * tag = nullptr, size_t bin_size = 0, cl_command_queue retry_queue = nullptr);

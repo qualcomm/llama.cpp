@@ -277,7 +277,8 @@ kernel void kernel_soft_max_4_f16_q8(
         float max_bias,
         float m0,
         float m1,
-        int n_head_log2
+        int n_head_log2,
+        int use_quantized_v         // mark mixed blocks in dp for the S8 V kernel
 ) {
     src0 = src0 + offset0;
     src1 = src1 + offset1;
@@ -327,13 +328,19 @@ kernel void kernel_soft_max_4_f16_q8(
     global float * drow = (global float *)((global char *)dp + offset_dp) + (size_t)row*(qp_pitch/32);
 
     float lsum = 0.0f;
+    int first_partial = nblk;
+    int last_partial = -1;
+    int n_partial = 0;
     for (int b = get_local_id(0); b < nblk; b += get_local_size(0)) {
         float v[32];
         float amax = 0.0f;
+        int masked = 0;
 
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const float4 e = exp((psrc4[b*8 + i]*scale + slope*(pmask ? convert_float4(pmask[b*8 + i]) : 0.0f)) - max);
+            const half4  mh = pmask ? pmask[b*8 + i] : (half4)(0.0f);
+            masked |= any(as_ushort4(mh) == (ushort4)(0xfc00));
+            const float4 e = exp((psrc4[b*8 + i]*scale + slope*convert_float4(mh)) - max);
             v[i*4 + 0] = e.s0; v[i*4 + 1] = e.s1; v[i*4 + 2] = e.s2; v[i*4 + 3] = e.s3;
             amax = fmax(amax, fmax(fmax(e.s0, e.s1), fmax(e.s2, e.s3)));
         }
@@ -345,7 +352,16 @@ kernel void kernel_soft_max_4_f16_q8(
         const float d  = amax / 255.0f;
         const float id = amax > 0.0f ? 255.0f / amax : 0.0f;
 
-        drow[b] = d;
+        // A block with both visible and -INF masked entries gets a negative scale: its masked V
+        // could set the S8 V^T scale, so the KQV kernel sums it again from the cache's own V.
+        if (use_quantized_v && masked && amax > 0.0f) {
+            drow[b] = -d;
+            first_partial = min(first_partial, b);
+            last_partial = b;
+            n_partial++;
+        } else {
+            drow[b] = d;
+        }
 
         #pragma unroll
         for (int i = 0; i < 32; ++i) {
@@ -356,6 +372,18 @@ kernel void kernel_soft_max_4_f16_q8(
     }
 
     float sum = sub_group_reduce_add(lsum);
+
+    if (use_quantized_v) {
+        first_partial = sub_group_reduce_min(first_partial);
+        last_partial = sub_group_reduce_max(last_partial);
+        n_partial = sub_group_reduce_add(n_partial);
+        if (get_local_id(0) == 0) {
+            // The KV pitch reserves at least two extra block scales per row.
+            // A negative first block (-1 - first) means more mixed blocks lie between first and last.
+            const int first = n_partial > 2 ? -1 - first_partial : first_partial;
+            vstore2((int2)(first, last_partial), 0, (global int *)(drow + nblk));
+        }
+    }
 
     if (psrc2) {
         sum += exp(psrc2[i02] - max);
@@ -386,7 +414,8 @@ kernel void kernel_fa_p8_fixup(
         int has_sinks,
         int nblk,
         int row_blk,                // blocks per row of bmax/bsum/dp (the padded pitch), >= nblk
-        int N
+        int N,
+        int use_quantized_v         // mark mixed blocks in dp for the S8 V kernel
 ) {
     const int n    = get_group_id(0);
     const int head = get_group_id(1);
@@ -407,13 +436,37 @@ kernel void kernel_fa_p8_fixup(
     }
 
     float lsum = 0.0f;
+    int first_partial = nblk;
+    int last_partial = -1;
+    int n_partial = 0;
     for (int b = get_local_id(0); b < nblk; b += get_local_size(0)) {
         const float m = bm[b];
+        const float s = bs[b];
         // finite sentinels rather than -INFINITY compares: the program builds with
         // -cl-finite-math-only, which may fold a test against infinity itself.
         const float f = (m > -1.0e30f && rowmax > -1.0e30f) ? exp(m - rowmax) : 0.0f;
-        dr[b] = f / 255.0f;   // f32: see kernel_soft_max_4_f16_q8
-        lsum += bs[b]*f;
+        float sc = f / 255.0f;   // f32: see kernel_soft_max_4_f16_q8
+        // The KQ kernel negates the sum of blocks with both visible and masked entries.
+        // Their masked V could set the S8 scale, so the KQV kernel uses the cache's V there.
+        if (use_quantized_v && s < 0.0f && sc > 0.0f) {
+            sc = -sc;
+            first_partial = min(first_partial, b);
+            last_partial = b;
+            n_partial++;
+        }
+        dr[b] = sc;
+        lsum += fabs(s)*f;
+    }
+    if (use_quantized_v) {
+        first_partial = sub_group_reduce_min(first_partial);
+        last_partial = sub_group_reduce_max(last_partial);
+        n_partial = sub_group_reduce_add(n_partial);
+        if (get_local_id(0) == 0) {
+            // The KV pitch reserves at least two extra block scales per row.
+            // A negative first block (-1 - first) means more mixed blocks lie between first and last.
+            const int first = n_partial > 2 ? -1 - first_partial : first_partial;
+            vstore2((int2)(first, last_partial), 0, (global int *)(dr + nblk));
+        }
     }
     float sum = sub_group_reduce_add(lsum);
     if (has_sinks && rowmax > -1.0e30f) {
@@ -497,7 +550,10 @@ kernel void kernel_fa_kqv_direct_f16(
         if (d < dv) {
             global const char * vr = vbase + (size_t)b*32*v_nb1;
             for (int r = 0; r < 32; ++r) {
-                const float2 x = vload_half2(0, (global const half *)(vr + (size_t)r*v_nb1));
+                // a masked row has zero P but can hold a stale inf or nan: read it as zero
+                const ushort2 hb = *(global const ushort2 *)(vr + (size_t)r*v_nb1);
+                const float2  x  = select(vload_half2(0, (global const half *)(vr + (size_t)r*v_nb1)), (float2)(0.0f),
+                                          convert_int2((hb & (ushort2)(0x7c00)) == (ushort2)(0x7c00)));
                 // four columns per local read; columns past ncol hold stale values and are
                 // never stored
                 #pragma unroll
