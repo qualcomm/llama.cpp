@@ -14067,7 +14067,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // qwen4exp hc_*_down_inject: 256 low-rank + 4 inject rows (260, unpadded in public GGUFs) over K = 4*n_embd
     for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q8_0}) {
-        for (int n : {1, 2, 3, 512}) {
+        for (int n : {1, 2, 3, 5, 8, 512}) {
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 260, n, 8192, {1, 1}, {1, 1}));
         }
     }
@@ -17073,7 +17073,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
 
     // qwen4exp hc_*_down_inject: 256 low-rank + 4 inject rows (260, unpadded in public GGUFs) over K = 4*n_embd
     for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q8_0}) {
-        for (int n : {1, 2, 3, 512}) {
+        for (int n : {1, 2, 3, 5, 8, 512}) {
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 260, n, 8192, {1, 1}, {1, 1}));
         }
     }
