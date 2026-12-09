@@ -14065,6 +14065,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // k not a multiple of 4 -- must decline the vectorized small-N route.
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 128, 4, 1026, {1, 1}, {1, 1}));
 
+    // qwen4exp hc_*_down_inject: 256 low-rank + 4 inject rows (260, unpadded in public GGUFs) over K = 4*n_embd
+    for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q8_0}) {
+        for (int n : {1, 2, 3, 512}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 260, n, 8192, {1, 1}, {1, 1}));
+        }
+    }
+
     // q4_0 small-N multi-column GEMV (the spec/MTP verify batch and 2..4-way
     // multi-slot decode). Same blind spot as the f32 route above: the generic
     // cases reach n in 2..8 only with broadcast dims or a permutation, so the
@@ -17053,8 +17060,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
     }
 
+    // qwen4exp hc_*_down_inject: 256 low-rank + 4 inject rows (260, unpadded in public GGUFs) over K = 4*n_embd
+    for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q8_0}) {
+        for (int n : {1, 2, 3, 512}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 260, n, 8192, {1, 1}, {1, 1}));
+        }
+    }
+
     // qwen4-35b-a3b decode: 256 experts, 8 used, 2048 <-> 512; gate/up and down
-    for (ggml_type type_a : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS}) {
+    for (ggml_type type_a : {GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS}) {
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, false,  512, 1, 2048));
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, false, 2048, 1,  512));
     }
