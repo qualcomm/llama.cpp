@@ -46,3 +46,65 @@ kernel void kernel_pack_b_f16_coopmat(
         }
     }
 }
+
+// A flat q8_0 weight (int8 quants [M][K], one half scale per 32 along K) rewritten per call into
+// the transposed layout kernel_gemm_noshuffle_q8_0_f32_coopmat reads (quants [K/4][Mp] as u32,
+// scales [K/32][Mp]), with the rows padded from M to Mp = a multiple of 64. A workgroup (64, 4)
+// moves a 64-row x 64-u32 tile through local memory so both sides stay coalesced. K % 256 == 0.
+kernel void kernel_q8_0_flat_to_ns_pad(
+        global const uint * q,
+        global       uint * qo,
+        int                 K,
+        int                 M,
+        int                 Mp
+) {
+    local uint t[64][65];
+
+    const int lx = get_local_id(0);
+    const int ly = get_local_id(1);
+    const int m0 = get_group_id(0) * 64;
+    const int k0 = get_group_id(1) * 64;
+    const int K4 = K / 4;
+
+    for (int r = ly; r < 64; r += 4) {
+        const int m = m0 + r;
+        t[r][lx] = m < M ? q[(ulong)m * K4 + k0 + lx] : 0u;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int c = ly; c < 64; c += 4) {
+        qo[(ulong)(k0 + c) * Mp + m0 + lx] = t[lx][c];
+    }
+}
+
+kernel void kernel_q8_0_flat_to_ns_pad_d(
+        global const half * d,
+        global       half * dout,
+        int                 K,
+        int                 M,
+        int                 Mp
+) {
+    const int m  = get_global_id(0);
+    const int b  = get_global_id(1);
+    const int KB = K / 32;
+    if (m >= Mp || b >= KB) {
+        return;
+    }
+    dout[(ulong)b * Mp + m] = m < M ? d[(ulong)m * KB + b] : (half)0;
+}
+
+// dst [N][M] (at offsetd bytes) = src [N][Mp] minus the padded rows.
+kernel void kernel_copy_rows_unpad_f32(
+        global const float * src,
+        global       char  * dst,
+        ulong                offsetd,
+        int                  M,
+        int                  Mp,
+        int                  N
+) {
+    const int m = get_global_id(0);
+    const int n = get_global_id(1);
+    if (m >= M || n >= N) {
+        return;
+    }
+    ((global float *)(dst + offsetd))[(ulong)n * M + m] = src[(ulong)n * Mp + m];
+}
