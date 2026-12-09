@@ -73,7 +73,10 @@ kernel void kernel_dsv4_hc_post(
         global char * dst,
         ulong offset_dst,
         long n_embd,
-        long n_hc
+        long n_hc,
+        int post_sig,
+        float post_scale,
+        float post_bias
 ) {
     const size_t i = get_global_id(0) * HC_VEC;
     const size_t h = get_global_id(1);
@@ -83,7 +86,11 @@ kernel void kernel_dsv4_hc_post(
     }
 
     const hc_float xv = HC_LOAD(x + offset_x + i*nbx0 + t*nbx1);
-    const float pv = *(global const float *) (post + offset_p + h*nbp0 + t*nbp1);
+    float pv = *(global const float *) (post + offset_p + h*nbp0 + t*nbp1);
+    if (post_sig) {
+        // the graph's sigmoid + scale of the post weights, folded in
+        pv = (1.0f / (1.0f + exp(-pv))) * post_scale + post_bias;
+    }
     residual += offset_r + i*nbr0 + t*nbr2;
 
     hc_float sum = xv * pv;

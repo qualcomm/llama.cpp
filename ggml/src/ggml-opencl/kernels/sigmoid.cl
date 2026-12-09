@@ -100,3 +100,28 @@ kernel void kernel_sigmoid_f16_nc(
         *y = sigmoid_f16(*x, is_bf16);
     }
 }
+
+// dst = a + b * sigmoid(g[t]): a gated shared expert added to the routed experts' output.
+// a, b, dst are [n, n_tok] contiguous, g is one value per token. One work-item per float4.
+kernel void kernel_sigmoid_mul_add_f32_4(
+        global const char * a,
+        ulong               offset_a,
+        global const char * b,
+        ulong               offset_b,
+        global const char * g,
+        ulong               offset_g,
+        global       char * dst,
+        ulong               offset_d,
+        int                 n4,
+        int                 n4_tot
+) {
+    const int i = get_global_id(0);
+    if (i >= n4_tot) {
+        return;
+    }
+    const int t = i / n4;
+    const float s = 1.0f / (1.0f + exp(-((global const float *)(g + offset_g))[t]));
+    const float4 av = ((global const float4 *)(a + offset_a))[i];
+    const float4 bv = ((global const float4 *)(b + offset_b))[i];
+    ((global float4 *)(dst + offset_d))[i] = av + bv * s;
+}
