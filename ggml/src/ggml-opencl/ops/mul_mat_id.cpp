@@ -650,6 +650,82 @@ static bool ggml_cl_moe_gemm_iq_aos(ggml_backend_t backend, const ggml_tensor * 
     cl_mem buf_src2_emap = clCreateSubBuffer(backend_ctx->prealloc_emap.buffer, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
     CL_CHECK(status);
 
+    // iq4_xs: the codes index a signed int8 table, so the experts run the int8 dot GEMM against
+    // q8_1 activations (reorder and quantization fused). GGML_OPENCL_IQ4XS_MOE_DP4A=0 opts out.
+    static const bool iq4xs_dp4a_on = [] {
+        const char * e = getenv("GGML_OPENCL_IQ4XS_MOE_DP4A");
+        return !(e && strcmp(e, "0") == 0);
+    }();
+    if (src0->type == GGML_TYPE_IQ4_XS && iq4xs_dp4a_on && backend_ctx->has_integer_dot &&
+        backend_ctx->mul_mat_id.kernel_gemm_moe_iq4_xs_q8_1_dp4a != nullptr &&
+        backend_ctx->mul_mat_id.kernel_moe_reorder_quant_a_q8_1 != nullptr) {
+        region.origin = offset1;
+        region.size = (size_t) ne10 * ne11 * ne12 * sizeof(float);
+        cl_mem sub_buf_src1_pre = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
+        CL_CHECK(status);
+
+        const size_t tok_slots = (size_t) max_post_router_tile * n_tile_size;
+        const size_t n_blocks  = tok_slots * (ne00 / 32);
+        backend_ctx->prealloc_moe_qa.allocate(backend_ctx->context, tok_slots * ne00 * sizeof(cl_char));
+        backend_ctx->prealloc_moe_da.allocate(backend_ctx->context, n_blocks * sizeof(cl_half));
+        backend_ctx->prealloc_moe_sa.allocate(backend_ctx->context, n_blocks * sizeof(cl_half));
+
+        const cl_uint n_kblocks = (cl_uint) (ne00 / 32);
+        const cl_uint ne00_q    = (cl_uint) ne00;
+        const cl_uint tile_q    = (cl_uint) n_tile_size;
+        cl_kernel rq = backend_ctx->mul_mat_id.kernel_moe_reorder_quant_a_q8_1;
+        CL_CHECK(clSetKernelArg(rq, 0, sizeof(cl_mem),         &sub_buf_src1_pre));
+        CL_CHECK(clSetKernelArg(rq, 1, sizeof(cl_mem),         &buf_src2));
+        CL_CHECK(clSetKernelArg(rq, 2, sizeof(cl_mem),         &backend_ctx->prealloc_moe_qa.buffer));
+        CL_CHECK(clSetKernelArg(rq, 3, sizeof(cl_mem),         &backend_ctx->prealloc_moe_da.buffer));
+        CL_CHECK(clSetKernelArg(rq, 4, sizeof(cl_mem),         &backend_ctx->prealloc_moe_sa.buffer));
+        CL_CHECK(clSetKernelArg(rq, 5, sizeof(cl_mem),         &(backend_ctx->prealloc_total_tiles.buffer)));
+        CL_CHECK(clSetKernelArg(rq, 6, sizeof(cl_uint),        &ne00_q));
+        CL_CHECK(clSetKernelArg(rq, 7, sizeof(unsigned short), &map_ratio));
+        CL_CHECK(clSetKernelArg(rq, 8, sizeof(cl_uint),        &tile_q));
+        CL_CHECK(clSetKernelArg(rq, 9, sizeof(cl_uint),        &n_kblocks));
+        size_t rq_local[2]  = { 32, 1 };
+        size_t rq_global[2] = { (size_t) (((n_kblocks + 31) / 32) * 32), tok_slots };
+        backend_ctx->enqueue_ndrange_kernel(rq, 2, rq_global, rq_local, dst);
+
+        region.origin = offsetd;
+        region.size = (size_t) ne0 * ne1 * ne2 * sizeof(float);
+        cl_mem sub_buf_dst = clCreateSubBuffer(extrad->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
+        CL_CHECK(status);
+        cl_image_format ifd = {CL_R, CL_FLOAT};
+        cl_image_desc idd = {CL_MEM_OBJECT_IMAGE1D_BUFFER, static_cast<size_t>((size_t) ne0 * ne1 * ne2), 0,0,0,0,0,0,0, {sub_buf_dst}};
+        cl_mem buf_dst_image = clCreateImage(backend_ctx->context, CL_MEM_WRITE_ONLY, &ifd, &idd, NULL, &status);
+        CL_CHECK(status);
+
+        const cl_uint ne01_q = (cl_uint) ne01;
+        cl_kernel dk = backend_ctx->mul_mat_id.kernel_gemm_moe_iq4_xs_q8_1_dp4a;
+        int a = 0;
+        CL_CHECK(clSetKernelArg(dk, a++, sizeof(cl_mem),   &extra0->data_device));
+        CL_CHECK(clSetKernelArg(dk, a++, sizeof(cl_ulong), &offset0));
+        CL_CHECK(clSetKernelArg(dk, a++, sizeof(cl_mem),   &backend_ctx->prealloc_moe_qa.buffer));
+        CL_CHECK(clSetKernelArg(dk, a++, sizeof(cl_mem),   &backend_ctx->prealloc_moe_da.buffer));
+        CL_CHECK(clSetKernelArg(dk, a++, sizeof(cl_mem),   &buf_src2));
+        CL_CHECK(clSetKernelArg(dk, a++, sizeof(cl_mem),   &buf_src2_emap));
+        CL_CHECK(clSetKernelArg(dk, a++, sizeof(cl_mem),   &buf_dst_image));
+        CL_CHECK(clSetKernelArg(dk, a++, sizeof(cl_mem),   &(backend_ctx->prealloc_total_tiles.buffer)));
+        CL_CHECK(clSetKernelArg(dk, a++, sizeof(cl_uint),  &ne00_q));
+        CL_CHECK(clSetKernelArg(dk, a++, sizeof(cl_uint),  &ne01_q));
+        CL_CHECK(clSetKernelArg(dk, a++, sizeof(cl_ulong), &nb01));
+        CL_CHECK(clSetKernelArg(dk, a++, sizeof(cl_ulong), &nb02));
+        CL_CHECK(clSetKernelArg(dk, a++, sizeof(int),      &backend_ctx->adreno_use_moe_ragged_dp4));
+
+        size_t local_size[3]  = {64, 1, 1};
+        size_t global_size[3] = {64, static_cast<size_t>((ne01 + 63) / 64), static_cast<size_t>(max_post_router_tile)};
+        backend_ctx->enqueue_ndrange_kernel(dk, 3, global_size, local_size, dst);
+
+        clReleaseMemObject(sub_buf_src1_pre);
+        clReleaseMemObject(buf_src2);
+        clReleaseMemObject(buf_src2_emap);
+        clReleaseMemObject(sub_buf_dst);
+        clReleaseMemObject(buf_dst_image);
+        return true;
+    }
+
     // reorder activations: tokens grouped by expert into tiles of 32
     region.origin = offset1;
     region.size = (size_t) ne10 * ne11 * ne12 * sizeof(float);
