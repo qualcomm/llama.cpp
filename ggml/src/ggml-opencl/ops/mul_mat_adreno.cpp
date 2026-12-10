@@ -707,7 +707,7 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
     }
 
     // gemm_noshuffle_q3_k_q8_1_dp4a
-    {
+    if (backend_ctx->has_integer_dot) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
         const std::string kernel_src {
             #include "gemm_noshuffle_q3_k_q8_1_dp4a.cl.h"
@@ -757,7 +757,7 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
 #endif
 
     // gemm_noshuffle_q2_0_q8_1_dp4a
-    {
+    if (backend_ctx->has_integer_dot) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
         const std::string kernel_src {
             #include "gemm_noshuffle_q2_0_q8_1_dp4a.cl.h"
@@ -829,7 +829,7 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
     }
 
     // gemm_noshuffle_iq2_s_q8_1_dp4a
-    {
+    if (backend_ctx->has_integer_dot) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
         const std::string kernel_src {
             #include "gemm_noshuffle_iq2_s_q8_1_dp4a.cl.h"
@@ -847,7 +847,7 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
     }
 
     // gemm_noshuffle_iq2_xs_q8_1_dp4a
-    {
+    if (backend_ctx->has_integer_dot) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
         const std::string kernel_src {
             #include "gemm_noshuffle_iq2_xs_q8_1_dp4a.cl.h"
@@ -865,7 +865,7 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
     }
 
     // gemm_noshuffle_iq2_xxs_q8_1_dp4a
-    {
+    if (backend_ctx->has_integer_dot) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
         const std::string kernel_src {
             #include "gemm_noshuffle_iq2_xxs_q8_1_dp4a.cl.h"
@@ -1090,7 +1090,7 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
     }
 
     // gemm_noshuffle_iq1_s_q8_1_dp4a
-    {
+    if (backend_ctx->has_integer_dot) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
         const std::string kernel_src {
             #include "gemm_noshuffle_iq1_s_q8_1_dp4a.cl.h"
@@ -1177,7 +1177,7 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
     }
 
     // gemm_noshuffle_iq1_m_q8_1_dp4a
-    {
+    if (backend_ctx->has_integer_dot) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
         const std::string kernel_src {
             #include "gemm_noshuffle_iq1_m_q8_1_dp4a.cl.h"
@@ -1245,7 +1245,7 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
     }
 
     // gemm_noshuffle_iq3_s_q8_1_dp4a
-    {
+    if (backend_ctx->has_integer_dot) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
         const std::string kernel_src {
             #include "gemm_noshuffle_iq3_s_q8_1_dp4a.cl.h"
@@ -1332,7 +1332,7 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
     }
 
     // gemm_noshuffle_iq3_xxs_q8_1_dp4a
-    {
+    if (backend_ctx->has_integer_dot) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
         const std::string kernel_src {
             #include "gemm_noshuffle_iq3_xxs_q8_1_dp4a.cl.h"
@@ -1419,7 +1419,7 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
     }
 
     // gemm_noshuffle_iq4_xs_q8_1_dp4a
-    {
+    if (backend_ctx->has_integer_dot) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
         const std::string kernel_src {
             #include "gemm_noshuffle_iq4_xs_q8_1_dp4a.cl.h"
