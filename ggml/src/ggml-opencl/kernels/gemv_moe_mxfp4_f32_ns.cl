@@ -93,7 +93,10 @@ __kernel void kernel_gemv_moe_mxfp4_f32_ns(
     uint i11 = tok * ne11 + slot % ne11;
 
     uint expert_id = src2[tok * ids_stride + slot];
-    if ((int)expert_id == -1) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst
+    if ((int)expert_id == -1) { // skipped slot: zero its output here (no kernel_moe_zero_dst before the GEMV)
+        if (sgid == 0 && row_valid) {
+            dst[(offsetd >> 2) + i01 + i20 * ne01] = 0.0f;
+        }
         return;
     }
     uint expert_offset = expert_id * ne00 * ne01 / 32;
@@ -200,7 +203,10 @@ __kernel void kernel_gemv_moe_mxfp4_f32_ns_wimg(
     uint i11 = tok * ne11 + slot % ne11;
 
     uint expert_id = src2[tok * ids_stride + slot];
-    if ((int)expert_id == -1) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst
+    if ((int)expert_id == -1) { // skipped slot: zero its output here (no kernel_moe_zero_dst before the GEMV)
+        if (sgid == 0 && row_valid) {
+            dst[(offsetd >> 2) + i01 + i20 * ne01] = 0.0f;
+        }
         return;
     }
     uint expert_offset = expert_id * ne00 * ne01 / 32;
