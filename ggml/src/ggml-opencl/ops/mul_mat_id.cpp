@@ -877,7 +877,24 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
     GGML_ASSERT(ne00 == ne10);
 
     // The matmul kernels only write the rows an expert owns, so zero the skipped rows here.
-    {
+    // The Adreno MoE GEMVs (gemv_moe_*_f32_ns) write the zeros of a skipped slot themselves:
+    // at decode this launch ran before every MUL_MAT_ID (three per MoE layer per token).
+    bool gemv_zeroes_skipped = false;
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+    switch (src0->type) {
+        case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
+            gemv_zeroes_skipped = use_adreno_moe_kernels(backend_ctx, src0) &&
+                                  use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02);
+            break;
+        case GGML_TYPE_MXFP4:
+            gemv_zeroes_skipped = use_adreno_moe_kernels(backend_ctx, src0) && ne12 == 1;
+            break;
+        default:
+            break;
+    }
+#endif
+    if (!gemv_zeroes_skipped) {
         const cl_ulong nb1 = dst->nb[1];
         const cl_ulong nb2 = dst->nb[2];
         cl_kernel kernel_zero = backend_ctx->mul_mat_id.kernel_moe_zero_dst;

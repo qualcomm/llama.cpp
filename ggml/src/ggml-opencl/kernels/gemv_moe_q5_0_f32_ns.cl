@@ -48,7 +48,10 @@ __kernel void kernel_gemv_moe_q5_0_f32_ns(
     uint i11 = (i20 / ne20) * ne11 + (i20 % ne20) % ne11;
 
     uint expert_id = src2[(i20 / ne20) * ids_stride + i20 % ne20];
-    if ((int)expert_id == -1) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst
+    if ((int)expert_id == -1) { // skipped slot: zero its output here (no kernel_moe_zero_dst before the GEMV)
+        if (sgid == 0) {
+            dst[(offsetd >> 2) + i01 + i20 * ne01] = 0.0f;
+        }
         return;
     }
     uint expert_offset = expert_id * ne00 * ne01 / 32;
