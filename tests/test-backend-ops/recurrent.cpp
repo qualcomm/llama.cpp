@@ -536,6 +536,10 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
         }
     }
 
+    // ssm_conv prefill tiles: tokens not a multiple of 64, channels not a multiple of 32
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {3 + 200, 1000, 1, 1}, {4, 1000, 1, 1}));
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {3 + 130, 8200, 3, 1}, {4, 8200, 1, 1}));
+
     // BF16 input and result: short and long token kernels
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {2 * 4, 1024, 2, 1}, {4, 1024, 1, 1}));
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {4 - 1 + 64, 1024, 2, 1}, {4, 1024, 1, 1}));
@@ -716,6 +720,7 @@ void add_perf_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
     // Examples from granite-4.0-h-1b/ggml-model-Q8_0.gguf
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {515, 3328, 1, 1}, {4, 3328, 1, 1})); // prefill
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {937, 8192, 1, 1}, {4, 8192, 1, 1})); // prefill
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {515, 8192, 1, 1}, {4, 8192, 1, 1}));
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {4,   3328, 1, 1}, {4, 3328, 1, 1}));  // generate
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 96, 64, 128, 8, 512, 1)); // Nemotron-3-Puzzle prefill
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 96, 64, 128, 8, 1,   1)); // Nemotron-3-Puzzle generate
