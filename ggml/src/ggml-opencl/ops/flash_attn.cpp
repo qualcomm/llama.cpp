@@ -3453,9 +3453,15 @@ static bool ggml_cl_flash_attn_can_decompose(
         (mask->nb[1] % sizeof(ggml_fp16_t)) == 0 &&
         k->nb[1] * n_kv / 16 <= backend_ctx->image_max_buffer_size;
 
-    // DK64 with sinks keeps F16 KQ (see kq_int8_possible below) and needs n_q >= 64 to beat bin FA.
-    const bool dk64_ok = kq_p8 && (dst->src[4] == nullptr || n_q >= 64) && n_head / n_head_kv >= 2 &&
-        n_kv >= 1024 && n_q <= n_kv / 2;
+    // DK64 with sinks keeps F16 KQ (see kq_int8_possible below) and needs n_q >= 64.
+    // When bin FA can take the shape, leave it there: it is faster from n_kv 1024 up
+    // (gpt-oss-20b pp4096: X2-90 857 -> 876, X2-45 240 -> 269).
+    bool sinks_on_bin_fa = false;
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+    sinks_on_bin_fa = dst->src[4] != nullptr && use_fa_bin_kernels_prefill(backend_ctx, q, k, v);
+#endif
+    const bool dk64_ok = kq_p8 && (dst->src[4] == nullptr || (n_q >= 64 && !sinks_on_bin_fa)) &&
+        n_head / n_head_kv >= 2 && n_kv >= 1024 && n_q <= n_kv / 2;
     const int min_dk = backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ? (dk64_ok ? 64 : 128) : 256;
     if (env != 1 && !(measured_gen && dk >= min_dk)) {
         return false;
