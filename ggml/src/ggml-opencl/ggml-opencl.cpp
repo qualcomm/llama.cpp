@@ -1252,11 +1252,36 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
         if (gate->ne[1] != 1 || up->ne[1] != 1) {
             return false;
         }
-        // both projections must be q4_K weights, f32 activation/output
-        if (gate->src[0]->type != GGML_TYPE_Q4_K || up->src[0]->type != GGML_TYPE_Q4_K ||
+        // both projections must be q4_K, or both q4_0, weights; f32 activation/output
+        const ggml_type wtype = gate->src[0]->type;
+        if ((wtype != GGML_TYPE_Q4_K && wtype != GGML_TYPE_Q4_0) || up->src[0]->type != wtype ||
             gate->src[1]->type != GGML_TYPE_F32  || up->src[1]->type != GGML_TYPE_F32  ||
             gate->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32) {
             return false;
+        }
+        if (wtype == GGML_TYPE_Q4_0) {
+            // Default on for X1E and newer, where it has been measured.
+            // GGML_OPENCL_FUSE_MM_GLU_Q4_0=0/1 forces it either way.
+            static const char * q40_env = getenv("GGML_OPENCL_FUSE_MM_GLU_Q4_0");
+            const bool q40_on = q40_env ? atoi(q40_env) != 0 :
+                (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+            if (!q40_on) {
+                return false;
+            }
+            // with the bin kernels loaded, these weights are stored in the 32b
+            // transposed layout, which the fused GEMV does not read
+            if (use_q4_0_bin_kernels(backend_ctx, gate->src[0]) || use_q4_0_bin_kernels(backend_ctx, up->src[0])) {
+                return false;
+            }
+            // keep to an exactly covered row grid (M/2 a multiple of 64)
+            if (gate->src[0]->ne[1] % 128 != 0) {
+                return false;
+            }
+            // the executor reads the weights' own SoA extras
+            if (gate->src[0]->view_src || up->src[0]->view_src ||
+                !ggml_is_contiguous(gate->src[0]) || !ggml_is_contiguous(up->src[0])) {
+                return false;
+            }
         }
         // gate and up must share the same activation and have matching shape/stride
         if (gate->src[1] != up->src[1] ||
@@ -1278,11 +1303,13 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
         }
         // the fused kernel reads the standard noshuffle image layout; the tiled
         // layout packs weights differently -> defer those to the per-op path
-        if (use_q4k_tiled(backend_ctx, gate->src[0]) || use_q4k_tiled(backend_ctx, up->src[0])) {
+        if (wtype == GGML_TYPE_Q4_K &&
+            (use_q4k_tiled(backend_ctx, gate->src[0]) || use_q4k_tiled(backend_ctx, up->src[0]))) {
             return false;
         }
         // q4_K bin kernel requires 32b transposed layout, not compatible with the fused gemv
-        if (use_q4_k_bin_kernels(backend_ctx, gate->src[0]) || use_q4_k_bin_kernels(backend_ctx, up->src[0])) {
+        if (wtype == GGML_TYPE_Q4_K &&
+            (use_q4_k_bin_kernels(backend_ctx, gate->src[0]) || use_q4_k_bin_kernels(backend_ctx, up->src[0]))) {
             return false;
         }
         // that noshuffle layout is only produced at set_tensor time when
@@ -1493,7 +1520,11 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
         // match so the FFN GLU subgraph stays dormant on Intel/other drivers.
         if (backend_ctx->fuse_mm_glu && !backend_ctx->disable_fusion &&
             ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU })) {
-            ggml_cl_mul_mat_q4_K_glu_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
+            if (node->src[0]->type == GGML_TYPE_Q4_0) {
+                ggml_cl_mul_mat_q4_0_glu_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
+            } else {
+                ggml_cl_mul_mat_q4_K_glu_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
+            }
             i += 2;
             continue;
         }

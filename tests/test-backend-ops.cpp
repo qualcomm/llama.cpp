@@ -16556,6 +16556,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // Single-token gate/up + GLU on weights wide enough for the backends' packed
+    // decode layouts (the cases above use 32 rows), plus a row count that is not a
+    // multiple of 128.
+    for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q4_K}) {
+        for (ggml_glu_op glu_op : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU}) {
+            for (auto [n, k] : std::vector<std::pair<int64_t, int64_t>>{{1024, 512}, {1088, 1024}, {5120, 2048}}) {
+                test_cases.emplace_back(new test_mul_mat_fusion(type, glu_op, 1, n, k,
+                    false, 1, 1, false, false, true, false, {1, 1}));
+            }
+        }
+    }
+
     // Fused row-pair coverage: minimum rows, an even pair, and an odd tail.
     // TODO: the max_nmse_err() for these cases is not estimated correctly causing sporadic false failures.
     //for (ggml_glu_op glu_op : { GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU }) {
