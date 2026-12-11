@@ -15701,6 +15701,29 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         // Empty src0
         test_cases.emplace_back(new test_concat(type, {0, 64, 1, 1}, 33, 0, 16));
     }
+    // transposed b wider than one 64 x 64 tile, ragged in both dims
+    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_I32 }) {
+        test_cases.emplace_back(new test_concat(type, {3, 300, 1, 1}, 130, 0, 16));
+        test_cases.emplace_back(new test_concat(type, {3, 100, 2, 1}, 70, 0, 16));
+    }
+
+    // Qwen4 hc_*_down_inject: 260 rows over K = 8192
+    for (ggml_type type_a : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q8_0 }) {
+        for (int n : { 1, 2, 3, 5, 8, 512 }) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 260, n, 8192, {1, 1}, {1, 1}));
+        }
+    }
+    // q5_0 shared expert of Qwen4-35B-A3B: narrow gate/up and the down projection
+    for (int n : { 1, 2, 3 }) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_0, GGML_TYPE_F32,  512, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_0, GGML_TYPE_F32, 2048, n,  512, {1, 1}, {1, 1}));
+    }
+    // q4_0 / q8_0 GEMM over rows that are not a multiple of 64
+    for (ggml_type type_a : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0 }) {
+        for (int n : { 9, 33, 512 }) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1000, n, 1024, {1, 1}, {1, 1}));
+        }
+    }
 
 
     for (ggml_sort_order order : {GGML_SORT_ORDER_ASC, GGML_SORT_ORDER_DESC}) {
@@ -16937,6 +16960,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // small-ne0 non-contiguous shapes
     test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3, 8192, 4, 1}, 1, 0, 1));
     test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3, 8192, 1, 1}, 61, 0, 16));
+
+    // Qwen4 hc_*_down_inject (260 x 8192) and the q5_0 shared-expert gate/up (512 x 2048)
+    for (ggml_type type_a : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0 }) {
+        for (int n : { 1, 512 }) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 260, n, 8192, {1, 1}, {1, 1}));
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_0, GGML_TYPE_F32, 512, 1, 2048, {1, 1}, {1, 1}));
 
     for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
         for (int64_t ne0 : { 64, 1024, 4096, 16384 }) {
