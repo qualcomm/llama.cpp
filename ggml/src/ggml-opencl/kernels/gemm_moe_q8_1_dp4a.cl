@@ -142,7 +142,10 @@ kernel void kernel_gemm_moe_q8_1_dp4a(
     const ushort expert_id = src2_emap[block_id_n];
     const uint   row = block_id_m * TILESIZE_M;
     const uint   col = block_id_n * TILESIZE_N;
-    const uint   row_idx = row + lid;
+    // A lane past ne01 (ne01 not a multiple of TILESIZE_M) loads the last row and stores nothing:
+    // its own row would read past the last expert's weights.
+    const uint   row_out = row + lid;
+    const uint   row_idx = min(row_out, ne01 - 1);
 
     // Scale/min are laid out FLAT per-32-block (2 per-16-segment scales + 1 min per
     // 32-block), so K only needs to be a multiple of 32 — works for the 32-block
@@ -211,7 +214,8 @@ kernel void kernel_gemm_moe_q8_1_dp4a(
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 
-    if (row_idx >= ne01) return;
+    // every lane reaches the barriers below; only the stores are guarded
+    const bool store = row_out < ne01;
 
     __local uint out_idx[TILESIZE_N];
     if (lid < TILESIZE_N) {
@@ -224,10 +228,10 @@ kernel void kernel_gemm_moe_q8_1_dp4a(
     const uint m_offset = row + lid;
     if (n_real == TILESIZE_N) {
         #pragma unroll
-        for (int t = 1; t < TILESIZE_N; ++t) write_imagef(dst, out_idx[t] + m_offset, acc[t]);
+        for (int t = 1; t < TILESIZE_N; ++t) if (store) write_imagef(dst, out_idx[t] + m_offset, acc[t]);
         barrier(CLK_GLOBAL_MEM_FENCE);
-        write_imagef(dst, out_idx[0] + m_offset, acc[0]);
-    } else {
+        if (store) write_imagef(dst, out_idx[0] + m_offset, acc[0]);
+    } else if (store) {
         for (int t = 0; t < n_real; ++t) write_imagef(dst, out_idx[t] + m_offset, acc[t]);
     }
 }

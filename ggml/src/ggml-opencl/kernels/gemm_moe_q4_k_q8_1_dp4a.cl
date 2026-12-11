@@ -87,7 +87,10 @@ kernel void kernel_gemm_moe_q4_k_q8_1_dp4a(
 
     const uint num_superblocks = ne00 / QK_K;
     const uint scales_per_row  = num_superblocks * K_SCALE_SIZE;
-    const uint row_idx         = row + lid;
+    // A lane past ne01 (ne01 not a multiple of TILESIZE_M) loads the last row and stores nothing:
+    // its own row would read past the last expert's weights.
+    const uint row_out         = row + lid;
+    const uint row_idx         = min(row_out, ne01 - 1);
 
     const uint ne00_u  = ne00 >> 2;   // ne00 in uint (int8x4) units
     const uint ne00_b  = ne00 >> 5;   // blocks-of-32 per token
@@ -178,9 +181,8 @@ kernel void kernel_gemm_moe_q4_k_q8_1_dp4a(
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 
-    if (row_idx >= ne01) {
-        return;
-    }
+    // every lane reaches the barriers below; only the stores are guarded
+    const bool store = row_out < ne01;
 
     // scatter results to original output rows
     __local uint out_idx[TILESIZE_N];
@@ -197,11 +199,11 @@ kernel void kernel_gemm_moe_q4_k_q8_1_dp4a(
     if (n_real == TILESIZE_N) {
         #pragma unroll
         for (int t = 1; t < TILESIZE_N; ++t) {
-            write_imagef(dst, out_idx[t] + m_offset, acc[t]);
+            if (store) write_imagef(dst, out_idx[t] + m_offset, acc[t]);
         }
         barrier(CLK_GLOBAL_MEM_FENCE);
-        write_imagef(dst, out_idx[0] + m_offset, acc[0]);
-    } else {
+        if (store) write_imagef(dst, out_idx[0] + m_offset, acc[0]);
+    } else if (store) {
         for (int t = 0; t < n_real; ++t) {
             write_imagef(dst, out_idx[t] + m_offset, acc[t]);
         }
