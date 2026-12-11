@@ -15707,6 +15707,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_concat(type, {3, 100, 2, 1}, 70, 0, 16));
     }
 
+    // ssm_conv prefill tiles: tokens not a multiple of 64, channels not a multiple of 32
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {3 + 200, 1000, 1, 1}, {4, 1000, 1, 1}));
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {3 + 130, 8200, 3, 1}, {4, 8200, 1, 1}));
+
     // Qwen4 hc_*_down_inject: 260 rows over K = 8192
     for (ggml_type type_a : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q8_0 }) {
         for (int n : { 1, 2, 3, 5, 8, 512 }) {
@@ -16968,6 +16972,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
     }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_0, GGML_TYPE_F32, 512, 1, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {515, 8192, 1, 1}, {4, 8192, 1, 1}));
 
     for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
         for (int64_t ne0 : { 64, 1024, 4096, 16384 }) {
