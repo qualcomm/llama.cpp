@@ -4682,6 +4682,11 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         // Empty src0
         test_cases.emplace_back(new test_concat(type, {0, 64, 1, 1}, 33, 0, 16));
     }
+    // transposed b wider than one 64 x 64 tile, ragged in both dims
+    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_I32 }) {
+        test_cases.emplace_back(new test_concat(type, {3, 300, 1, 1}, 130, 0, 16));
+        test_cases.emplace_back(new test_concat(type, {3, 100, 2, 1}, 70, 0, 16));
+    }
 
 
     for (ggml_sort_order order : {GGML_SORT_ORDER_ASC, GGML_SORT_ORDER_DESC}) {
