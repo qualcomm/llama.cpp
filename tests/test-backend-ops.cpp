@@ -15066,6 +15066,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 #endif
 
+    // verify-batch attention with flash attention off: KQ reads a permuted K cache view,
+    // KQV a V cache view whose rows are strided by the context length
+    for (int64_t n : {2, 3, 4, 8}) {
+        for (int64_t kv : {256, 1000, 1024, 4096}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, kv, n, 256, {2, 1}, {4, 1}, {0, 2, 1, 3}));
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 256, n, kv, {2, 1}, {4, 1}, {0, 1, 2, 3}, kv + 64));
+        }
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 2048, n, 128, {1, 1}, {6, 1}, {0, 2, 1, 3}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 128, n, 2048, {1, 1}, {6, 1}, {0, 1, 2, 3}, 2048 + 64));
+    }
+
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32,  64, 2,  128, { 8,  1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32,  83, 2,  128, { 8,  1}, {4, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32,  64, 2,   64, { 8,  1}, {4, 1}));
