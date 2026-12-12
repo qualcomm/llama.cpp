@@ -2046,6 +2046,10 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 260, n, 8192, {1, 1}, {1, 1}));
         }
     }
+    // the same q4_0 weight at the MTP verify widths
+    for (int n : { 2, 3, 5, 8 }) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 260, n, 8192, {1, 1}, {1, 1}));
+    }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_0, GGML_TYPE_F32, 512, 1, 2048, {1, 1}, {1, 1}));
 
     // qwen3-30b-a3b
