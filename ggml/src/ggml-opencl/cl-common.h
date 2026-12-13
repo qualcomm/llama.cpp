@@ -1182,9 +1182,7 @@ struct ggml_backend_opencl_context {
     cl_program_cache_state program_cache;
     bool program_cache_initialised = false;   // init once, not per allocation
 
-    // prealloc buffers for transposing weights and activations
-    ggml_cl_buffer prealloc_quant_trans;
-    ggml_cl_buffer prealloc_scales_trans;
+    // prealloc buffer for transposing activations
     ggml_cl_buffer prealloc_act_trans;
     ggml_cl_buffer prealloc_splitk_partial;  // [ksplit * M] partials for split-K GEMV
     ggml_cl_buffer prealloc_q2a_q;   // int8 activations of the q2_0 mc GEMV [N * K]
