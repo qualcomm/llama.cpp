@@ -985,11 +985,13 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     const bool bin_available = backend_ctx->mul_mat_id.kernel_gemm_moe_q4_0_f32_ns_bin != nullptr;
                     const bool dp4a_bin_available = backend_ctx->mul_mat_id.kernel_gemm_moe_q4_0_q8_1_dp4a_bin != nullptr;
 
+                    // int8 q4_0 is slower on X1E; the 850 keeps coopmat
                     bool use_moe_dp4a = q4_0_moe_dp4a_env
                         ? (atoi(q4_0_moe_dp4a_env) != 0)
-                        : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E
+                        : (ggml_cl_moe_dp4a_default(backend_ctx) && backend_ctx->adreno_gen != ADRENO_GPU_GEN::X1E
                            && (dp4a_bin_available || !bin_available
-                               || (int)(ne20 * ne21) < moe_bin_min));
+                               || (int)(ne20 * ne21) < moe_bin_min)
+                           && backend_ctx->mul_mat_id.kernel_gemm_moe_q4_0_f32_ns_coopmat == nullptr);
                     // dot prod has to be available
                     use_moe_dp4a = backend_ctx->has_integer_dot && use_moe_dp4a;
 
@@ -1578,7 +1580,8 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     {
                         static const char * q5mdp4a_env = getenv("GGML_OPENCL_Q5_MOE_DP4A");
                         const bool q5mdp4a_on = q5mdp4a_env ? (atoi(q5mdp4a_env) != 0)
-                                                            : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+                                                            : (ggml_cl_moe_dp4a_default(backend_ctx)
+                                                               && backend_ctx->mul_mat_id.kernel_gemm_moe_q5_0_f32_ns_coopmat == nullptr);
                         const bool use_q5_moe_dp4a = q5mdp4a_on
                             && backend_ctx->mul_mat_id.kernel_gemm_moe_q8_1_dp4a_q50 != nullptr
                             && extra0_q5_0->scale != nullptr;
@@ -1998,7 +2001,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
             static const char * moe_gemm_q8_env = getenv("GGML_OPENCL_MOE_GEMM_Q8");
             const bool          moe_gemm_q8     = moe_gemm_q8_env
                 ? (atoi(moe_gemm_q8_env) != 0)
-                : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+                : ggml_cl_moe_dp4a_default(backend_ctx);
             if (moe_gemm_q8 && use_adreno_moe_kernels(backend_ctx, src0) && ne12 > 1) {
                 cl_int status;
 
@@ -2036,7 +2039,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                 {
                     static const char * q8mdp4a_env = getenv("GGML_OPENCL_Q8_MOE_DP4A");
                     const bool q8mdp4a_on = q8mdp4a_env ? (atoi(q8mdp4a_env) != 0)
-                                                        : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+                                                        : ggml_cl_moe_dp4a_default(backend_ctx);
                     const bool use_q8_moe_dp4a = q8mdp4a_on
                         && backend_ctx->mul_mat_id.kernel_gemm_moe_q8_1_dp4a_q80 != nullptr
                         && extra0_q8_0->scale != nullptr;
@@ -2340,7 +2343,8 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     static const char * q4k_moe_dp4a_env = getenv("GGML_OPENCL_Q4K_MOE_DP4A");
                     bool  use_moe_dp4a = (q4k_moe_dp4a_env != nullptr)
                                          ? (atoi(q4k_moe_dp4a_env) != 0)
-                                         : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E);
+                                         : (ggml_cl_moe_dp4a_default(backend_ctx)
+                                            && backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_coopmat == nullptr);
                     // dot prod has to be available
                     use_moe_dp4a = backend_ctx->has_integer_dot && use_moe_dp4a;
                     // bin kernel takes precedence, dp4a bin kernel has higher priority than normal bin kernel
@@ -2652,7 +2656,8 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     {
                         static const char * q5kmdp4a_env = getenv("GGML_OPENCL_Q5K_MOE_DP4A");
                         const bool q5kmdp4a_on = q5kmdp4a_env ? (atoi(q5kmdp4a_env) != 0)
-                                                              : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+                                                              : (ggml_cl_moe_dp4a_default(backend_ctx)
+                                                                 && backend_ctx->mul_mat_id.kernel_gemm_moe_q5_k_f32_ns_coopmat == nullptr);
                         bool use_moe_dp4a = q5kmdp4a_on
                             && backend_ctx->mul_mat_id.kernel_gemm_moe_q8_1_dp4a_q5k != nullptr
                             && extra0_q5_K->scale != nullptr;
@@ -2933,8 +2938,8 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     static const char * q6k_moe_dp4a_env = getenv("GGML_OPENCL_Q6K_MOE_DP4A");
                                  bool   use_moe_dp4a = (q6k_moe_dp4a_env != nullptr)
                                                          ? (atoi(q6k_moe_dp4a_env) != 0)
-                                                         : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E
-                                                            || backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E);
+                                                         : (ggml_cl_moe_dp4a_default(backend_ctx)
+                                                            && backend_ctx->mul_mat_id.kernel_gemm_moe_q6_k_f32_ns_coopmat == nullptr);
                     // dot prod has to be available
                     use_moe_dp4a = backend_ctx->has_integer_dot && use_moe_dp4a;
                     // bin kernel takes precedence, dp4a bin kernel has higher priority than normal bin kernel
@@ -3234,7 +3239,8 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     static const char * mxfp4_moe_dp4a_env = getenv("GGML_OPENCL_MXFP4_MOE_DP4A");
                     bool use_moe_dp4a = mxfp4_moe_dp4a_env
                         ? (atoi(mxfp4_moe_dp4a_env) != 0)
-                        : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E);
+                        : (ggml_cl_moe_dp4a_default(backend_ctx)
+                           && backend_ctx->mul_mat_id.kernel_gemm_moe_mxfp4_f32_ns_coopmat == nullptr);
                     // dot prod has to be available
                     use_moe_dp4a = backend_ctx->has_integer_dot && use_moe_dp4a;
                     // bin kernel takes precedence, dp4a bin kernel has higher priority than normal bin kernel

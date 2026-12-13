@@ -553,6 +553,13 @@ bool ggml_cl_iq2_xxs_use_noshuffle(const ggml_backend_opencl_context * backend_c
 #endif
 }
 
+// Default for the int8 (dp4a) MoE prefill GEMMs on X2E, X1E and A8X. Where the 850 has a coopmat
+// GEMM for the type, the type's gate keeps it unless int8 is faster there.
+bool ggml_cl_moe_dp4a_default(const ggml_backend_opencl_context * backend_ctx) {
+    return backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E ||
+           backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X;
+}
+
 bool use_adreno_moe_kernels(const ggml_backend_opencl_context *backend_ctx, const ggml_tensor *tensor) {
     // The moe weight repack kernels *_trans4_ns alias a private ushort8 through a uchar*.
     // Certain compilers (found with some A7x and A6x) miscompiles this, corrupting the weights.
