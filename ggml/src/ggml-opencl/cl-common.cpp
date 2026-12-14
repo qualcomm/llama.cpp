@@ -441,24 +441,13 @@ void transpose_2d(
     bool blocking,
     // let the driver pick the local size when stride is not a multiple of 64
     bool auto_local) {
-    static ggml_cl_buffer buf;
+    ggml_cl_buffer & trans = backend_ctx->prealloc_transpose;
+    trans.allocate(backend_ctx->context, size);
 
     cl_event evt;
-    cl_int err;
-
-    buf.allocate(backend_ctx->context, size);
-
-    cl_mem trans;
-    cl_buffer_region region;
-
-    region.origin = 0;
-    region.size = size;
-    CL_CHECK((trans = clCreateSubBuffer(
-        buf.buffer, CL_MEM_READ_WRITE,
-        CL_BUFFER_CREATE_TYPE_REGION, &region, &err), err));
 
     CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem), &src));
-    CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_mem), &trans));
+    CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_mem), &trans.buffer));
     CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_int), &stride));
     CL_CHECK(clSetKernelArg(kernel, 3, sizeof(cl_int), &rows));
 
@@ -468,14 +457,12 @@ void transpose_2d(
         global_size, auto_local ? NULL : local_size, 0, NULL, NULL));
 
     if (blocking) {
-        CL_CHECK(clEnqueueCopyBuffer(backend_ctx->queue, trans, dst, 0, 0, size, 0, NULL, &evt));
+        CL_CHECK(clEnqueueCopyBuffer(backend_ctx->queue, trans.buffer, dst, 0, 0, size, 0, NULL, &evt));
         CL_CHECK(clWaitForEvents(1, &evt));
         CL_CHECK(clReleaseEvent(evt));
     } else {
-        CL_CHECK(clEnqueueCopyBuffer(backend_ctx->queue, trans, dst, 0, 0, size, 0, NULL, NULL));
+        CL_CHECK(clEnqueueCopyBuffer(backend_ctx->queue, trans.buffer, dst, 0, 0, size, 0, NULL, NULL));
     }
-
-    CL_CHECK(clReleaseMemObject(trans));
 }
 
 void transpose_2d_as_8b(

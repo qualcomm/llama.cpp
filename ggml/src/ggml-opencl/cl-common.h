@@ -1250,6 +1250,8 @@ struct ggml_backend_opencl_context {
     ggml_cl_buffer prealloc_src1;
     ggml_cl_buffer prealloc_src1_cont; // permuted f32 src1 of a quantized matmul
     ggml_cl_buffer prealloc_top_k;
+    ggml_cl_buffer prealloc_cumsum;
+    ggml_cl_buffer prealloc_transpose;
 
     // Scratch for the decomposed prefill flash-attention path: transposed V, the
     // KQ scores (softmaxed in place) and the KQV result before it is permuted into
