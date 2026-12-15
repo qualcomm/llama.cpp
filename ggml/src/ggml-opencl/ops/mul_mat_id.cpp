@@ -2084,7 +2084,8 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     {
                         static const char * q5mdp4a_env = getenv("GGML_OPENCL_Q5_MOE_DP4A");
                         const bool q5mdp4a_on = q5mdp4a_env ? (atoi(q5mdp4a_env) != 0)
-                                                            : backend_ctx->adreno_dp4a_moe();
+                                                            : (backend_ctx->adreno_dp4a_moe()
+                                                               && !ggml_cl_moe_coopmat_rp_on(backend_ctx, backend_ctx->mul_mat_id.kernel_gemm_moe_q5_0_f32_ns_coopmat));
                         const bool use_q5_moe_dp4a = q5mdp4a_on
                             && backend_ctx->mul_mat_id.kernel_gemm_moe_q8_1_dp4a_q50 != nullptr
                             && extra0_q5_0->scale != nullptr;
@@ -3367,7 +3368,8 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     {
                         static const char * q5kmdp4a_env = getenv("GGML_OPENCL_Q5K_MOE_DP4A");
                         const bool q5kmdp4a_on = q5kmdp4a_env ? (atoi(q5kmdp4a_env) != 0)
-                                                              : backend_ctx->adreno_dp4a_moe();
+                                                              : (backend_ctx->adreno_dp4a_moe()
+                                                                 && !ggml_cl_moe_coopmat_rp_on(backend_ctx, backend_ctx->mul_mat_id.kernel_gemm_moe_q5_k_f32_ns_coopmat));
                         const bool use_q5k_moe_dp4a = q5kmdp4a_on
                             && backend_ctx->mul_mat_id.kernel_gemm_moe_q8_1_dp4a_q5k != nullptr
                             && extra0_q5_K->scale != nullptr;
