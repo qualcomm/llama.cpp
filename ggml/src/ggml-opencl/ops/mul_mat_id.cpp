@@ -2563,7 +2563,8 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                 {
                     static const char * q8mdp4a_env = getenv("GGML_OPENCL_Q8_MOE_DP4A");
                     const bool q8mdp4a_on = q8mdp4a_env ? (atoi(q8mdp4a_env) != 0)
-                                                        : backend_ctx->adreno_dp4a_moe();
+                                                        : (backend_ctx->adreno_dp4a_moe()
+                                                           && backend_ctx->mul_mat_id.kernel_gemm_moe_q8_0_f32_ns_coopmat == nullptr);
                     const bool use_q8_moe_dp4a = q8mdp4a_on
                         && backend_ctx->mul_mat_id.kernel_gemm_moe_q8_1_dp4a_q80 != nullptr
                         && extra0_q8_0->scale != nullptr;
@@ -2632,6 +2633,20 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                         clReleaseMemObject(dp_buf_dst_image);
                         return;
                     }
+                }
+
+                // coopmat GEMM (850)
+                if (backend_ctx->mul_mat_id.kernel_gemm_moe_q8_0_f32_ns_coopmat != nullptr) {
+                    unsigned short cp_map_ratio = ne20 / ne11;
+                    GGML_ASSERT(((cp_map_ratio == 1) || (cp_map_ratio == ne20)) && "Map ratio not supported\n");
+                    ggml_cl_moe_gemm_coopmat(backend_ctx, backend_ctx->mul_mat_id.kernel_gemm_moe_q8_0_f32_ns_coopmat,
+                            { extra0_q8_0->q, extra0_q8_0->d },
+                            sub_buf_src1_pre, buf_src2, buf_src2_emap, extrad->data_device, offsetd, (size_t)ne0 * ne1 * ne2, dst,
+                            ne00, ne01, cp_map_ratio, max_post_router_tile, n_tile_size);
+                    clReleaseMemObject(sub_buf_src1_pre);
+                    clReleaseMemObject(buf_src2);
+                    clReleaseMemObject(buf_src2_emap);
+                    return;
                 }
 
                 region.origin = 0;

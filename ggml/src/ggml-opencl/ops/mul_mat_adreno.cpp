@@ -501,6 +501,29 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
         }
     }
 
+    // gemm_moe_q8_0_f32_ns_coopmat, same options as the mxfp4 one
+    backend_ctx->mul_mat_id.kernel_gemm_moe_q8_0_f32_ns_coopmat = nullptr;
+    {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "gemm_moe_q8_0_f32_ns_coopmat.cl.h"
+        };
+#else
+        const std::string kernel_src = read_file("gemm_moe_q8_0_f32_ns_coopmat.cl");
+#endif
+        const std::string q8_0_coopmat_opts =
+            " -cl-std=CL3.0 "
+            " -qcom-ray-tracing-kernel "
+            " -qcom-disable-promote-pointer-to-texture ";
+
+        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), q8_0_coopmat_opts, false);
+        if (prog) {
+            CL_CHECK((backend_ctx->mul_mat_id.kernel_gemm_moe_q8_0_f32_ns_coopmat = clCreateKernel(prog, "kernel_gemm_moe_q8_0_f32_ns_coopmat", &err), err));
+            CL_CHECK(clReleaseProgram(prog));
+            GGML_LOG_CONT(".");
+        }
+    }
+
     // gemm_moe_iq_f32_coopmat: AoS IQ experts (unsloth UD quants), one program per type.
     // Not fatal: a type whose build fails keeps the tiled f32 GEMM.
     {
