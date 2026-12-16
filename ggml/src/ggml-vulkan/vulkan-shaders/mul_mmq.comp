@@ -115,7 +115,8 @@ layout (constant_id = 12) const bool MMQ_N_FIRST = false;
 shared block_a_cache buf_a[BM * BK_STEP];
 shared block_b_cache buf_b[BN * BK_STEP];
 // Register cache
-block_a_cache cache_a[WMITER * TM];
+// separate arrays: Adreno keeps an array of structs indexed by spec-constant loops in scratch memory
+BLOCK_A_CACHE_REGS(WMITER * TM)
 block_b_cache cache_b;
 
 #if defined(DATA_A_Q8_0) || defined(DATA_A_MXFP4) || defined(DATA_A_IQ4_NL) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_Q3_K) || defined(DATA_A_Q6_K)
