@@ -3746,7 +3746,8 @@ bool ggml_cl_fa_coopmat_can_use(const ggml_backend_opencl_context * backend_ctx,
     // Head size 256 decode stays on the generic decode program at every depth (supports_op admits it
     // on E17): coopmat is 16.7 vs 19.3 t/s for gemma-3-4b tg32 @ d4096, 17.6 vs 19.9 for Qwen3.5-4B.
     // GGML_OPENCL_FA_COOPMAT_DECODE_MIN_KV_256 sets a threshold instead.
-    // Head size 64 has no FA decode path to fall back to on E17, so coopmat takes all of its decode.
+    // Head size 64 has no FA decode path to fall back to on E17, so coopmat takes all of its decode,
+    // and neither do K/V head sizes that differ (576/512 MLA: Youtu-LLM-2B tg32 9.8 -> 39 t/s at depth 0).
     static const int64_t decode_min_kv = [] {
         const char * e = getenv("GGML_OPENCL_FA_COOPMAT_DECODE_MIN_KV");
         return e ? (int64_t) atoll(e) : (int64_t) 2048;
@@ -3755,7 +3756,7 @@ bool ggml_cl_fa_coopmat_can_use(const ggml_backend_opencl_context * backend_ctx,
         const char * e = getenv("GGML_OPENCL_FA_COOPMAT_DECODE_MIN_KV_256");
         return e ? (int64_t) atoll(e) : INT64_MAX;
     }();
-    if (!rows && k->type == GGML_TYPE_F16 && q->ne[1] == 1 && q->ne[0] != 64 && n_kv < (q->ne[0] == 256 ? decode_min_kv_256 : decode_min_kv)) {
+    if (!rows && k->type == GGML_TYPE_F16 && q->ne[1] == 1 && q->ne[0] != 64 && q->ne[0] == v->ne[0] && n_kv < (q->ne[0] == 256 ? decode_min_kv_256 : decode_min_kv)) {
         return false;
     }
     // K/V rows are read 2 bytes at a time (f16 values, or q8_0 / q4_0 blocks)
