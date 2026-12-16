@@ -817,7 +817,8 @@ struct ggml_opencl_fa_kernels {
     cl_kernel kernel_fa_v_transpose_q8_q8_0 = nullptr;
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     // coopmat FA, one set per K/V type (f16, q8_0, q4_0) and head size DK = DV = 64, 128, 256, 512
-    // (+ 80, 96, 112 for f16) (indices ggml_cl_fa_coopmat_kv_idx, ggml_cl_fa_coopmat_hd_idx)
+    // (+ 80, 96, 112 and DK/DV 96/64, 192/128, 320/256, 576/512 for f16) (indices ggml_cl_fa_coopmat_kv_idx,
+    // ggml_cl_fa_coopmat_hd_idx)
     struct fa_coopmat_kernels {
         cl_kernel plain   = nullptr;
         cl_kernel sb      = nullptr;     // small batch: P streamed into P.V
@@ -826,7 +827,8 @@ struct ggml_opencl_fa_kernels {
         cl_kernel reduce  = nullptr;     // combines the KV splits
         cl_kernel prefill = nullptr;     // DV = 256 prefill: O dims split over two waves (FA_DV_SPLIT)
         int       ndv     = 1;           // waves per 64 rows of plain / sb (DV = 512 splits O over them)
-    } fa_coopmat[3][7];
+        bool      shared_s = false;      // those waves form one work group and share S (FA_SHARED_S)
+    } fa_coopmat[3][11];
 #endif
 };
 
