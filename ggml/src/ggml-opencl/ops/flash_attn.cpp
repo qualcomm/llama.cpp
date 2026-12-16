@@ -3693,14 +3693,14 @@ static int ggml_cl_fa_coopmat_kv_idx(ggml_type t) {
 }
 
 // Fused coopmat flash attention (cl_qcom_kernel_cooperative_matrix, Adreno 850): DK = DV = 64, 128, 256, 512
-// (+ 80, 96, 112 and DK/DV 96/64, 192/128, 320/256, 576/512 f16), f32 Q, f16 / q8_0 / q4_0 K/V, f16 mask or none, sinks, ALiBi, logit softcap, KV length a
+// (+ 96, DK/DV 96/64, 192/128, 320/256, 576/512; 80 and 112 f16 only), f32 Q, f16 / q8_0 / q4_0 K/V, f16 mask or none, sinks, ALiBi, logit softcap, KV length a
 // multiple of 64. K/V row lists (ggml_flash_attn_ext_rows): f16 and head sizes 64, 128, 256 only.
 bool ggml_cl_fa_coopmat_can_use(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * op) {
     const ggml_tensor * rows = op->src[5];   // K/V row lists (ggml_flash_attn_ext_rows)
     const ggml_tensor * q    = op->src[0];
     const int hi = ggml_cl_fa_coopmat_hd_idx(q->ne[0], op->src[2]->ne[0]);
     const int ti = ggml_cl_fa_coopmat_kv_idx(op->src[1]->type);
-    if (hi < 0 || ti < 0 || (ti != 0 && hi > 3 && hi < 7) || (rows && (ti != 0 || hi > 2))) {
+    if (hi < 0 || ti < 0 || (ti != 0 && (hi == 4 || hi == 6)) || (rows && (ti != 0 || hi > 2))) {
         return false;
     }
     // kernels are built lazily (first buffer allocation), after supports_op is first asked:

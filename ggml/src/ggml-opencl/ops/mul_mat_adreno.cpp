@@ -144,7 +144,7 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
         }
     }
 
-    // flash_attn_coopmat (fused FA, DK = DV = 64, 128, 256, 512; f16, q8_0 or q4_0 K/V; 80, 96, 112 f16 on the 128
+    // flash_attn_coopmat (fused FA, DK = DV = 64, 128, 256, 512; f16, q8_0 or q4_0 K/V; 80, 96, 112 (80, 112 f16) on the 128
     // tile); GGML_OPENCL_FA_COOPMAT=0 skips it, GGML_OPENCL_FA_COOPMAT_HD=128,256 (say) builds only those head sizes.
     // The softmax is exp-bound, -cl-fast-relaxed-math is 1.6x at the same error.
     if (const char * e = getenv("GGML_OPENCL_FA_COOPMAT"); !(e && e[0] == '0')) {
@@ -169,8 +169,8 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
             if (ti == 0 && hd == 512) {
                 continue; // f16 DK 512 goes to the generic kernels
             }
-            if (ti != 0 && hi > 3 && hi < 7) {
-                continue; // 80, 96, 112: f16 K/V only
+            if (ti != 0 && (hi == 4 || hi == 6)) {
+                continue; // 80, 112: f16 K/V only (not a whole number of q8_0 / q4_0 blocks)
             }
             auto & fk = backend_ctx->fa.fa_coopmat[ti][hi];
             // 80, 96, 112 run on the 128 tile
