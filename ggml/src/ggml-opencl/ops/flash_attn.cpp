@@ -3700,7 +3700,7 @@ bool ggml_cl_fa_coopmat_can_use(const ggml_backend_opencl_context * backend_ctx,
     const ggml_tensor * q    = op->src[0];
     const int hi = ggml_cl_fa_coopmat_hd_idx(q->ne[0], op->src[2]->ne[0]);
     const int ti = ggml_cl_fa_coopmat_kv_idx(op->src[1]->type);
-    if (hi < 0 || ti < 0 || (hi > 3 && ti != 0) || (rows && (ti != 0 || hi > 2))) {
+    if (hi < 0 || ti < 0 || (ti != 0 && hi > 3 && hi < 7) || (rows && (ti != 0 || hi > 2))) {
         return false;
     }
     // kernels are built lazily (first buffer allocation), after supports_op is first asked:
