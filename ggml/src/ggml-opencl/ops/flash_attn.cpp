@@ -3815,7 +3815,14 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     if (n_waves < 48) {
         n_split = std::max(1, std::min(4, n_kv / 256));
     }
-    const int kv_per_split = ((n_kv / 64 + n_split - 1) / n_split) * 64;
+    int kv_per_split = ((n_kv / 64 + n_split - 1) / n_split) * 64;
+    // single-token decode with G <= 4 (GQA 1-4) on the vector kernel, split to about 512 waves:
+    // Phi-3.5-mini tg32 @ d4096 on the 850 13.0 -> 19.2 t/s, Llama-3.2-3B 23.7 -> 25.7
+    const bool use_vec = !rows && fk.vec && n_q == 1 && G <= 4;
+    if (use_vec) {
+        n_split = std::max(1, std::min(n_kv / 128, (512 + n_head_kv - 1) / n_head_kv));
+        kv_per_split = ((n_kv / 64 + n_split - 1) / n_split) * 64;
+    }
 
     auto * eq = (ggml_tensor_extra_cl *) q->extra;
     auto * ek = (ggml_tensor_extra_cl *) k->extra;
@@ -3874,7 +3881,9 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     ggml_cl_flash_attn_reconstruct_aos(backend_ctx, v, temp_v_aos, buf_v, offv, nbv1, nbv2, nb3_unused);
 
     cl_kernel kn;
-    if (rows) {
+    if (use_vec) {
+        kn = fk.vec;
+    } else if (rows) {
         kn = (F > 1 && fk.sb_rows) ? fk.sb_rows : fk.rows;
     } else {
         kn = (F > 1 && fk.sb) ? fk.sb : fk.plain;
@@ -3887,7 +3896,7 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     // GGML_OPENCL_FA_COOPMAT_256_SPLIT=0 keeps the plain build.
     static const bool split256 = !ggml_cl_env_flag_zero("GGML_OPENCL_FA_COOPMAT_256_SPLIT");
     int dv_waves = fk.ndv;
-    if (!rows && F == 1 && fk.prefill && split256) {
+    if (!rows && !use_vec && F == 1 && fk.prefill && split256) {
         kn = fk.prefill;
         dv_waves = 2;
     }
@@ -3921,7 +3930,7 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(int),      &n_head));
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(int),      &n_head_kv));
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(float),    &scale));
-    CL_CHECK(clSetKernelArg(kn, a++, sizeof(int),      &F));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(int),      use_vec ? &G : &F));
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(int),      &kv_per_split));
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_mem),   &er->data_device));
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_ulong), &offr));
@@ -3942,6 +3951,11 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
 
     size_t lws[3] = { (size_t) (fk.shared_s ? 64 * fk.ndv : 64), 1, 1 };
     size_t gws[3] = { (size_t) n_rowwg * 64 * dv_waves, (size_t) (F == 1 ? n_head : n_head_kv) * n_slices, (size_t) n_split };
+    if (use_vec) {
+        lws[0] = 64;
+        gws[0] = 64;
+        gws[1] = (size_t) n_head_kv;
+    }
     backend_ctx->enqueue_ndrange_kernel(kn, 3, gws, lws, dst);
 
     if (n_split > 1) {
