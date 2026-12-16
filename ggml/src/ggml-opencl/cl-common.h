@@ -1242,6 +1242,7 @@ struct ggml_backend_opencl_context {
     // prealloc buffers for src0 and src1
     ggml_cl_buffer prealloc_src0;
     ggml_cl_buffer prealloc_src1;
+    ggml_cl_buffer prealloc_src1_cont; // permuted f32 src1 of a quantized matmul
     ggml_cl_buffer prealloc_top_k;
 
     // Scratch for the decomposed prefill flash-attention path: transposed V, the

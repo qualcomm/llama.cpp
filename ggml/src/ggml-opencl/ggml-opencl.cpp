@@ -7055,7 +7055,8 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                 // whole process, so DECODE runs it on CPU too. On muse-glimmer-30B (GQA
                 // K/V = 2 x 128 = 256 rows) that cost 106 MiB of weights off the GPU and
                 // -9.5% tg. Keep the guard in one place.
-                return op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
+                // a permuted src1 is copied to a contiguous buffer
+                return op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) && ggml_is_contiguous_rows(op->src[1]);
             } else if (op->src[0]->type == GGML_TYPE_Q8_0) {
                 // ggml_cl_mul_mat_q8_0_f32_adreno now honors src1/dst view_offs (the
                 // activation sub-buffer starts at offset1 and the kernels take offsetd),
