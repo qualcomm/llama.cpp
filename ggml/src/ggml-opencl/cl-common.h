@@ -1730,6 +1730,7 @@ struct ggml_backend_opencl_context {
     bool adreno_850 = false;            // decode GEMV defaults measured on the Adreno 850
     ggml_cl_buffer prealloc_fa_cm_part_o;
     ggml_cl_buffer prealloc_fa_cm_part_ml;
+    ggml_cl_buffer prealloc_fa_cm_zero_mask;   // one zero mask row, read when the op has no mask
     // Same dp4a GEMM compiled at a NARROWER TILESIZE_N for the spec/MTP verify band.
     // TILESIZE_N is a compile-time constant that sets both the accumulator count
     // (float4 acc[TILESIZE_N/4]) and the LDS staging width, and the kernel pads
