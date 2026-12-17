@@ -135,6 +135,10 @@ kernel void kernel_gemm_moe_q4_k_q8_1_dp4a(
     const uint num_superblocks = ne00 / QK_K;
     const uint scales_per_row  = num_superblocks * K_SCALE_SIZE;
     const uint row_idx         = row + lid;
+    // rows past ne01 in the last tile load the last row and are not stored
+    const uint row_load = min(row_idx, ne01 - 1);
+    const uint lid_load = row_load - row;
+    const bool row_ok   = row_idx < ne01;
 
     const uint ne00_u  = ne00 >> 2;   // ne00 in uint (int8x4) units
     const uint ne00_b  = ne00 >> 5;   // blocks-of-32 per token
@@ -191,14 +195,14 @@ kernel void kernel_gemm_moe_q4_k_q8_1_dp4a(
     const uint q_expert = (expert_id * ne00 * ne01) >> 3;
     // 12 scale bytes per superblock, so every row's and every superblock's codes
     // start on a 4-byte boundary.
-    global const uint * sc_row  = (global const uint *)(src0_s + (expert_id * ne01 + row_idx) * scales_per_row);
+    global const uint * sc_row  = (global const uint *)(src0_s + (expert_id * ne01 + row_load) * scales_per_row);
 #ifdef MOE_RB2
     global const uint * sc_row2 = (global const uint *)(src0_s + (expert_id * ne01 + row_idx + 64) * scales_per_row);
 #endif
 
     for (uint sb = 0; sb < num_superblocks; ++sb) {
         // --- this superblock's d/dmin and 12 scale bytes for this WI's row(s) ---
-        const uint d_offset = row_idx + sb * ne01 + expert_id * num_superblocks * ne01;
+        const uint d_offset = row_load + sb * ne01 + expert_id * num_superblocks * ne01;
         const float d_val  = (float)src0_d[d_offset];
         const float dm_val = (float)src0_dm[d_offset];
         const uint3 sc3    = vload3(sb, sc_row);
@@ -222,10 +226,10 @@ kernel void kernel_gemm_moe_q4_k_q8_1_dp4a(
             const uint qoff1 = row + ((ne01 * (step + 16)) >> 3) + q_expert;
             uint qw[8];
             {
-                const uint r0 = read_imageui(src0_q, qoff0 + lid).x;
-                const uint r1 = read_imageui(src0_q, qoff0 + lid + ne01).x;
-                const uint r2 = read_imageui(src0_q, qoff1 + lid).x;
-                const uint r3 = read_imageui(src0_q, qoff1 + lid + ne01).x;
+                const uint r0 = read_imageui(src0_q, qoff0 + lid_load).x;
+                const uint r1 = read_imageui(src0_q, qoff0 + lid_load + ne01).x;
+                const uint r2 = read_imageui(src0_q, qoff1 + lid_load).x;
+                const uint r3 = read_imageui(src0_q, qoff1 + lid_load + ne01).x;
                 qw[0] = EXP4(r0);        qw[1] = EXP4(r0 >> 16);
                 qw[2] = EXP4(r1);        qw[3] = EXP4(r1 >> 16);
                 qw[4] = EXP4(r2);        qw[5] = EXP4(r2 >> 16);
@@ -238,10 +242,10 @@ kernel void kernel_gemm_moe_q4_k_q8_1_dp4a(
             const float minv2  = dm_val2 * mn2;
             uint qv[8];
             {
-                const uint t0 = read_imageui(src0_q, qoff0 + lid + 64).x;
-                const uint t1 = read_imageui(src0_q, qoff0 + lid + 64 + ne01).x;
-                const uint t2 = read_imageui(src0_q, qoff1 + lid + 64).x;
-                const uint t3 = read_imageui(src0_q, qoff1 + lid + 64 + ne01).x;
+                const uint t0 = read_imageui(src0_q, qoff0 + lid_load + 64).x;
+                const uint t1 = read_imageui(src0_q, qoff0 + lid_load + 64 + ne01).x;
+                const uint t2 = read_imageui(src0_q, qoff1 + lid_load + 64).x;
+                const uint t3 = read_imageui(src0_q, qoff1 + lid_load + 64 + ne01).x;
                 qv[0] = EXP4(t0);    qv[1] = EXP4(t0 >> 16);
                 qv[2] = EXP4(t1);    qv[3] = EXP4(t1 >> 16);
                 qv[4] = EXP4(t2);    qv[5] = EXP4(t2 >> 16);
@@ -292,10 +296,6 @@ kernel void kernel_gemm_moe_q4_k_q8_1_dp4a(
         }
     }
 
-    if (row_idx >= ne01) {
-        return;
-    }
-
     // --- scatter results to original output rows (reuse sh_src2 from the top) ---
     // The full tile keeps the 0xFFFFFFFF->slot0 fallback + t=0-written-last
     // ordering (padded slots alias slot 0; the last write wins). The ragged path
@@ -318,23 +318,23 @@ kernel void kernel_gemm_moe_q4_k_q8_1_dp4a(
     if (n_real == TILESIZE_N) {
         #pragma unroll
         for (int t = 1; t < TILESIZE_N; ++t) {
-            write_imagef(dst, out_idx[t] + m_offset, ACC(t));
+            if (row_ok) write_imagef(dst, out_idx[t] + m_offset, ACC(t));
 #ifdef MOE_RB2
-            write_imagef(dst, out_idx[t] + m_offset + 64, ACC2(t));
+            if (row_ok) write_imagef(dst, out_idx[t] + m_offset + 64, ACC2(t));
 #endif
         }
         barrier(CLK_GLOBAL_MEM_FENCE);
-        write_imagef(dst, out_idx[0] + m_offset, ACC(0));
+        if (row_ok) write_imagef(dst, out_idx[0] + m_offset, ACC(0));
 #ifdef MOE_RB2
-        write_imagef(dst, out_idx[0] + m_offset + 64, ACC2(0));
+        if (row_ok) write_imagef(dst, out_idx[0] + m_offset + 64, ACC2(0));
 #endif
     } else {
         #pragma unroll
         for (int t = 0; t < TILESIZE_N; ++t) {
             if (t < n_real) {
-                write_imagef(dst, out_idx[t] + m_offset, ACC(t));
+                if (row_ok) write_imagef(dst, out_idx[t] + m_offset, ACC(t));
 #ifdef MOE_RB2
-                write_imagef(dst, out_idx[t] + m_offset + 64, ACC2(t));
+                if (row_ok) write_imagef(dst, out_idx[t] + m_offset + 64, ACC2(t));
 #endif
             }
         }
