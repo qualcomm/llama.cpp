@@ -3000,7 +3000,9 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
 
                 } else { // for gemm
                     kernel = backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns;
-                    if (backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_bin) {
+                    // the prebuilt kernel mishandles a partial last row tile (ne01 % 64 != 0)
+                    const bool q4k_ila_bin = backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_bin != nullptr && (ne01 % 64) == 0;
+                    if (q4k_ila_bin) {
                         kernel = backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_bin;
                     }
 
@@ -3037,7 +3039,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                         : (backend_ctx->adreno_dp4a_moe()
                            // the register-A coopmat GEMM (Adreno 850) outranks dp4a: granite-3.0-3b-a800m Q4_K_M pp512 +17%
                            && !ggml_cl_moe_coopmat_rp_on(backend_ctx, backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_coopmat)
-                           && (backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_bin == nullptr || q4k_rb2_ok || q4k_dp4a_bin));
+                           && (!q4k_ila_bin || q4k_rb2_ok || q4k_dp4a_bin));
 
                     // GGML_OPENCL_MOE_DISPATCH_LOG=1 names the kernel that fired, once per
                     // distinct (rows, routings).
@@ -3050,7 +3052,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                             GGML_LOG_INFO("ggml_opencl: mul_mat_id q4_K gemm ne01=%d routings=%d -> %s\n",
                                           (int)ne01, (int)(ne20 * ne21),
                                           use_moe_dp4a ? (q4k_dp4a_bin ? "dp4a-bin" : q4k_rb2_ok ? "dp4a-rb2" : "dp4a")
-                                                       : (backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_bin ? "ila-bin" : "source-ns"));
+                                                       : (q4k_ila_bin ? "ila-bin" : "source-ns"));
                         }
                     }
 
@@ -3124,7 +3126,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                         CL_CHECK(status);
                         cl_image_format image_format_buf_src1 = {CL_RGBA, CL_FLOAT};
                         cl_image_desc image_desc_buf_src1 = {CL_MEM_OBJECT_IMAGE1D_BUFFER, static_cast<size_t>(ne00 * max_post_router_tile * n_tile_size / 4), 0,0,0,0,0,0,0, {buf_src1_reordered}};
-                        if (backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_bin) {
+                        if (q4k_ila_bin) {
                             // bin kernel uses slightly different image format
                             image_format_buf_src1 = {CL_R, CL_FLOAT};
                             image_desc_buf_src1.image_width = static_cast<size_t>(ne00 * max_post_router_tile * n_tile_size);
@@ -3241,7 +3243,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     // prebuilt bin kernels take the ragged args only from kernel-lib
                     // 0.0.7 on; probe the selected kernel's signature (source kernels
                     // always have them)
-                    if (!backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_bin || cl_kernel_has_arg(kernel, arg_idx + 1)) {
+                    if (!q4k_ila_bin || cl_kernel_has_arg(kernel, arg_idx + 1)) {
                         CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(cl_uint),   &backend_ctx->adreno_use_moe_ragged));
                         CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(cl_uint),   &backend_ctx->adreno_moe_ragged_skip_gran));
                     }
