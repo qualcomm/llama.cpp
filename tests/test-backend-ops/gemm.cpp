@@ -1283,9 +1283,13 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat_pos(GGML_TYPE_Q5_K, GGML_TYPE_F32, 1000, 13, 4608, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 6170, 13, 4608, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 1000, 21, 4608, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
-    // vocab-sized q6_K lm_head (ne01 >= 32768) at draft-verify widths: tiled GEMV (n=1), mc3 (n 2..4), mc8 (n 5..8)
+    // vocab-sized q6_K lm_head (ne01 >= 32768) at draft-verify widths: tiled GEMV (n=1), mc3 (n 2..4), int8 c8 (n 5..8)
     for (int n = 1; n <= 9; ++n) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 32768, n, 1536, {1, 1}, {1, 1}));
+    }
+    // the 31B head's K: several K slices per workgroup and split K
+    for (int n : {5, 8}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 32768, n, 5376, {1, 1}, {1, 1}));
     }
     // CUDA few-row MMQ for MUL_MAT_ID: strided experts, more than 32 experts
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32,  16, 4, true,  72, 13, 2048, 80));
