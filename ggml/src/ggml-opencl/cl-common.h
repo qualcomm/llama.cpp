@@ -1779,6 +1779,15 @@ struct ggml_backend_opencl_context {
     cl_mem    q40_cok8_da_img_buf = nullptr;
     int       q5k_cok8_nsg   = 6;
     bool      q5k_cok8_built = false;
+    // int8 GEMM for the tiled q4_K vocab head at verify widths
+    int       q4k_tiled_c8_nsg   = 4;
+    bool      q4k_tiled_c8_built = false;
+    cl_mem    coopk_c8_qa_image = nullptr;
+    cl_mem    coopk_c8_qa_buffer = nullptr;
+    size_t    coopk_c8_qa_image_bytes = 0;
+    cl_mem    coopk_c8_ds_image = nullptr;
+    cl_mem    coopk_c8_ds_buffer = nullptr;
+    size_t    coopk_c8_ds_image_bytes = 0;
     int       q6k_cok8_nsg   = 4;
     bool      q6k_cok8_built = false;
     int       q6k_fcok8_nsg   = 2;
@@ -1859,6 +1868,9 @@ struct ggml_backend_opencl_context {
             if (q4k_i8_da) { CL_CHECK(clReleaseMemObject(q4k_i8_da)); q4k_i8_da = nullptr; }
             if (q4k_i8_sa) { CL_CHECK(clReleaseMemObject(q4k_i8_sa)); q4k_i8_sa = nullptr; }
             q4k_i8_cap_k = 0;
+
+            if (coopk_c8_qa_image) { CL_CHECK(clReleaseMemObject(coopk_c8_qa_image)); coopk_c8_qa_image = nullptr; }
+            if (coopk_c8_ds_image) { CL_CHECK(clReleaseMemObject(coopk_c8_ds_image)); coopk_c8_ds_image = nullptr; }
 
             // Release the flash-decoding partials scratch.
             if (fa.fd_partial_pool) {

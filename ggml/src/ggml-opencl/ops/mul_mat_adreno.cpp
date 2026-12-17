@@ -8409,6 +8409,235 @@ static bool ggml_cl_cok_have_q5k_cok8(ggml_backend_opencl_context * backend_ctx)
     return backend_ctx->mul_mat.kernel_gemm_cok8_q5_k_q8_1_dp4a != nullptr;
 }
 
+static bool ggml_cl_coopk_c8_image(
+        ggml_backend_opencl_context * backend_ctx,
+        ggml_cl_buffer & buffer,
+        size_t bytes,
+        cl_mem & image,
+        cl_mem & image_buffer,
+        size_t & image_bytes
+) {
+    if (bytes / 16 > backend_ctx->image_max_buffer_size) {
+        return false;
+    }
+    if (image != nullptr && image_buffer == buffer.buffer && image_bytes >= bytes) {
+        return true;
+    }
+    if (image != nullptr) {
+        CL_CHECK(clReleaseMemObject(image));
+        image = nullptr;
+    }
+
+    image_buffer = nullptr;
+    image_bytes = 0;
+
+    cl_image_format format = {CL_RGBA, CL_UNSIGNED_INT32};
+    cl_image_desc desc = {};
+    desc.image_type = CL_MEM_OBJECT_IMAGE1D_BUFFER;
+    desc.image_width = bytes / 16;
+    desc.buffer = buffer.buffer;
+
+    cl_int err;
+    image = clCreateImage(backend_ctx->context, CL_MEM_READ_ONLY, &format, &desc, nullptr, &err);
+    if (err != CL_SUCCESS) {
+        image = nullptr;
+        return false;
+    }
+
+    image_buffer = buffer.buffer;
+    image_bytes = bytes;
+    return true;
+}
+
+static int ggml_cl_coopk_ksplit(const ggml_backend_opencl_context * backend_ctx, int base_wg, int n_blocks) {
+    const int cu = MAX(1, (int) backend_ctx->compute_units);
+    int ksplit = 1;
+    float best_eff = 0.0f;
+    for (int k = 1; k <= MIN(8, n_blocks); ++k) {
+        const int wg = base_wg * k;
+        const int waves = CEIL_DIV(wg, cu);
+        const float eff = (float) wg / (waves * cu);
+        if (eff > best_eff + 0.06f) {
+            best_eff = eff;
+            ksplit = k;
+        }
+    }
+    return ksplit;
+}
+
+// kernel_gemm_coopk_q4_k_q8_1_dp4a_tiled_c8 and its activation quant, built on first use.
+// GGML_OPENCL_COOPK_Q4_K_TILED=0 turns it off.
+static void ggml_cl_build_q4k_tiled_c8(ggml_backend_opencl_context * backend_ctx) {
+    if (const char * e = getenv("GGML_OPENCL_COOPK_Q4_K_TILED")) {
+        if (atoi(e) == 0) {
+            return;
+        }
+    }
+    cl_int err;
+    const std::string compile_opts = ggml_opencl_make_compile_opts(backend_ctx);
+#ifdef GGML_OPENCL_EMBED_KERNELS
+    const std::string kernel_src {
+        #include "gemm_coopk_q4_k_q8_1_dp4a_tiled_c8.cl.h"
+    };
+#else
+    const std::string kernel_src = read_file("gemm_coopk_q4_k_q8_1_dp4a_tiled_c8.cl");
+#endif
+    int nsg_eff = backend_ctx->q4k_tiled_c8_nsg;
+    cl_program prog = ggml_cl_build_cok_program(backend_ctx, kernel_src.c_str(), compile_opts,
+        backend_ctx->q4k_tiled_c8_nsg, &nsg_eff, "COOPK_NSG");
+    if (prog == nullptr) {
+        return;
+    }
+    cl_kernel gemm = clCreateKernel(prog, "kernel_gemm_coopk_q4_k_q8_1_dp4a_tiled_c8", &err);
+    if (err != CL_SUCCESS) {
+        gemm = nullptr;
+    }
+    cl_kernel quant = clCreateKernel(prog, "kernel_quant_a_q8_1_k4", &err);
+    if (err != CL_SUCCESS) {
+        quant = nullptr;
+    }
+    CL_CHECK(clReleaseProgram(prog));
+    if (gemm == nullptr || quant == nullptr || backend_ctx->get_kernel_workgroup_size(quant) < 64 ||
+        backend_ctx->get_kernel_workgroup_size(gemm) < (size_t) 64 * nsg_eff) {
+        if (gemm)  { CL_CHECK(clReleaseKernel(gemm)); }
+        if (quant) { CL_CHECK(clReleaseKernel(quant)); }
+        return;
+    }
+    backend_ctx->q4k_tiled_c8_nsg = nsg_eff;
+    backend_ctx->mul_mat.kernel_gemm_coopk_q4_k_q8_1_dp4a_tiled_c8 = gemm;
+    backend_ctx->mul_mat.kernel_quant_a_q8_1_k4_tiled_c8 = quant;
+    GGML_LOG_INFO("ggml_opencl: tiled q4_K c8 int8 GEMM loaded (COOPK_NSG=%d)\n", nsg_eff);
+}
+
+static bool ggml_cl_have_q4k_tiled_c8(ggml_backend_opencl_context * backend_ctx) {
+    if (!backend_ctx->q4k_tiled_c8_built) {
+        backend_ctx->q4k_tiled_c8_built = true;
+        if (backend_ctx->has_integer_dot_product) {
+            ggml_cl_build_q4k_tiled_c8(backend_ctx);
+        }
+    }
+    return backend_ctx->mul_mat.kernel_gemm_coopk_q4_k_q8_1_dp4a_tiled_c8 != nullptr;
+}
+
+// int8 c8 GEMM for a tiled (use_q4k_tiled / use_q6k_tiled) vocab weight at verify widths:
+// quantize the columns to q8_1, then the GEMM. ds_rows is the half8 rows per 32-K block.
+static bool ggml_cl_mul_mat_coopk_tiled_c8(ggml_backend_opencl_context * backend_ctx, cl_kernel gemm, cl_kernel quant,
+                                           size_t nsg, int ds_rows, const cl_mem (&w)[4], cl_uchar mask,
+                                           int min_n_default, const ggml_tensor * src0, const ggml_tensor * src1,
+                                           ggml_tensor * dst) {
+    if (gemm == nullptr || quant == nullptr) {
+        return false;
+    }
+
+    static const int min_n_env = [] {
+        const char * env = getenv("GGML_OPENCL_TILED_C8_MIN_N");
+        return env && *env ? atoi(env) : 0;
+    }();
+    static const int ksplit_env = [] {
+        const char * env = getenv("GGML_OPENCL_TILED_C8_KSPLIT");
+        return env && *env ? atoi(env) : 0;
+    }();
+
+    const int M = src0->ne[1];
+    const int K = src0->ne[0];
+    const int N = dst->ne[1];
+    const int min_n = min_n_env > 0 ? min_n_env : min_n_default;
+
+    if (N < min_n || N > 8 || M % 64 != 0 || K % 256 != 0 ||
+        (int64_t) M * K / 8 > INT_MAX || src1->ne[0] != K || src1->ne[1] != N ||
+        src0->ne[2] != 1 || src0->ne[3] != 1 || src0->view_src != nullptr ||
+        src1->ne[2] != 1 || src1->ne[3] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1 ||
+        !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+
+    cl_context context = backend_ctx->context;
+
+    ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *)src1->extra;
+    ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *)dst->extra;
+
+    cl_ulong offset1 = extra1->offset + src1->view_offs;
+    cl_ulong offsetd = extrad->offset + dst->view_offs;
+
+    const int kb = K / 32;
+    const size_t qa_bytes = (size_t)8 * K;
+    const size_t ds_bytes = (size_t)8 * ds_rows * kb * sizeof(cl_half);
+
+    backend_ctx->prealloc_moe_qa.allocate(context, qa_bytes);
+    backend_ctx->prealloc_moe_da.allocate(context, ds_bytes);
+
+    if (!ggml_cl_coopk_c8_image(backend_ctx, backend_ctx->prealloc_moe_qa, qa_bytes,
+                                backend_ctx->coopk_c8_qa_image, backend_ctx->coopk_c8_qa_buffer, backend_ctx->coopk_c8_qa_image_bytes) ||
+        !ggml_cl_coopk_c8_image(backend_ctx, backend_ctx->prealloc_moe_da, ds_bytes,
+                                backend_ctx->coopk_c8_ds_image, backend_ctx->coopk_c8_ds_buffer, backend_ctx->coopk_c8_ds_image_bytes)) {
+        return false;
+    }
+
+    const int n_blocks = N * kb;
+
+    CL_CHECK(clSetKernelArg(quant, 0, sizeof(cl_mem), &extra1->data_device));
+    CL_CHECK(clSetKernelArg(quant, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
+    CL_CHECK(clSetKernelArg(quant, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
+    CL_CHECK(clSetKernelArg(quant, 3, sizeof(cl_ulong), &offset1));
+    CL_CHECK(clSetKernelArg(quant, 4, sizeof(int), &n_blocks));
+    CL_CHECK(clSetKernelArg(quant, 5, sizeof(int), &kb));
+
+    size_t quant_local[] = {64};
+    size_t quant_global[] = {(size_t)8 * kb};
+    backend_ctx->enqueue_ndrange_kernel(quant, 1, quant_global, quant_local, dst);
+
+    int ksplit = ggml_cl_coopk_ksplit(backend_ctx, CEIL_DIV(M / 64, 4), kb);
+    if (ksplit_env > 0) {
+        ksplit = ksplit_env;
+    }
+    ksplit = std::min(ksplit, std::max(1, (K / 256) / (int)nsg));
+    if (backend_ctx->mul_mat.kernel_gemv_splitk_reduce_f32 == nullptr) {
+        ksplit = 1;
+    }
+
+    cl_mem out = extrad->data_device;
+    cl_ulong out_offset = offsetd;
+
+    if (ksplit > 1) {
+        backend_ctx->prealloc_splitk_partial.allocate(context, (size_t)ksplit * M * N * sizeof(float));
+        out = backend_ctx->prealloc_splitk_partial.buffer;
+        out_offset = 0;
+    }
+
+    CL_CHECK(clSetKernelArg(gemm,  0, sizeof(cl_mem), &w[0]));
+    CL_CHECK(clSetKernelArg(gemm,  1, sizeof(cl_mem), &w[1]));
+    CL_CHECK(clSetKernelArg(gemm,  2, sizeof(cl_mem), &w[2]));
+    CL_CHECK(clSetKernelArg(gemm,  3, sizeof(cl_mem), &w[3]));
+    CL_CHECK(clSetKernelArg(gemm,  4, sizeof(cl_mem), &backend_ctx->coopk_c8_qa_image));
+    CL_CHECK(clSetKernelArg(gemm,  5, sizeof(cl_mem), &backend_ctx->coopk_c8_ds_image));
+    CL_CHECK(clSetKernelArg(gemm,  6, sizeof(cl_mem), &out));
+    CL_CHECK(clSetKernelArg(gemm,  7, sizeof(cl_ulong), &out_offset));
+    CL_CHECK(clSetKernelArg(gemm,  8, sizeof(int), &M));
+    CL_CHECK(clSetKernelArg(gemm,  9, sizeof(int), &K));
+    CL_CHECK(clSetKernelArg(gemm, 10, sizeof(int), &N));
+    CL_CHECK(clSetKernelArg(gemm, 11, sizeof(cl_uchar), &mask));
+    CL_CHECK(clSetKernelArg(gemm, 12, sizeof(int), &ksplit));
+
+    // four 64-row tiles per workgroup
+    size_t local[] = {64, nsg, 1};
+    size_t global[] = {(size_t)CEIL_DIV(M / 64, 4) * 64, nsg * ksplit, 1};
+    backend_ctx->enqueue_ndrange_kernel(gemm, 3, global, local, dst);
+
+    if (ksplit > 1) {
+        const int rows = M * N;
+        cl_kernel reduce = backend_ctx->mul_mat.kernel_gemv_splitk_reduce_f32;
+        CL_CHECK(clSetKernelArg(reduce, 0, sizeof(cl_mem), &out));
+        CL_CHECK(clSetKernelArg(reduce, 1, sizeof(cl_mem), &extrad->data_device));
+        CL_CHECK(clSetKernelArg(reduce, 2, sizeof(cl_ulong), &offsetd));
+        CL_CHECK(clSetKernelArg(reduce, 3, sizeof(int), &rows));
+        CL_CHECK(clSetKernelArg(reduce, 4, sizeof(int), &ksplit));
+        size_t reduce_local[] = {64};
+        size_t reduce_global[] = {(size_t)CEIL_DIV(rows, 64) * 64};
+        backend_ctx->enqueue_ndrange_kernel(reduce, 1, reduce_global, reduce_local, dst);
+    }
+    return true;
+}
+
 static void ggml_cl_mul_mat_q4_k_f32_adreno_ila(ggml_backend_t backend, const ggml_tensor * src0,
                                                 const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_ASSERT(src0);
@@ -9201,6 +9430,13 @@ void ggml_cl_mul_mat_q4_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             }
         }
         ggml_cl_mul_mat_q4_k_f32_adreno_ila(backend, src0, src1, dst);
+        return;
+    }
+
+    if (ne1 >= 2 && !use_mc3 && use_q4k_tiled(backend_ctx, src0) && ggml_cl_have_q4k_tiled_c8(backend_ctx) &&
+        ggml_cl_mul_mat_coopk_tiled_c8(backend_ctx, backend_ctx->mul_mat.kernel_gemm_coopk_q4_k_q8_1_dp4a_tiled_c8,
+            backend_ctx->mul_mat.kernel_quant_a_q8_1_k4_tiled_c8, (size_t) backend_ctx->q4k_tiled_c8_nsg, 2,
+            { extra0_q4_k->q, extra0_q4_k->s, extra0_q4_k->d, extra0_q4_k->dm }, mask_d6, 2, src0, src1, dst)) {
         return;
     }
 

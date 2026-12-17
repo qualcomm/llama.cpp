@@ -336,6 +336,7 @@ set(GGML_OPENCL_KERNELS
     mul_mm_f16_f32_attn_coopmat
     flash_attn_coopmat
     gemm_cok8_q5_k_q8_1_dp4a
+    gemm_coopk_q4_k_q8_1_dp4a_tiled_c8
     gemm_cok8_q6_k_q8_1_dp4a
     gemm_cok8_q6_k_flat_q8_1_dp4a
     gemm_noshuffle_q5_k_q8_1_dp4a
