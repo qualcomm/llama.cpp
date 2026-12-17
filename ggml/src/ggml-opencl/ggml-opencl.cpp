@@ -2316,7 +2316,7 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
             return false;
         }
         // SWIGLU_OAI carries extra alpha/limit params -> not handled by the fused kernel
-        if (ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_OAI) {
+        if (ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_OAI || ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_CLAMP) {
             return false;
         }
         // the fused kernel reads the standard noshuffle image layout; the tiled
@@ -2440,7 +2440,7 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
         if (ggml_get_op_params_i32(glu, 1) /* swapped */) {
             return false;
         }
-        if (ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_OAI) {
+        if (ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_OAI || ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_CLAMP) {
             return false;
         }
         return true;
@@ -2495,7 +2495,7 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
             return false;
         }
         // SWIGLU_OAI carries alpha/limit params the fused epilogue does not apply
-        if (ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_OAI) {
+        if (ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_OAI || ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_CLAMP) {
             return false;
         }
         // the fused kernel reads the plain noshuffle layout, not the tiled one
@@ -2568,8 +2568,9 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
         const ggml_tensor *rms_norm = cgraph->nodes[node_idx];
         const ggml_tensor *mul      = cgraph->nodes[node_idx+1];
 
-        GGML_ASSERT(rms_norm->src[0]->type == GGML_TYPE_F32);
-        GGML_ASSERT(rms_norm->type == GGML_TYPE_F32);
+        if (rms_norm->src[0]->type != GGML_TYPE_F32 || rms_norm->type != GGML_TYPE_F32) {
+            return false;
+        }
 
         // rms_norm only supports f32
         if (mul->src[0]->type != GGML_TYPE_F32 ||
@@ -2617,8 +2618,9 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
         const ggml_tensor *w        = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
         const ggml_tensor *b        = add->src[0] == mul      ? add->src[1] : add->src[0];
 
-        GGML_ASSERT(rms_norm->src[0]->type == GGML_TYPE_F32);
-        GGML_ASSERT(rms_norm->type == GGML_TYPE_F32);
+        if (rms_norm->src[0]->type != GGML_TYPE_F32 || rms_norm->type != GGML_TYPE_F32) {
+            return false;
+        }
 
         if (w->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
             b->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32) {
@@ -2658,8 +2660,9 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
         const ggml_tensor *b        = add->src[0]  == mul      ? add->src[1]  : add->src[0];
         const ggml_tensor *s        = mul2->src[0] == add      ? mul2->src[1] : mul2->src[0];
 
-        GGML_ASSERT(rms_norm->src[0]->type == GGML_TYPE_F32);
-        GGML_ASSERT(rms_norm->type == GGML_TYPE_F32);
+        if (rms_norm->src[0]->type != GGML_TYPE_F32 || rms_norm->type != GGML_TYPE_F32) {
+            return false;
+        }
 
         if (w->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
             b->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 ||
@@ -2701,8 +2704,9 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
         const ggml_tensor *rope     = cgraph->nodes[node_idx+2];
         const ggml_tensor *w        = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
 
-        GGML_ASSERT(rms_norm->src[0]->type == GGML_TYPE_F32);
-        GGML_ASSERT(rms_norm->type == GGML_TYPE_F32);
+        if (rms_norm->src[0]->type != GGML_TYPE_F32 || rms_norm->type != GGML_TYPE_F32) {
+            return false;
+        }
 
         // f32 source only (rope reads/writes f32 here)
         if (w->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
@@ -6732,6 +6736,9 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
         case GGML_OP_GROUP_NORM:
             return ggml_is_contiguous(op->src[0]);
         case GGML_OP_MUL_MAT:
+            if (op->type != GGML_TYPE_F32) { // the kernels write an F32 result
+                return false;
+            }
             if (ggml_prec_get_src(op, 1) == GGML_PREC_BF16 || ggml_prec_get_src(op, 1) == GGML_PREC_F32) {
                 return false;
             }
@@ -7067,6 +7074,9 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             }
             return false;
         case GGML_OP_MUL_MAT_ID:
+            if (op->type != GGML_TYPE_F32) { // the kernels write an F32 result
+                return false;
+            }
             // f32 experts (#31783); f16/bf16 experts keep this backend's own route below
             if (op->src[0]->type == GGML_TYPE_F32) {
                 return op->src[1]->type == GGML_TYPE_F32 && op->src[2]->type == GGML_TYPE_I32 && op->type == GGML_TYPE_F32 &&
