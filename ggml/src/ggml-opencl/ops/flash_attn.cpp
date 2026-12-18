@@ -3273,6 +3273,19 @@ static void ggml_cl_adreno_xmem_attn_run(
 
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+// A region of buf as a sub-buffer. buf may itself be a sub-buffer, which cannot be divided again:
+// the region is then taken from its parent.
+static cl_mem ggml_cl_fa_sub_buffer(cl_mem buf, cl_buffer_region region, cl_int * err) {
+    cl_mem parent = NULL;
+    if (clGetMemObjectInfo(buf, CL_MEM_ASSOCIATED_MEMOBJECT, sizeof(parent), &parent, NULL) == CL_SUCCESS && parent != NULL) {
+        size_t off = 0;
+        CL_CHECK(clGetMemObjectInfo(buf, CL_MEM_OFFSET, sizeof(off), &off, NULL));
+        region.origin += off;
+        buf = parent;
+    }
+    return clCreateSubBuffer(buf, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &region, err);
+}
+
 static void ggml_cl_flash_attn_prefill_bin(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst) {
     const ggml_tensor * v = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
@@ -3392,22 +3405,22 @@ static void ggml_cl_flash_attn_prefill_bin(ggml_backend_t backend, const ggml_te
 
     region.origin = offset_q;
     region.size = ggml_nbytes(q);
-    mem_matrixQ = clCreateSubBuffer(extra_q->data_device, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
+    mem_matrixQ = ggml_cl_fa_sub_buffer(extra_q->data_device, region, &err);
     CL_CHECK(err);
 
     region.origin = offset_k;
     region.size = is_q8_0 ? (size_t) k_nb3 * (size_t) k->ne[3] : ggml_nbytes(k);
-    mem_matrixK = clCreateSubBuffer(k_data_device, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
+    mem_matrixK = ggml_cl_fa_sub_buffer(k_data_device, region, &err);
     CL_CHECK(err);
 
     region.origin = offset_v;
     region.size = is_q8_0 ? (size_t) v_nb3 * (size_t) v->ne[3] : ggml_nbytes(v);
-    mem_matrixV = clCreateSubBuffer(v_data_device, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
+    mem_matrixV = ggml_cl_fa_sub_buffer(v_data_device, region, &err);
     CL_CHECK(err);
 
     region.origin = offset_o;
     region.size = ggml_nbytes(dst);
-    mem_matrixO = clCreateSubBuffer(extra_o->data_device, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
+    mem_matrixO = ggml_cl_fa_sub_buffer(extra_o->data_device, region, &err);
     CL_CHECK(err);
 
     cl_image_format img_fmt_1d = { CL_RGBA, CL_FLOAT};
@@ -3446,7 +3459,7 @@ static void ggml_cl_flash_attn_prefill_bin(ggml_backend_t backend, const ggml_te
         // apply offset and create subBuffer for mask
         region.origin = offset_mask;
         region.size = ggml_nbytes(mask);
-        mem_matrixMask = clCreateSubBuffer(extra_mask->data_device, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
+        mem_matrixMask = ggml_cl_fa_sub_buffer(extra_mask->data_device, region, &err);
         CL_CHECK(err);
 
         {
@@ -3570,7 +3583,7 @@ static void ggml_cl_flash_attn_prefill_bin(ggml_backend_t backend, const ggml_te
     if (enable_sinks) {
         region.origin = offset_sinks;
         region.size = ggml_nbytes(sinks);
-        mem_sinksBuf = clCreateSubBuffer(extra_sinks->data_device, CL_MEM_READ_ONLY, CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
+        mem_sinksBuf = ggml_cl_fa_sub_buffer(extra_sinks->data_device, region, &err);
         CL_CHECK(err);
 
         cl_image_format img_fmt_sinks_1d = { CL_R, CL_FLOAT };
