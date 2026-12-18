@@ -411,7 +411,8 @@ llama_context::llama_context(
         if (!LLAMA_KV_ROWS_DISABLE) {
             // a unified cache attends to the cells of each sequence only
             // the k-pool (QSA) selection attends through row lists whenever the cache has a single stream
-            cparams.auto_fkvr = cparams.kv_unified || (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1);
+            cparams.auto_fkvr = (cparams.kv_unified && model.arch != LLM_ARCH_NEMOCHONK) ||
+                                (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1);
         } else {
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
             cparams.auto_fkvr = false;
@@ -793,6 +794,17 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
     if (cparams.auto_fkvr) {
         cparams.fused_kv_rows = cparams.flash_attn;
         resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
+        if (cparams.fused_kv_rows && cparams.kv_unified) {
+            for (const auto & node : get_gf_res_reserve()->get_fused_nodes()) {
+                if (node.op == LLM_FUSED_OP_FLASH_ATTN) {
+                    kv_rows_active = false;
+                    break;
+                }
+                if (node.op == LLM_FUSED_OP_FLASH_ATTN_KV_ROWS) {
+                    kv_rows_active = true;
+                }
+            }
+        }
         cparams.auto_fkvr = false;
     }
 
@@ -5041,6 +5053,10 @@ uint32_t llama_n_seq_max(const llama_context * ctx) {
 
 uint32_t llama_n_rs_seq(const llama_context * ctx) {
     return ctx->get_cparams().n_rs_seq;
+}
+
+bool llama_uses_kv_rows(const llama_context * ctx) {
+    return ctx->uses_kv_rows();
 }
 
 const llama_model * llama_get_model(const llama_context * ctx) {
