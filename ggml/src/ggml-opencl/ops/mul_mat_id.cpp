@@ -455,6 +455,21 @@ void ggml_cl_load_kernels_mul_mat_id(ggml_backend_opencl_context * backend_ctx) 
     }
 }
 
+// The router ids of a MoE GEMV as a sub-buffer. A sub-buffer origin must be aligned to
+// CL_DEVICE_MEM_BASE_ADDR_ALIGN; ids viewed at another offset are copied to an aligned buffer first.
+static cl_mem ggml_cl_moe_gemv_ids(ggml_backend_opencl_context * backend_ctx, cl_mem buf, cl_ulong offset, size_t size, cl_int * status) {
+    cl_buffer_region region;
+    region.origin = offset;
+    region.size   = size;
+    if (offset % backend_ctx->alignment != 0) {
+        backend_ctx->prealloc_router_ids.allocate(backend_ctx->context, size);
+        CL_CHECK(clEnqueueCopyBuffer(backend_ctx->queue, buf, backend_ctx->prealloc_router_ids.buffer, offset, 0, size, 0, NULL, NULL));
+        buf = backend_ctx->prealloc_router_ids.buffer;
+        region.origin = 0;
+    }
+    return clCreateSubBuffer(buf, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, status);
+}
+
 static void moe_router_reoerder(ggml_backend_t backend, const ggml_tensor * src, int ne20) {
     cl_int err;
     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
@@ -1285,9 +1300,8 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
 
                     // create a sub_buffer for src2
                     cl_buffer_region region;
-                    region.origin = offset2;
-                    region.size = (size_t)nb21 * (ne21 - 1) + ne20 * sizeof(int);
-                    buf_src2 = clCreateSubBuffer(extra2->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
+                    buf_src2 = ggml_cl_moe_gemv_ids(backend_ctx, extra2->data_device, offset2,
+                        (size_t)nb21 * (ne21 - 1) + ne20 * sizeof(int), &status);
                     CL_CHECK(status);
 
                     // set thread grid
@@ -1685,9 +1699,8 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
 
                     // create a sub_buffer for src2
                     cl_buffer_region region;
-                    region.origin = offset2;
-                    region.size = (size_t)nb21 * (ne21 - 1) + ne20 * sizeof(int);
-                    buf_src2 = clCreateSubBuffer(extra2->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
+                    buf_src2 = ggml_cl_moe_gemv_ids(backend_ctx, extra2->data_device, offset2,
+                        (size_t)nb21 * (ne21 - 1) + ne20 * sizeof(int), &status);
                     CL_CHECK(status);
 
                     // set thread grid
@@ -2000,9 +2013,8 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
 
                     // create a sub_buffer for src2
                     cl_buffer_region region;
-                    region.origin = offset2;
-                    region.size = (size_t)nb21 * (ne21 - 1) + ne20 * sizeof(int);
-                    buf_src2 = clCreateSubBuffer(extra2->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
+                    buf_src2 = ggml_cl_moe_gemv_ids(backend_ctx, extra2->data_device, offset2,
+                        (size_t)nb21 * (ne21 - 1) + ne20 * sizeof(int), &status);
                     CL_CHECK(status);
 
                     // set thread grid
@@ -2295,9 +2307,8 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
 
                     // create a sub_buffer for src2
                     cl_buffer_region region;
-                    region.origin = offset2;
-                    region.size = (size_t)nb21 * (ne21 - 1) + ne20 * sizeof(int);
-                    buf_src2 = clCreateSubBuffer(extra2->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
+                    buf_src2 = ggml_cl_moe_gemv_ids(backend_ctx, extra2->data_device, offset2,
+                        (size_t)nb21 * (ne21 - 1) + ne20 * sizeof(int), &status);
                     CL_CHECK(status);
 
                     // set thread grid
@@ -2950,9 +2961,8 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
 
                     // create a sub_buffer for src2
                     cl_buffer_region region;
-                    region.origin = offset2;
-                    region.size = (size_t)nb21 * (ne21 - 1) + ne20 * sizeof(int);
-                    buf_src2 = clCreateSubBuffer(extra2->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
+                    buf_src2 = ggml_cl_moe_gemv_ids(backend_ctx, extra2->data_device, offset2,
+                        (size_t)nb21 * (ne21 - 1) + ne20 * sizeof(int), &status);
                     CL_CHECK(status);
 
                     // set thread grid
@@ -3284,9 +3294,8 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
 
                     // create a sub_buffer for src2
                     cl_buffer_region region;
-                    region.origin = offset2;
-                    region.size = (size_t)nb21 * (ne21 - 1) + ne20 * sizeof(int);
-                    buf_src2 = clCreateSubBuffer(extra2->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
+                    buf_src2 = ggml_cl_moe_gemv_ids(backend_ctx, extra2->data_device, offset2,
+                        (size_t)nb21 * (ne21 - 1) + ne20 * sizeof(int), &status);
                     CL_CHECK(status);
 
                     // set thread grid
@@ -3581,9 +3590,8 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
 
                     // create a sub_buffer for src2
                     cl_buffer_region region;
-                    region.origin = offset2;
-                    region.size = (size_t)nb21 * (ne21 - 1) + ne20 * sizeof(int);
-                    buf_src2 = clCreateSubBuffer(extra2->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
+                    buf_src2 = ggml_cl_moe_gemv_ids(backend_ctx, extra2->data_device, offset2,
+                        (size_t)nb21 * (ne21 - 1) + ne20 * sizeof(int), &status);
                     CL_CHECK(status);
 
                     // set thread grid
@@ -3915,9 +3923,8 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
 
                     // create a sub_buffer for src2
                     cl_buffer_region region;
-                    region.origin = offset2;
-                    region.size = (size_t)nb21 * (ne21 - 1) + ne20 * sizeof(int);
-                    buf_src2 = clCreateSubBuffer(extra2->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
+                    buf_src2 = ggml_cl_moe_gemv_ids(backend_ctx, extra2->data_device, offset2,
+                        (size_t)nb21 * (ne21 - 1) + ne20 * sizeof(int), &status);
                     CL_CHECK(status);
 
                     // set thread grid
