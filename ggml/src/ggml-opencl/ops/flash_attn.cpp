@@ -3779,12 +3779,12 @@ bool ggml_cl_fa_coopmat_i8_enabled() {
     return on;
 }
 
-// Query and KV rows from which the int8 scores pay: 256 / 2048 at head 128, 64 / 256 at head 256 and 512
-// (128 KV rows per step at head 512). GGML_OPENCL_FA_COOPMAT_I8_MIN_KV sets the KV bound and drops the
-// query bound to 64.
-static bool ggml_cl_fa_coopmat_i8_rows(int dk, int n_q, int n_kv) {
+// Query and KV rows from which the int8 scores pay. Head 128: 2048 KV rows and 256 query rows, or more than
+// 128 query rows when gqa (query heads per KV head) is 2 or more. Head 256 and 512: 64 / 256 (128 KV rows
+// per step at head 512). GGML_OPENCL_FA_COOPMAT_I8_MIN_KV sets the KV bound and drops the query bound to 64.
+static bool ggml_cl_fa_coopmat_i8_rows(int dk, int gqa, int n_q, int n_kv) {
     static const int min_kv = [] { const char * e = getenv("GGML_OPENCL_FA_COOPMAT_I8_MIN_KV"); return e ? atoi(e) : -1; }();
-    return n_q >= (min_kv >= 0 || dk != 128 ? 64 : 256) &&
+    return n_q >= (min_kv >= 0 || dk != 128 ? 64 : gqa >= 2 ? 129 : 256) &&
            n_kv >= (min_kv >= 0 ? min_kv : dk == 128 ? 2048 : 256) && (dk != 512 || n_kv % 128 == 0);
 }
 
@@ -3809,7 +3809,7 @@ bool ggml_cl_fa_coopmat_can_use(const ggml_backend_opencl_context * backend_ctx,
         float softcap;
         memcpy(&softcap, (const float *) op->op_params + 2, sizeof(float));
         if (hi != 3 || !ggml_cl_fa_coopmat_i8_enabled() || softcap != 0.0f ||
-            !ggml_cl_fa_coopmat_i8_rows(512, (int) q->ne[1], (int) k->ne[1])) {
+            !ggml_cl_fa_coopmat_i8_rows(512, 1, (int) q->ne[1], (int) k->ne[1])) {
             return false;
         }
     }
@@ -3861,7 +3861,7 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     // DK 512 has no f16 build, only the int8 prefill one
     const auto & f0 = backend_ctx->fa.fa_coopmat[0][hd_idx];
     const bool f16_512 = q->ne[0] == 512 && dv == 512 && f0.i8 != nullptr && ((const float *) dst->op_params)[2] == 0.0f &&
-                         ggml_cl_fa_coopmat_i8_rows(512, (int) q->ne[1], (int) k->ne[1]);
+                         ggml_cl_fa_coopmat_i8_rows(512, 1, (int) q->ne[1], (int) k->ne[1]);
     const bool qdeq = qdeq_env && k->type != GGML_TYPE_F16 && q->ne[1] >= 64 &&
                       (q->ne[0] != 512 ? f0.plain != nullptr : f16_512) &&
                       backend_ctx->fa.fa_coopmat[ggml_cl_fa_coopmat_kv_idx(k->type)][hd_idx].deq != nullptr;
@@ -4010,7 +4010,7 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     const auto & f8 = backend_ctx->fa.fa_coopmat[0][hd_idx];
     const bool i8 = f8.i8 != nullptr && !use_vec && F == 1 && softcap == 0.0f &&
                     (k->type == GGML_TYPE_F16 || qdeq) && (dv != 256 || split256) &&
-                    ggml_cl_fa_coopmat_i8_rows((int) q->ne[0], n_q, n_kv);
+                    ggml_cl_fa_coopmat_i8_rows((int) q->ne[0], G, n_q, n_kv);
     GGML_ASSERT(i8 || kn != nullptr);
     if (i8) {
         const int dk = (int) q->ne[0];
