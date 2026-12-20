@@ -1307,6 +1307,12 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat_pos(GGML_TYPE_Q5_K, GGML_TYPE_F32, 1000, 13, 4608, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 6170, 13, 4608, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 1000, 21, 4608, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+    // single-token decode GEMVs with src0 in a weights buffer: odd and even row-pair workgroup counts, padded rows
+    for (ggml_type t : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
+        for (auto mk : std::vector<std::pair<int, int>>{{512, 2048}, {1024, 2560}, {1088, 2560}, {2560, 2560}, {2560, 9728}, {4096, 2560}}) {
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, mk.first, 1, mk.second, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+        }
+    }
     // CUDA few-row MMQ for MUL_MAT_ID: strided experts, more than 32 experts
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32,  16, 4, true,  72, 13, 2048, 80));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 8, false, 72, 16, 2048));
@@ -2003,6 +2009,13 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
 #endif
 
 void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+
+    // single-token decode GEMVs, Qwen3-4B shapes, src0 in a weights buffer
+    for (ggml_type t : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
+        for (auto mk : std::vector<std::pair<int, int>>{{1024, 2560}, {2560, 2560}, {2560, 9728}, {4096, 2560}, {9728, 2560}}) {
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, mk.first, 1, mk.second, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+        }
+    }
 
     // MoE expert projections at decode sizes, 256 experts, 8 used: gate/up [2048 -> 512] and down [512 -> 2048]
     for (int n : {1, 2, 4, 8}) {
