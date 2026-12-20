@@ -917,16 +917,17 @@ inline float fa_i8_ks(global const float * gp) {
     return fmax(m2.x, m2.y) / 127.0f;
 }
 
-// K8 = round(K / g / ks)
+// K8 = round(K / g / ks). Work items in KV row order, so K is read front to back.
 kernel void kernel_fa_i8_kpack(
         global const char * k, ulong offk, ulong nbk1, ulong nbk2,
         global const float * gain,
         global char * k8,
-        int n_kv
+        int n_kv, int n_head_kv
 ) {
     const int c  = get_global_id(0) % FA_I8_NC;
-    const int j  = get_global_id(0) / FA_I8_NC;
-    const int hk = get_global_id(1);
+    const int r  = get_global_id(0) / FA_I8_NC;
+    const int hk = r % n_head_kv;
+    const int j  = r / n_head_kv;
     if (j >= n_kv) {
         return;
     }
