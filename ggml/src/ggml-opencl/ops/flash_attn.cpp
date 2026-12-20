@@ -4351,7 +4351,8 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
         CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_mem),   &gn.buffer));
         CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_mem),   &k8.buffer));
         CL_CHECK(clSetKernelArg(kp, ai++, sizeof(int),      &n_kv));
-        run(kp, n_kv * nc, n_head_kv);
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(int),      &n_head_kv));
+        run(kp, (size_t) n_kv * n_head_kv * nc, 1);
         ai = 0;
         kp = f8.i8_pre[4];
         CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_mem),   &buf_q));
