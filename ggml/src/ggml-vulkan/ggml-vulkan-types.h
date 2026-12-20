@@ -907,6 +907,9 @@ struct vk_device_struct {
     uint32_t coopmat_fp8_m {};
     uint32_t coopmat_fp8_n {};
     uint32_t coopmat_fp8_k {};
+    // Adreno: int8/fp32 cooperative matrices only (no f16 x f16 -> f32)
+    bool coopmat_int_only {};
+    bool coopmat_f32_64x32x8 {};
 
     bool coopmat2;
     bool coopmat2_bf16_support {};

@@ -91,6 +91,16 @@ layout (constant_id = 0) const uint BLOCK_SIZE = 256;
 layout (constant_id = 1) const uint BM = 128;
 layout (constant_id = 2) const uint BN = 128;
 // layout (constant_id = 3) const uint BK = 32;
+#ifdef CM1_ADRENO
+// Adreno: fixed shape (64 x 32 x 32 int8 matrices, 64-wide subgroup, 64 x 32 warp tile); spec-constant shapes miscompile
+const uint WM = 64;
+const uint WN = 32;
+const uint TM = 64;
+const uint TN = 32;
+const uint TK = 32;
+const uint WARP = 64;
+const bool USE_MAGIC_BIAS = true;
+#else
 layout (constant_id = 4) const uint WM = 64;
 layout (constant_id = 5) const uint WN = 32;
 layout (constant_id = 7) const uint TM = 16;
@@ -99,6 +109,7 @@ layout (constant_id = 9) const uint TK = 16;
 layout (constant_id = 10) const uint WARP = 32;
 layout (constant_id = 11) const uint DEVICE_ARCH = 0; // vk_device_architecture (ggml-vulkan.cpp)
 layout (constant_id = 12) const bool USE_MAGIC_BIAS = true;
+#endif
 #define VK_ARCH_AMD_RDNA4 5u
 
 #define BK 32
@@ -107,11 +118,82 @@ layout (constant_id = 12) const bool USE_MAGIC_BIAS = true;
 #else
 #define BK_STEP 4
 #endif
+#ifdef CM1_ADRENO
+// Adreno: one k step per load is fastest (fewer registers, less shared memory)
+#undef BK_STEP
+#define BK_STEP 1
+#endif
 
 const uint QPITCH = BK_STEP * (BK / 4) + 4;
 
 #include "mul_weight_scale.glsl"
 
+#ifdef CM1_ADRENO
+// Adreno: one tightly packed tile per k step. Index in 32-bit words of word w of row/column i of k step ks.
+#define A_QS_IDX(i, ks, w) (((ks) * BM + (i)) * (BK / 4) + (w))
+#define B_QS_IDX(i, ks, w) (((ks) * BN + (i)) * (BK / 4) + (w))
+const uint QS_STRIDE = BK / 4;
+
+#ifdef CM1_ADRENO_X2
+// X2-90 misreads int8 matrices loaded from uint32/uvec4 arrays: the tiles use the real i8vec4,
+// which AVOID_8BIT_VECTORS remaps
+#ifdef i8vec4
+#define CM1_I8VEC4_REMAPPED
+#undef i8vec4
+#endif
+i8vec4 cm1_qs_word(const uint32_t w) {
+    return i8vec4(int8_t(bitfieldExtract(int(w), 0, 8)), int8_t(bitfieldExtract(int(w), 8, 8)),
+                  int8_t(bitfieldExtract(int(w), 16, 8)), int8_t(bitfieldExtract(int(w), 24, 8)));
+}
+shared i8vec4 buf_a_qs[KSCALES * BM * BK_STEP * (BK / 4)];
+shared i8vec4 buf_b_qs[BN * BK_STEP * (BK / 4)];
+#ifdef CM1_I8VEC4_REMAPPED
+#define i8vec4 ivec4
+#endif
+#define B_QS_LD_DIV 1
+#define STORE_B_QS(i, ks, j, v) { const uint o_ = B_QS_IDX(i, ks, 0) + 4 * (j); const uvec4 v_ = (v); \
+    buf_b_qs[o_] = cm1_qs_word(v_.x); buf_b_qs[o_ + 1] = cm1_qs_word(v_.y); \
+    buf_b_qs[o_ + 2] = cm1_qs_word(v_.z); buf_b_qs[o_ + 3] = cm1_qs_word(v_.w); }
+#else
+#define cm1_qs_word(w) (w)
+shared uint32_t buf_a_qs[KSCALES * BM * BK_STEP * (BK / 4)];
+shared uvec4 buf_b_qs[BN * BK_STEP * (BK / 4) / 4];
+#define B_QS_LD_DIV 4
+#define STORE_B_QS(i, ks, j, v) buf_b_qs[B_QS_IDX(i, ks, 0) / 4 + (j)] = (v)
+#endif
+
+#if KSCALES == 2
+// two scales per 32-value block: A is stored twice, each copy with one 16-value half zeroed
+#define A_QS_IDX_HALF(i, ks, w, h) A_QS_IDX(i, 2 * (ks) + (h), w)
+#define STORE_A_QS(i, ks, w, v) { const uint w_ = (w); const uint32_t v_ = (v); \
+    buf_a_qs[A_QS_IDX_HALF(i, ks, w_, 0)] = cm1_qs_word(w_ < 4 ? v_ : 0u); \
+    buf_a_qs[A_QS_IDX_HALF(i, ks, w_, 1)] = cm1_qs_word(w_ < 4 ? 0u : v_); }
+#else
+#define STORE_A_QS(i, ks, w, v) buf_a_qs[A_QS_IDX(i, ks, w)] = cm1_qs_word(v)
+#endif
+
+#if defined(DATA_A_Q4_1) || defined(DATA_A_Q5_1) || defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
+#define CM1_HAS_DM
+// d and m in separate arrays, so that each can be loaded as a matrix; m as a BM x 8 matrix (k step in the
+// column, columns from BK_STEP on stay zero)
+shared float buf_a_d[BM * BK_STEP];
+shared float buf_a_m[BM * 8];
+#define STORE_A_DM(ks, i, v) { const vec2 dm_ = (v); buf_a_d[(ks) * BM + (i)] = dm_.x; buf_a_m[(i) * 8 + (ks)] = dm_.y; }
+// the b sums as an 8 x BN matrix stored column by column; rows from BK_STEP on stay zero
+shared float buf_b_s[BN * 8];
+#define STORE_B_S(ks, i, v) buf_b_s[(i) * 8 + (ks)] = (v)
+#else
+shared float buf_a_d[BM * BK_STEP * KSCALES];
+#endif
+shared float buf_b_d[BN * BK_STEP];
+
+// accumulator start value (Adreno cannot place a constant-initialized matrix)
+shared float cm1_zeros[TN];
+#ifdef CM1_ADRENO_X2
+// one warp's result tile (X2-90 crashes on element reads of float matrices)
+shared float cm1_out[TM * TN];
+#endif
+#else
 shared uint32_t buf_a_qs[BM * QPITCH];
 #if defined(DATA_A_Q4_1) || defined(DATA_A_Q5_1) || defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
 shared vec2 buf_a_dm[BM * BK_STEP];   // .x = d, .y = m
@@ -127,6 +209,12 @@ shared float buf_b_d[BN * BK_STEP];
 shared float buf_b_s[BN * BK_STEP];
 #endif
 
+#define STORE_A_QS(i, ks, w, v) buf_a_qs[i * QPITCH + ks * (BK / 4) + w] = v
+#define STORE_A_DM(ks, i, v) buf_a_dm[ks * BM + i] = v
+#define STORE_B_QS(i, ks, j, v) buf_b_qs[(i * QPITCH + ks * (BK / 4)) / 4 + j] = v
+#define STORE_B_S(ks, i, v) buf_b_s[ks * BN + i] = v
+#endif
+
 #if defined(DATA_A_IQ4_NL) || defined(DATA_A_IQ4_XS) || defined(DATA_A_MXFP4) || defined(DATA_A_NVFP4)
 shared int8_t cm1_kvalues[16];
 #endif
@@ -136,17 +224,28 @@ shared int8_t cm1_kvalues[16];
 #else
 #define LOAD_VEC_A (4 * QUANT_R)
 #endif
+#if defined(CM1_ADRENO) && defined(DATA_A_Q8_0)
+// Adreno: q8_0 also loads eight values per thread
+#undef LOAD_VEC_A
+#define LOAD_VEC_A 8
+#endif
 #define LOAD_VEC_B 16
 
 const uint CM_ELEMS = (TM * TN) / WARP;
 #define ACC_BIAS_BITS 0x4B400000
 #define ACC_BIAS_F    12582912.0f
 
+#ifdef CM1_ADRENO
+// Accumulator layout on Adreno: each lane holds one row, element e is column e.
+uint cm_elem_row(uint e) { return gl_SubgroupInvocationID; }
+uint cm_elem_col(uint e) { return e; }
+#else
 // Accumulator row for element e: RDNA4 blocked, RDNA3/3.5 interleaved.
 uint cm_elem_row(uint e) {
     const uint row_half = gl_SubgroupInvocationID / TN;
     return (DEVICE_ARCH == VK_ARCH_AMD_RDNA4) ? (e + row_half * CM_ELEMS) : (row_half + 2u * e);
 }
+#endif
 
 // min_term = asymmetric-quant min*b_sum correction; pass -0.0 for symmetric types so prev + min_term folds away.
 ACC_TYPE cm1_accumulate(ACC_TYPE prev, int acc_e, float scale_a, float nbias_a, float scale_b, float min_term) {
@@ -272,6 +371,19 @@ void main() {
     [[unroll]] for (uint i = 0; i < cms_per_row * cms_per_col * CM_ELEMS; i++) {
         sums[i] = ACC_TYPE(0.0);
     }
+#ifdef CM1_ADRENO
+    if (gl_LocalInvocationIndex < TN) {
+        cm1_zeros[gl_LocalInvocationIndex] = 0.0;
+    }
+#ifdef CM1_HAS_DM
+    for (uint i = gl_LocalInvocationIndex; i < BM * 8; i += BLOCK_SIZE) {
+        buf_a_m[i] = 0.0;
+    }
+    for (uint i = gl_LocalInvocationIndex; i < BN * 8; i += BLOCK_SIZE) {
+        buf_b_s[i] = 0.0;
+    }
+#endif
+#endif
 
     // Double-buffering: prefetch registers
     const uint A_LOADS = (BM + loadstride_a - 1) / loadstride_a;
@@ -294,7 +406,17 @@ void main() {
 
     barrier();
 
+#ifdef CM1_ADRENO
+    // do-while with a loaded start value: Adreno cannot place a matrix that may skip the loop or starts as a constant
+    coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> sums_cm[cms_per_row * cms_per_col];
+    [[unroll]] for (uint i = 0; i < cms_per_row * cms_per_col; i++) {
+        coopMatLoad(sums_cm[i], cm1_zeros, 0, 0, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    uint block = start_k;
+    do {
+#else
     for (uint block = start_k; block < end_k; block += BK * BK_STEP) {
+#endif
         STORE_BLOCK_TO_LDS(block)
 
         barrier();
@@ -311,6 +433,29 @@ void main() {
         [[unroll]] for (uint ks = 0; ks < BK_STEP; ks++) {
             const uint K_SUB = BK / TK;
 
+#ifdef CM1_ADRENO
+            // one int8 matrix per 32-value block (two masked copies of A for two scales per block); the
+            // scales are applied with stride-0 matrix loads
+            [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
+                [[unroll]] for (uint h = 0; h < KSCALES; h++) {
+                    coopmat<int8_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> cache_a;
+                    coopMatLoad(cache_a, buf_a_qs, A_QS_IDX(a_row0 + r * TM, KSCALES * ks + h, 0), QS_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                    coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> s_a;
+                    coopMatLoad(s_a, buf_a_d, (ks * KSCALES + h) * BM + a_row0 + r * TM, 0, gl_CooperativeMatrixLayoutColumnMajor);
+                    [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
+                        coopmat<int8_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> cache_b;
+                        coopMatLoad(cache_b, buf_b_qs, B_QS_IDX(b_col0 + c * TN, ks, 0) / B_QS_LD_DIV, QS_STRIDE / B_QS_LD_DIV, gl_CooperativeMatrixLayoutColumnMajor);
+                        coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> acc =
+                            coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0);
+                        acc = coopMatMulAdd(cache_a, cache_b, acc);
+                        coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> s_b;
+                        coopMatLoad(s_b, buf_b_d, ks * BN + b_col0 + c * TN, 0, gl_CooperativeMatrixLayoutRowMajor);
+                        const uint t = r * cms_per_col + c;
+                        sums_cm[t] = sums_cm[t] + coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(acc) * s_a * s_b;
+                    }
+                }
+            }
+#else
 #if KSCALES == 2
             [[unroll]] for (uint h = 0; h < K_SUB; h++) {
                 [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
@@ -448,11 +593,36 @@ void main() {
                 }
             }
 #endif // KSCALES
+#endif // CM1_ADRENO
         }
+#ifdef CM1_HAS_DM
+        // min term of all k steps at once: (BM x 8 m values) x (8 x BN b sums)
+        [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
+            coopmat<float, gl_ScopeSubgroup, TM, 8, gl_MatrixUseA> mat_m;
+            coopMatLoad(mat_m, buf_a_m, (a_row0 + r * TM) * 8, 8, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
+                coopmat<float, gl_ScopeSubgroup, 8, TN, gl_MatrixUseB> mat_s;
+                coopMatLoad(mat_s, buf_b_s, (b_col0 + c * TN) * 8, 8, gl_CooperativeMatrixLayoutColumnMajor);
+                sums_cm[r * cms_per_col + c] = coopMatMulAdd(mat_m, mat_s, sums_cm[r * cms_per_col + c]);
+            }
+        }
+#endif
         }
 
         barrier();
+#ifdef CM1_ADRENO
+        block += BK * BK_STEP;
+    } while (block < end_k);
+#ifndef CM1_ADRENO_X2
+    [[unroll]] for (uint t = 0; t < cms_per_row * cms_per_col; t++) {
+        [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
+            sums[t * CM_ELEMS + e] = ACC_TYPE(sums_cm[t][e]);
+        }
     }
+#endif
+#else
+    }
+#endif
 
 #undef PREFETCH_BLOCK
 #undef STORE_BLOCK_TO_LDS
@@ -461,6 +631,53 @@ void main() {
     const uint dr = ir * BM + a_row0;
     const uint dc = ic * BN + b_col0;
 
+#ifdef CM1_ADRENO
+#ifdef MUL_MAT_ID
+#define CM1_STORE_ELEM(r, c, e, v) { \
+        const uint col_i = dc + (c) * TN + cm_elem_col(e); \
+        const uint row_g = dr + (r) * TM + cm_elem_row(e); \
+        if (col_i < _ne1 && row_g < p.M) { \
+            const u16vec2 row_idx = row_ids[col_i - ic * BN]; \
+            data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + row_g] = FLOAT_TO_D(apply_weight_scale(v, row_g, expert_idx)); \
+        } }
+#else
+    const uint offsets = batch_idx * p.batch_stride_d + ik * p.batch_stride_d * p.num_batches;
+#define CM1_STORE_ELEM(r, c, e, v) { \
+        const uint row_g = dr + (r) * TM + cm_elem_row(e); \
+        const uint col_g = dc + (c) * TN + cm_elem_col(e); \
+        if (row_g < p.M && col_g < p.N) { \
+            data_d[offsets + col_g * p.stride_d + row_g] = FLOAT_TO_D(apply_weight_scale(v, row_g, 0)); \
+        } }
+#endif // MUL_MAT_ID
+    [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
+        [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
+#ifdef CM1_ADRENO_X2
+            // X2-90: the result goes out through shared memory, one warp at a time (constant trip count:
+            // the compiler cannot carry the matrices through a loop whose trip count is a specialization constant)
+            [[unroll]] for (uint w = 0; w < 8; w++) {
+                if (w >= BLOCK_SIZE / WARP) {
+                    break;
+                }
+                barrier();
+                if (warp_i == w) {
+                    coopMatStore(sums_cm[r * cms_per_col + c], cm1_out, 0, TN, gl_CooperativeMatrixLayoutRowMajor);
+                }
+                barrier();
+                if (warp_i == w) {
+                    [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
+                        CM1_STORE_ELEM(r, c, e, cm1_out[cm_elem_row(e) * TN + cm_elem_col(e)]);
+                    }
+                }
+            }
+#else
+            [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
+                CM1_STORE_ELEM(r, c, e, sums[(r * cms_per_col + c) * CM_ELEMS + e]);
+            }
+#endif
+        }
+    }
+#undef CM1_STORE_ELEM
+#else
 #ifdef MUL_MAT_ID
     [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
         [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
@@ -494,4 +711,5 @@ void main() {
         }
     }
 #endif // MUL_MAT_ID
+#endif // CM1_ADRENO
 }
