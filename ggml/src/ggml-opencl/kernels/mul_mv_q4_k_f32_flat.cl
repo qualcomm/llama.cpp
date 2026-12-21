@@ -167,7 +167,7 @@ kernel void kernel_mul_mv_q4_K_f32_flat(
         global half   * d  = blk_d + ib;
         global half   * dm = blk_dm + ib;
 
-        for (int row = 0; row < N_DST; row++) {
+        for (int row = 0; row < N_DST && first_row + row < ne01; row++) {
             uint3  sv = vload3(0, scu);
             ushort s0 = (ushort)((sv.x >> shsel) & 0xFFFFu);   // was sc[0]
             ushort s2 = (ushort)((sv.y >> shsel) & 0xFFFFu);   // was sc[2]
