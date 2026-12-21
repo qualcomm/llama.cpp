@@ -738,6 +738,12 @@ static bool ggml_cl_moe_coopmat_rp_on(const ggml_backend_opencl_context * backen
            backend_ctx->mul_mat.moe_coopmat_rp.count(kernel) != 0;
 }
 
+// Whether a coopmat MoE GEMM that outranks the dp4a one serves the type: its v2 build or its register-A build.
+static bool ggml_cl_moe_coopmat_fast(const ggml_backend_opencl_context * backend_ctx, cl_kernel kernel) {
+    return ggml_cl_moe_coopmat_rp_on(backend_ctx, kernel) ||
+           (kernel != nullptr && backend_ctx->mul_mat.moe_coopmat_v2.count(kernel) != 0);
+}
+
 // Run a cl_qcom_kernel_cooperative_matrix MoE GEMM: f16 reorder of the activations, then the GEMM.
 // The weight buffers come first in the kernel args, in the order of the ns kernel of the same type.
 static void ggml_cl_moe_gemm_coopmat(
@@ -1464,8 +1470,8 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     const bool use_moe_dp4a = q4_0_moe_dp4a_env
                         ? (atoi(q4_0_moe_dp4a_env) != 0)
                         : (backend_ctx->adreno_dp4a_moe()
-                           // the register-A coopmat GEMM (Adreno 850) outranks dp4a: granite-3.0-3b-a800m Q4_0 pp512 +21%
-                           && !ggml_cl_moe_coopmat_rp_on(backend_ctx, backend_ctx->mul_mat_id.kernel_gemm_moe_q4_0_f32_ns_coopmat)
+                           // the v2 or register-A coopmat GEMM (Adreno 850) outranks dp4a: granite-3.0-3b-a800m Q4_0 pp512 +21%
+                           && !ggml_cl_moe_coopmat_fast(backend_ctx, backend_ctx->mul_mat_id.kernel_gemm_moe_q4_0_f32_ns_coopmat)
                            && (dp4a_bin_available || !bin_available || moe_routings < moe_bin_min));
                     const bool use_bin_kernel = bin_available && !use_moe_dp4a;
 
@@ -2173,7 +2179,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                         static const char * q5mdp4a_env = getenv("GGML_OPENCL_Q5_MOE_DP4A");
                         const bool q5mdp4a_on = q5mdp4a_env ? (atoi(q5mdp4a_env) != 0)
                                                             : (backend_ctx->adreno_dp4a_moe()
-                                                               && !ggml_cl_moe_coopmat_rp_on(backend_ctx, backend_ctx->mul_mat_id.kernel_gemm_moe_q5_0_f32_ns_coopmat));
+                                                               && !ggml_cl_moe_coopmat_fast(backend_ctx, backend_ctx->mul_mat_id.kernel_gemm_moe_q5_0_f32_ns_coopmat));
                         const bool use_q5_moe_dp4a = q5mdp4a_on
                             && backend_ctx->mul_mat_id.kernel_gemm_moe_q8_1_dp4a_q50 != nullptr
                             && extra0_q5_0->scale != nullptr;
@@ -3123,8 +3129,8 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     const bool          use_moe_dp4a = q4k_moe_dp4a_env
                         ? (atoi(q4k_moe_dp4a_env) != 0)
                         : (backend_ctx->adreno_dp4a_moe()
-                           // the register-A coopmat GEMM (Adreno 850) outranks dp4a: granite-3.0-3b-a800m Q4_K_M pp512 +17%
-                           && !ggml_cl_moe_coopmat_rp_on(backend_ctx, backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_coopmat)
+                           // the v2 or register-A coopmat GEMM (Adreno 850) outranks dp4a: granite-3.0-3b-a800m Q4_K_M pp512 +17%
+                           && !ggml_cl_moe_coopmat_fast(backend_ctx, backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_coopmat)
                            && (!q4k_ila_bin || q4k_rb2_ok || q4k_dp4a_bin));
 
                     // GGML_OPENCL_MOE_DISPATCH_LOG=1 names the kernel that fired, once per
@@ -3456,7 +3462,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                         static const char * q5kmdp4a_env = getenv("GGML_OPENCL_Q5K_MOE_DP4A");
                         const bool q5kmdp4a_on = q5kmdp4a_env ? (atoi(q5kmdp4a_env) != 0)
                                                               : (backend_ctx->adreno_dp4a_moe()
-                                                                 && !ggml_cl_moe_coopmat_rp_on(backend_ctx, backend_ctx->mul_mat_id.kernel_gemm_moe_q5_k_f32_ns_coopmat));
+                                                                 && !ggml_cl_moe_coopmat_fast(backend_ctx, backend_ctx->mul_mat_id.kernel_gemm_moe_q5_k_f32_ns_coopmat));
                         const bool use_q5k_moe_dp4a = q5kmdp4a_on
                             && backend_ctx->mul_mat_id.kernel_gemm_moe_q8_1_dp4a_q5k != nullptr
                             && extra0_q5_K->scale != nullptr;
@@ -3747,8 +3753,8 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     const bool          use_q6k_dp4a = (q6k_moe_dp4a_env
                         ? (atoi(q6k_moe_dp4a_env) != 0)
                         : (backend_ctx->adreno_dp4a_moe() &&
-                           // as for q4_K: the register-A coopmat GEMM outranks dp4a
-                           !ggml_cl_moe_coopmat_rp_on(backend_ctx, backend_ctx->mul_mat_id.kernel_gemm_moe_q6_k_f32_ns_coopmat)))
+                           // as for q4_K: the v2 or register-A coopmat GEMM outranks dp4a
+                           !ggml_cl_moe_coopmat_fast(backend_ctx, backend_ctx->mul_mat_id.kernel_gemm_moe_q6_k_f32_ns_coopmat)))
                         // bin kernel takes precedence (from upstream), unless the prebuilt
                         // q6_K dp4a GEMM is selected
                         && (backend_ctx->mul_mat_id.kernel_gemm_moe_q6_k_f32_ns_bin == nullptr || q6k_dp4a_bin);

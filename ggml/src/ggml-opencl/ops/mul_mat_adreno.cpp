@@ -324,6 +324,7 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
             cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), opts, false);
             if (prog) {
                 CL_CHECK((*e.k = clCreateKernel(prog, e.name, &err), err));
+                backend_ctx->mul_mat.moe_coopmat_v2[*e.k] = true;
                 CL_CHECK(clReleaseProgram(prog));
                 GGML_LOG_CONT(".");
             }

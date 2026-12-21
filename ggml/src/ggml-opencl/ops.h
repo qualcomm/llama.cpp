@@ -1013,6 +1013,8 @@ struct ggml_opencl_mul_mat_kernels {
     cl_kernel kernel_gemv_moe_mxfp4_f32_ns_glu;
     cl_kernel kernel_gemv_moe_mxfp4_f32_ns_glu_wimg = nullptr;
     std::unordered_map<cl_kernel, cl_kernel> moe_coopmat_rp;
+    // MoE coopmat GEMMs that are v2 builds (gemm_moe_f32_ns_coopmat2.cl)
+    std::unordered_map<cl_kernel, bool> moe_coopmat_v2;
     cl_kernel kernel_gemm_moe_mxfp4_f32_ns_coopmat_rp = nullptr;
     cl_kernel kernel_gemv_f16_f32_mcr = nullptr;
     cl_kernel kernel_mul_mm_f16_f32_l4_lm_splitk_reduce = nullptr;
