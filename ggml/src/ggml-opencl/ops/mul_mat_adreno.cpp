@@ -8671,6 +8671,47 @@ static bool ggml_cl_mul_mat_coopk_tiled_c8(ggml_backend_opencl_context * backend
     return true;
 }
 
+// Time estimate for a decode GEMV grid of n_wg workgroups of waves_per_wg waves,
+// in units of one workgroup's run when bandwidth is not the limit. The workgroups
+// are spread over the resident slots, not just the compute units: a unit holds
+// about 16 waves of these kernels, so a grid that overflows the slots by a little
+// runs a second, mostly idle round (60 workgroups of 4 waves on the X2-85's 12
+// units, 80 on the X2-90's 16, were both slower than no split). A round with more
+// than 8 waves per unit is bandwidth-bound, so its time grows with its waves.
+static float ggml_cl_gemv_rounds(const ggml_backend_opencl_context * backend_ctx, int n_wg, int waves_per_wg) {
+    const int cu       = MAX(1, (int) backend_ctx->compute_units);
+    const int resident = cu * MAX(1, 16 / waves_per_wg);
+    float t = 0.0f;
+    for (int left = n_wg; left > 0; left -= resident) {
+        t += MAX(1.0f, (float) (MIN(left, resident) * waves_per_wg) / (cu * 8));
+    }
+    return t;
+}
+
+// K slices for a decode GEMV of base_wg workgroups: the fastest estimate, the
+// largest on a tie (bandwidth-bound grids tie, and measure best with more slices).
+// The env (a slice count, 1 = no split) overrides it.
+static int ggml_cl_gemv_ksplit(const ggml_backend_opencl_context * backend_ctx, int base_wg, int waves_per_wg,
+                               int max_ksplit, const char * env) {
+    const char * e = env ? std::getenv(env) : nullptr;
+    if (e && e[0] != '\0') {
+        return MAX(1, MIN(max_ksplit, atoi(e)));
+    }
+    int   best   = 1;
+    float best_t = ggml_cl_gemv_rounds(backend_ctx, base_wg, waves_per_wg);
+    for (int k : {2, 3, 4, 6, 8}) {
+        if (k > max_ksplit) {
+            break;
+        }
+        const float t = ggml_cl_gemv_rounds(backend_ctx, base_wg * k, waves_per_wg) / k;
+        if (t <= best_t * 1.001f) {
+            best   = k;
+            best_t = t;
+        }
+    }
+    return best;
+}
+
 static void ggml_cl_mul_mat_q4_k_f32_adreno_ila(ggml_backend_t backend, const ggml_tensor * src0,
                                                 const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_ASSERT(src0);
@@ -9568,13 +9609,15 @@ void ggml_cl_mul_mat_q4_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         // big-K M=2560 cases (ffn_down K=10240 @182us, attn_output @42us) have a
         // large per-call win that dwarfs the ~5us reduce, so extending to 2560 nets
         // positive end-to-end. ffn_gate/up (M=10240) already fill the CUs -> excluded.
-        const bool use_splitk = splitk_wg_env && !use_tiled && !use_q4k_o4 && !use_mc3 && ne01 <= 2560;
+        const int splitk_n = splitk_wg_env && !use_tiled && !use_q4k_o4 && !use_mc3 && ne01 <= 2560
+            ? (backend_ctx->adreno_850 ? 12 : ggml_cl_gemv_ksplit(backend_ctx, CEIL_DIV(ne01/2, 64), 8, 8, "GGML_OPENCL_Q4K_GEMV_KSPLIT")) : 1;
+        const bool use_splitk = splitk_n > 1;
 
         if (use_splitk) {
             // The 850 (12 CUs) takes a narrower intra-WG split and one K-slice per CU:
             // nsg 4 x ksplit 12 measured best or tied on every M <= 2560 shape there.
             const int    nsg    = backend_ctx->adreno_850 ? 4 : 8;
-            const int    ksplit = backend_ctx->adreno_850 ? 12 : (ne01 <= 512) ? 8 : 4;   // -> ~32 total WGs
+            const int    ksplit = splitk_n;
             const size_t gx     = (size_t)CEIL_DIV(ne01/2, 64) * 64;
 
             backend_ctx->prealloc_splitk_partial.allocate(
@@ -12324,9 +12367,50 @@ void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             while (q6k_nsg > 4 && 64 * q6k_nsg > maxwg) { q6k_nsg >>= 1; }
         }
         size_t local_work_size[3]  = {64, q6k_nsg, 1};
-        size_t global_work_size[3] = {gws_x, q6k_nsg, 1};
+
+        // Split K across workgroups so that the row-pair workgroups (20 at M = 2560)
+        // spread evenly over the resident slots (ggml_cl_gemv_rounds); a reduce pass
+        // adds the slices. X2E only, like the q4_K split-K: elsewhere the extra launch
+        // costs more.
+        static const bool q6k_splitk_env_set = []{
+            const char * e = std::getenv("GGML_OPENCL_Q6K_GEMV_SPLITK");
+            return e && e[0] != '\0';
+        }();
+        static const bool q6k_splitk_env_on = []{
+            const char * e = std::getenv("GGML_OPENCL_Q6K_GEMV_SPLITK");
+            return !(e && e[0] == '0');
+        }();
+        const bool q6k_splitk_on = q6k_splitk_env_set ? q6k_splitk_env_on
+                                                      : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+        const bool q6k_plain = kernel == backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32 && q6k_nsg == 4;
+        const int  ksplit    = q6k_splitk_on && q6k_plain
+            ? ggml_cl_gemv_ksplit(backend_ctx, (int) (gws_x / 64), 4, MAX(1, MIN(8, ne00 / 128)),
+                                  "GGML_OPENCL_Q6K_GEMV_KSPLIT")
+            : 1;
+        cl_mem partial = nullptr;
+        if (ksplit > 1) {
+            backend_ctx->prealloc_splitk_partial.allocate(context, (size_t) ksplit * ne01 * sizeof(float));
+            partial = backend_ctx->prealloc_splitk_partial.buffer;
+            const cl_ulong offset0 = 0;
+            CL_CHECK(clSetKernelArg(kernel, 5, sizeof(cl_mem),   &partial));
+            CL_CHECK(clSetKernelArg(kernel, 6, sizeof(cl_ulong), &offset0));
+        }
+
+        size_t global_work_size[3] = {gws_x, q6k_nsg * ksplit, 1};
 
         backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+
+        if (ksplit > 1) {
+            cl_kernel kr = backend_ctx->mul_mat.kernel_gemv_splitk_reduce_f32;
+            CL_CHECK(clSetKernelArg(kr, 0, sizeof(cl_mem),   &partial));
+            CL_CHECK(clSetKernelArg(kr, 1, sizeof(cl_mem),   &extrad->data_device));
+            CL_CHECK(clSetKernelArg(kr, 2, sizeof(cl_ulong), &offsetd));
+            CL_CHECK(clSetKernelArg(kr, 3, sizeof(cl_int),   &ne01));
+            CL_CHECK(clSetKernelArg(kr, 4, sizeof(cl_int),   &ksplit));
+            size_t lr[3] = {64, 1, 1};
+            size_t gr[3] = {(size_t) CEIL_DIV(ne01, 64) * 64, 1, 1};
+            backend_ctx->enqueue_ndrange_kernel(kr, 3, gr, lr, dst);
+        }
 
         if (ql_img) CL_CHECK(clReleaseMemObject(ql_img));
         if (qh_img) CL_CHECK(clReleaseMemObject(qh_img));
@@ -13205,6 +13289,27 @@ void ggml_cl_mul_mat_q4_K_glu_fused(ggml_backend_t backend, ggml_tensor * gate_t
     // Adreno 850: 2 subgroups beat 8 for the M % 128 == 0 class (gemma-4-E4B K=2560
     // M=10240: tg +1.4..1.8%, greedy output unchanged).
     if (backend_ctx->adreno_850 && nsg_y == 8) { nsg_y = 2; }
+    // X2E below the long-K class: the subgroup count (= waves per workgroup) with the fastest
+    // estimate over the CEIL_DIV(M/2,64) workgroups, the smallest on a tie; the workgroup count
+    // does not change, its work shrinks with more subgroups. GGML_OPENCL_Q4K_GLU_NSG overrides.
+    if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E && K < long_k) {
+        const size_t cap = nsg_y;
+        const int n_wg = CEIL_DIV(M / 2, 64);
+        float best_t = 0.0f;
+        for (int s : {1, 2, 4, 8}) {
+            if ((size_t) s > cap) {
+                break;
+            }
+            const float t = ggml_cl_gemv_rounds(backend_ctx, n_wg, s) / s;
+            if (s == 1 || t < best_t * 0.999f) {
+                nsg_y  = s;
+                best_t = t;
+            }
+        }
+    }
+    if (const char * e = getenv("GGML_OPENCL_Q4K_GLU_NSG")) {
+        nsg_y = (size_t) MAX(1, MIN(8, atoi(e)));
+    }
     while (nsg_y > 1 && 64 * nsg_y > maxwg) { nsg_y >>= 1; }
     static const int glu_nsg_q4k_force = []{
         const char * e = std::getenv("GGML_OPENCL_GLU_NSG_Q4K");
