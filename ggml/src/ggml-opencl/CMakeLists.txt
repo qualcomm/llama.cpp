@@ -545,6 +545,7 @@ if (GGML_OPENCL_USE_ADRENO_KERNELS)
         gemm_moe_q5_k_f32_ns_coopmat
         gemm_moe_q6_k_f32_ns_coopmat
         gemm_moe_q8_0_f32_ns_coopmat
+        gemm_moe_f32_ns_coopmat2
         sdpa_xmem_f32_f16_os8)
 endif ()
 
