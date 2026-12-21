@@ -13572,6 +13572,7 @@ void ggml_cl_mul_mat_q4_K_glu_fused(ggml_backend_t backend, ggml_tensor * gate_t
     CL_CHECK(clReleaseMemObject(b_img));
     CL_CHECK(clReleaseMemObject(b_sub_buf));
 }
+#endif // GGML_OPENCL_USE_ADRENO_KERNELS
 
 // The MoE matmul kernels write nothing for a -1 (skipped) expert id, so zero those dst
 // rows first. dst is [ne0, n_expert_used, n_tokens], one row per (slot, token) of ids.
@@ -13612,4 +13613,3 @@ void ggml_cl_moe_zero_skipped_rows(ggml_backend_opencl_context * backend_ctx, co
     size_t zero_global[3] = {(size_t) ids->ne[0], (size_t) ids->ne[1], 64};
     backend_ctx->enqueue_ndrange_kernel(kernel_zero, 3, zero_global, zero_local, (ggml_tensor *)dst);
 }
-#endif // GGML_OPENCL_USE_ADRENO_KERNELS
