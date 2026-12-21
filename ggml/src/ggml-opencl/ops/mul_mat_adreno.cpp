@@ -2101,6 +2101,9 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
 #endif
         cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
         CL_CHECK((backend_ctx->mul_mat.kernel_gemm_noshuffle_q5_k_q8_1_dp4a = clCreateKernel(prog, "kernel_gemm_noshuffle_q5_k_q8_1_dp4a", &err), err));
+        backend_ctx->mul_mat.kernel_gemm_noshuffle_q5_k_q8_1_dp4a_act_vload4 =
+            clCreateKernel(prog, "kernel_gemm_noshuffle_q5_k_q8_1_dp4a_act_vload4", &err);
+        if (err != CL_SUCCESS) { backend_ctx->mul_mat.kernel_gemm_noshuffle_q5_k_q8_1_dp4a_act_vload4 = nullptr; }
         CL_CHECK(clReleaseProgram(prog));
 
         // Narrow tile for the verify band. DEFAULT OFF -- UNMEASURABLE so far, not
@@ -11649,7 +11652,12 @@ void ggml_cl_mul_mat_q5_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
 
             const bool use_narrow = (backend_ctx->mul_mat.kernel_gemm_noshuffle_q5_k_q8_1_dp4a_narrow != nullptr)
                                  && (Nn <= backend_ctx->q5k_dp4a_narrow_max);
+            // uint4 activation tile on the wide tile (#30753). GGML_OPENCL_Q5_K_DP4A_ALDS4=0 opts out.
+            static const char * q5_K_alds4_env = getenv("GGML_OPENCL_Q5_K_DP4A_ALDS4");
+            const bool q5_K_alds4_on = (q5_K_alds4_env == nullptr) || (atoi(q5_K_alds4_env) != 0);
             cl_kernel dk = use_narrow ? backend_ctx->mul_mat.kernel_gemm_noshuffle_q5_k_q8_1_dp4a_narrow
+                         : (q5_K_alds4_on && backend_ctx->mul_mat.kernel_gemm_noshuffle_q5_k_q8_1_dp4a_act_vload4 != nullptr)
+                                      ? backend_ctx->mul_mat.kernel_gemm_noshuffle_q5_k_q8_1_dp4a_act_vload4
                                       : backend_ctx->mul_mat.kernel_gemm_noshuffle_q5_k_q8_1_dp4a;
             int ai = 0;
             CL_CHECK(clSetKernelArg(dk, ai++, sizeof(cl_mem),   &extra0_q5_k->q));

@@ -874,7 +874,7 @@ struct ggml_opencl_mul_mat_kernels {
     cl_kernel kernel_gemm_noshuffle_q4_k_q8_1_dp4a_narrow;
     cl_kernel kernel_gemm_noshuffle_q4_k_q8_1_dp4a_narrow_wimg;
     cl_kernel kernel_gemm_noshuffle_q5_k_q8_1_dp4a;
-    cl_kernel kernel_gemm_noshuffle_q5_k_q8_1_dp4a_act_vload4;
+    cl_kernel kernel_gemm_noshuffle_q5_k_q8_1_dp4a_act_vload4 = nullptr;
     cl_kernel kernel_gemm_noshuffle_q6_k_q8_1_dp4a;
     cl_kernel kernel_gemm_noshuffle_q6_k_q8_1_dp4a_act_vload4;
     cl_kernel kernel_quant_a_q8_1;
