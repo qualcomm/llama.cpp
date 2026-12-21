@@ -466,6 +466,7 @@ kernel void kernel_fa_coopmat(
 #else
     for (int j0 = j_beg; j0 < j_end; j0 += 64) {
 #ifdef FA_QK_I8
+        const int  jb     = j0;
         global const char * k8r = k8b + (ulong)j0 * DK;
         local const uint * q8r = (local const uint *)(q8_lds + lane * QI_LD);
         float16 s0, s1, s2, s3;
