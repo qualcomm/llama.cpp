@@ -609,7 +609,7 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
                 build(" -DFA_DV_SPLIT", &fk.prefill, nullptr);
             }
             // int8 Q K^T variant, GGML_OPENCL_FA_COOPMAT_I8=0 disables it
-            if (ggml_cl_fa_coopmat_i8_enabled() && ti == 0 && dv == hd && (hd == 128 || hd == 256 || hd == 512)) {
+            if (ggml_cl_fa_coopmat_i8_enabled() && ti == 0 && dv == hd && (hd == 96 || hd == 128 || hd == 256 || hd == 512)) {
                 cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(),
                     hd_opts + " -DFA_QK_I8" + (hd == 256 ? " -DFA_DV_SPLIT" : ""), false);
                 if (prog) {
