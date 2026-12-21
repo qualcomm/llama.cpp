@@ -88,8 +88,8 @@ typedef union { half1024 v; half16 h; } a_row_t;
 typedef union { half4096 v; struct { half16 h0, h1, h2, h3; } s; } c_row_t;
 
 #ifdef FA_QK_I8
-#if defined(FA_STREAM_P) || defined(FA_SHARED_S) || defined(FA_KV_Q8_0) || defined(FA_KV_Q4_0) || (DK > 256 && DK != 512) || DR != DK
-#error "FA_QK_I8: f16 K/V prefill build, DK = DR = 64 .. 256 or 512"
+#if defined(FA_STREAM_P) || defined(FA_SHARED_S) || defined(FA_KV_Q8_0) || defined(FA_KV_Q4_0) || (DK > 256 && DK != 512) || DR % 32 != 0
+#error "FA_QK_I8: f16 K/V prefill build, head size a multiple of 32 up to 256, or 512"
 #endif
 #if DK == 512 || defined(FA_DV_SPLIT)
 // DK = 512 and the DV-split DK = 256 build: the NDV waves of a work group take the same rows and I8_STEP KV rows
@@ -307,7 +307,7 @@ kernel void kernel_fa_coopmat(
 #ifdef FA_I8_ROWS
     local const uint * q8r = (local const uint *)(q8_lds + lane * QI_LD);
 #endif
-    global const char * k8b = k8 + (ulong)hk * n_kv * DK;
+    global const char * k8b = k8 + (ulong)hk * n_kv * DR;
 #elif DK >= 320 || (defined(FA_KV_QUANT) && DK >= 192)
     // the Q tile does not fit (40 KB and up from DK 320; at 192 and 256 it leaves no room for the V tile): read Q from global memory for every KV block
 #define Q_A16(kk) convert_half16(vload16(0, qr + (kk) * 16) * scale)
@@ -414,16 +414,16 @@ kernel void kernel_fa_coopmat(
 #else
     for (int j0 = j_beg; j0 < j_end; j0 += 64) {
 #ifdef FA_QK_I8
-        global const char * k8r = k8b + (ulong)j0 * DK;
+        global const char * k8r = k8b + (ulong)j0 * DR;
         local const uint * q8r = (local const uint *)(q8_lds + lane * QI_LD);
         float16 s0, s1, s2, s3;
         // 32 KV rows, scaled to f32
 #define QK_I8_TILE(t, sa, sb) { \
             mat_ci_t si = qcom_coop_mat_init(0); \
-            for (int kb = 0; kb < DK / 32; kb++) { \
+            for (int kb = 0; kb < DR / 32; kb++) { \
                 ai_row_t ua; \
                 ua.u = vload8(0, q8r + kb * 8); \
-                mat_bi_t mb = qcom_coop_mat_load(k8r + (t) * 32 * DK + kb * 32, CLK_COOPERATIVE_MATRIX_LAYOUT_COLUMN_MAJOR_QCOM, DK); \
+                mat_bi_t mb = qcom_coop_mat_load(k8r + (t) * 32 * DR + kb * 32, CLK_COOPERATIVE_MATRIX_LAYOUT_COLUMN_MAJOR_QCOM, DR); \
                 si = qcom_coop_mat_mulAdd(__builtin_astype(ua.v, mat_ai_t), mb, si, CLK_COOPERATIVE_MATRIX_OPERAND_NONE_QCOM); \
             } \
             const int2048 iv = __builtin_astype(si, int2048); \
@@ -819,9 +819,9 @@ kernel void kernel_fa_vec_dec(
 
 #ifdef FA_QK_I8
 // int8 pre-pass: kstat, qstat -> gain -> kpack, qgain.
-// gain buffer per kv head: g[0..DK), then max |K / g| per 16-dim chunk.
-#define FA_I8_GS (DK + 32)
-#define FA_I8_NC (DK / 16)
+// gain buffer per kv head: g[0..DR), then max |K / g| per 16-dim chunk.
+#define FA_I8_GS (DR + 32)
+#define FA_I8_NC (DR / 16)
 
 // amax |K| per dim over one split of the KV rows
 kernel void kernel_fa_i8_kstat(
@@ -843,7 +843,7 @@ kernel void kernel_fa_i8_kstat(
     for (int j = j0; j < j1; j++) {
         m = fmax(m, fabs(vload16(0, (global const half *)(kp + (ulong)j * nbk1))));
     }
-    vstore16(convert_float16(m), 0, part_k + ((ulong)(s * n_head_kv + hk) * DK) + c * 16);
+    vstore16(convert_float16(m), 0, part_k + ((ulong)(s * n_head_kv + hk) * DR) + c * 16);
 }
 
 // amax |Q| per dim over one split of the query rows
@@ -866,7 +866,7 @@ kernel void kernel_fa_i8_qstat(
     for (int i = i0; i < i1; i++) {
         m = fmax(m, fabs(vload16(0, (global const float *)(qp + (ulong)i * nbq1))));
     }
-    vstore16(m, 0, part_q + ((ulong)(s * n_head + h) * DK) + c * 16);
+    vstore16(m, 0, part_q + ((ulong)(s * n_head + h) * DR) + c * 16);
 }
 
 // g for one 16-dim chunk, and the chunk's max |K / g|
@@ -883,18 +883,18 @@ kernel void kernel_fa_i8_gain(
     }
     global float * gp = gain + (ulong)hk * FA_I8_GS;
     if (c >= FA_I8_NC) {
-        gp[DK + c] = 0.0f;
+        gp[DR + c] = 0.0f;
         return;
     }
     const int G = n_head / n_head_kv;
     float16 ak = 0.0f;
     for (int s = 0; s < n_split_k; s++) {
-        ak = fmax(ak, vload16(0, part_k + ((ulong)(s * n_head_kv + hk) * DK) + c * 16));
+        ak = fmax(ak, vload16(0, part_k + ((ulong)(s * n_head_kv + hk) * DR) + c * 16));
     }
     float16 aq = 0.0f;
     for (int s = 0; s < n_split_q; s++) {
         for (int g = 0; g < G; g++) {
-            aq = fmax(aq, vload16(0, part_q + ((ulong)(s * n_head + hk * G + g) * DK) + c * 16));
+            aq = fmax(aq, vload16(0, part_q + ((ulong)(s * n_head + hk * G + g) * DR) + c * 16));
         }
     }
     // all-zero dim: g = 1
@@ -905,12 +905,12 @@ kernel void kernel_fa_i8_gain(
     const float8  r8 = fmax(r.lo, r.hi);
     const float4  r4 = fmax(r8.lo, r8.hi);
     const float2  r2 = fmax(r4.lo, r4.hi);
-    gp[DK + c] = fmax(r2.x, r2.y);
+    gp[DR + c] = fmax(r2.x, r2.y);
 }
 
 // K scale of a kv head
 inline float fa_i8_ks(global const float * gp) {
-    const float16 m  = fmax(vload16(0, gp + DK), vload16(0, gp + DK + 16));
+    const float16 m  = fmax(vload16(0, gp + DR), vload16(0, gp + DR + 16));
     const float8  m8 = fmax(m.lo, m.hi);
     const float4  m4 = fmax(m8.lo, m8.hi);
     const float2  m2 = fmax(m4.lo, m4.hi);
@@ -935,10 +935,10 @@ kernel void kernel_fa_i8_kpack(
     const float ks = fa_i8_ks(gp);
     const float16 ig = (ks > 0.0f ? 1.0f / ks : 0.0f) / vload16(0, gp + c * 16);
     const float16 kv = convert_float16(vload16(0, (global const half *)(k + offk + (ulong)hk * nbk2 + (ulong)j * nbk1) + c * 16));
-    vstore16(convert_char16_sat_rte(kv * ig), 0, k8 + ((ulong)hk * n_kv + j) * DK + c * 16);
+    vstore16(convert_char16_sat_rte(kv * ig), 0, k8 + ((ulong)hk * n_kv + j) * DR + c * 16);
 }
 
-// QG = Q * g * ks, contiguous [DK, n_q, n_head]
+// QG = Q * g * ks, contiguous [DR, n_q, n_head]
 kernel void kernel_fa_i8_qgain(
         global const char * q, ulong offq, ulong nbq1, ulong nbq2,
         global const float * gain,
@@ -953,7 +953,7 @@ kernel void kernel_fa_i8_qgain(
     }
     global const float * gp = gain + (ulong)(h / (n_head / n_head_kv)) * FA_I8_GS;
     global const float * qr = (global const float *)(q + offq + (ulong)h * nbq2 + (ulong)i * nbq1);
-    vstore16(vload16(c, qr) * (vload16(c, gp) * fa_i8_ks(gp)), c, qg + ((ulong)h * n_q + i) * DK);
+    vstore16(vload16(c, qr) * (vload16(c, gp) * fa_i8_ks(gp)), c, qg + ((ulong)h * n_q + i) * DR);
 }
 
 #ifdef I8_Q_PRE
