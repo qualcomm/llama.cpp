@@ -419,6 +419,7 @@ static ADRENO_GPU_GEN get_adreno_gpu_gen(const char *device_name) {
 // which is how a new compiler gets re-verified without a rebuild.
 struct ggml_backend_opencl_context;
 bool adreno_art_compiler_quirks(const ggml_backend_opencl_context *backend_ctx);
+bool adreno_e17_plane_gemm_bad(const ggml_backend_opencl_context * backend_ctx);
 bool ggml_cl_kq_rowsplit_on(const ggml_backend_opencl_context * backend_ctx);
 bool ggml_cl_moe_small_batch(const ggml_backend_opencl_context * backend_ctx, int n_tokens, int n_used, int n_expert, int max_tokens);
 

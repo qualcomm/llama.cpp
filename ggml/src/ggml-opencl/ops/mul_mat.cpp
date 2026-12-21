@@ -2843,19 +2843,15 @@ static int ggml_cl_kquant_plane_gemm_narrow_max_n() {
 // compiler carve-outs here: the bug belongs to that compiler generation and
 // older, so a part reporting an older generation should decline too.
 //
-// The E17 compiler is declined for the same reason and was found the same way.
-// An Adreno 850 (E17.51) is a NEWER generation than A7X, so the generation test
-// alone lets it through, and it then fails exactly the cases that reach this
-// GEMM -- n = 16, 32 and 512 at ERR 0.02..0.35 -- while every GEMV case passes.
-// Two unrelated compilers miscompiling the same kernel is a property of the
-// kernel, so this stays declined for both until it is understood.
+// E17.51 (Adreno 850) failed the same cases (n = 16, 32, 512 at ERR 0.02..0.35);
+// E17.52 passes them all, and the GEMM is 6x (q2_K) and 9.5x (q3_K) the l4_lm.
 static bool ggml_cl_kquant_plane_dp4a_gemm_on(const ggml_backend_opencl_context * backend_ctx) {
     if (const char * e = getenv("GGML_OPENCL_KQUANT_PLANE_DP4A_GEMM")) {
         if (e[0]) {
             return atoi(e) != 0;
         }
     }
-    if (adreno_art_compiler_quirks(backend_ctx)) {
+    if (adreno_e17_plane_gemm_bad(backend_ctx)) {
         return false;
     }
     return !(backend_ctx->gpu_family == GPU_FAMILY::ADRENO

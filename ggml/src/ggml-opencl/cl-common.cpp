@@ -396,17 +396,15 @@ bool adreno_art_compiler_quirks(const ggml_backend_opencl_context * backend_ctx)
 // because it has never been measured there, and an unknown part is excluded
 // because the split has no AoS fallback once a weight is converted.
 //
-// E17 is excluded for a different reason: the dp4a plane GEMM below is declined
-// on that compiler, so prefill would fall onto the plane GEMV. Measured on an
-// Adreno 850 with Llama-3-8B-Q2_K, matched pairs: the split costs 22% of pp512
-// and returns 2% of tg64, so that part keeps the AoS layout. A7X also declines
-// the GEMM but the split is worth 3.2-3.7x of decode there, so this names the
-// compiler and not the GEMM gate.
+// E17 (Adreno 850) runs it from E17.52 on: every split type passes there and the plane
+// GEMMs are 2.7-9.5x the AoS l4_lm prefill (q3_K 186 -> 19.6 ms at 4096x512x14336).
+// E17.51 miscompiled the dp4a GEMM, so it keeps the AoS layout. IQ3_S still
+// miscompiles on E17.52 and is declined in its own predicate.
 //
 // The gpu_family test is load-bearing: adreno_gen is only assigned inside the
 // Adreno branch, so a bare >= would admit every non-Adreno device.
 static bool ggml_cl_plane_split_gen_on(const ggml_backend_opencl_context * backend_ctx) {
-    if (adreno_art_compiler_quirks(backend_ctx)) {
+    if (adreno_e17_plane_gemm_bad(backend_ctx)) {
         return false;
     }
     return backend_ctx->gpu_family == GPU_FAMILY::ADRENO
@@ -828,13 +826,14 @@ bool ggml_cl_mc_gemv_ok(const ggml_backend_opencl_context * backend_ctx) {
 // share ONE predicate so they cannot disagree about the layout of a tensor.
 // Default ON for X2-class only, for the same reason as IQ4_XS above: the prefill
 // half is the q8_1 dp4a GEMM and dp4a does not carry across Adreno generations.
-// GGML_OPENCL_IQ3S_SOA forces either way.
+// GGML_OPENCL_IQ3S_SOA forces either way. Declined on E17, where its plane GEMV is wrong
+// (m=1000, n=2, k=1024 at ERR 370).
 static bool ggml_cl_iq3s_soa_on(const ggml_backend_opencl_context * backend_ctx) {
     static const char * const e = getenv("GGML_OPENCL_IQ3S_SOA");
     if (e && *e) {
         return atoi(e) != 0;
     }
-    return ggml_cl_plane_split_gen_on(backend_ctx);
+    return ggml_cl_plane_split_gen_on(backend_ctx) && !adreno_art_compiler_quirks(backend_ctx);
 }
 
 // IQ1_M, same contract and the same per-generation gate.
@@ -989,6 +988,12 @@ bool ggml_cl_iq4xs_is_split(const ggml_backend_opencl_context * backend_ctx, con
         && t->ne[2] == 1 && t->ne[3] == 1
         && use_adreno_kernels(backend_ctx, t);
 }
+// E17 before E17.52 (parsed as major 52); a changelist-only version (major < 0) is a later driver.
+bool adreno_e17_plane_gemm_bad(const ggml_backend_opencl_context * backend_ctx) {
+    const auto & v = backend_ctx->adreno_cl_compiler_version;
+    return adreno_art_compiler_quirks(backend_ctx) && v.major >= 0 && v.major < 52;
+}
+
 bool adreno_art_compiler_quirks(const ggml_backend_opencl_context *backend_ctx) {
     if (!backend_ctx || backend_ctx->gpu_family != GPU_FAMILY::ADRENO ||
         backend_ctx->adreno_cl_compiler_version.type != ADRENO_CL_COMPILER_TYPE::E17) {
