@@ -3853,13 +3853,13 @@ bool ggml_cl_fa_coopmat_i8_enabled() {
     return on;
 }
 
-// Query and KV rows from which the int8 scores pay. Head 128: 2048 KV rows and 256 query rows, or more than
+// Query and KV rows from which the int8 scores pay. Head 96 and 128: 2048 KV rows and 256 query rows, or more than
 // 128 query rows when gqa (query heads per KV head) is 2 or more. Head 256 and 512: 64 / 256 (128 KV rows
 // per step at head 512). GGML_OPENCL_FA_COOPMAT_I8_MIN_KV sets the KV bound and drops the query bound to 64.
 static bool ggml_cl_fa_coopmat_i8_rows(int dk, int gqa, int n_q, int n_kv) {
     static const int min_kv = [] { const char * e = getenv("GGML_OPENCL_FA_COOPMAT_I8_MIN_KV"); return e ? atoi(e) : -1; }();
-    return n_q >= (min_kv >= 0 || dk != 128 ? 64 : gqa >= 2 ? 129 : 256) &&
-           n_kv >= (min_kv >= 0 ? min_kv : dk == 128 ? 2048 : 256) && (dk != 512 || n_kv % 128 == 0);
+    return n_q >= (min_kv >= 0 || dk > 128 ? 64 : gqa >= 2 ? 129 : 256) &&
+           n_kv >= (min_kv >= 0 ? min_kv : dk <= 128 ? 2048 : 256) && (dk != 512 || n_kv % 128 == 0);
 }
 
 // Fused coopmat flash attention (cl_qcom_kernel_cooperative_matrix, Adreno 850): DK = DV = 64, 128, 256, 512
@@ -4132,7 +4132,7 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     cl_ulong offr = rows ? er->offset + rows->view_offs : 0;
     cl_ulong nbr1 = rows ? rows->nb[1] : 0;
     cl_ulong nbq3 = q->nb[3];
-    // int8 Q K^T for head 128 and 256 without softcap. Pays off from 256 query / 2048 KV rows (head 128)
+    // int8 Q K^T for head 96, 128 and 256 without softcap. Pays off from 256 query / 2048 KV rows (head 128)
     // and 128 / 256 (head 256); GGML_OPENCL_FA_COOPMAT_I8_MIN_KV overrides the bounds.
     cl_mem buf_q = eq->data_device;
     const auto & f8 = backend_ctx->fa.fa_coopmat[0][hd_idx];
