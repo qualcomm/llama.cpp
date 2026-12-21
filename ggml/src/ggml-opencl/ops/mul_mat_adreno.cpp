@@ -7428,11 +7428,12 @@ void ggml_cl_mul_mat_iq4_nl_f32_adreno(ggml_backend_t backend, const ggml_tensor
     } else {
         // dp4a (int8) dense IQ4_NL prefill GEMM. Quantizes the [N,K] activations to
         // q8_1 and runs the int8 dot instead of the f16 half-dot. Large-batch
-        // (ne1>8) only
+        // (ne1>8) only. Also on for A8X (the 850 from E17.52): 52 -> 21 ms at 4096x512x14336 there.
         static const char * iq4nl_dense_dp4a_env = getenv("GGML_OPENCL_IQ4NL_DENSE_DP4A");
         bool iq4nl_dense_dp4a_on = iq4nl_dense_dp4a_env
             ? (atoi(iq4nl_dense_dp4a_env) != 0)
-            : adreno_dense_dp4a_default_on(backend_ctx);
+            : (adreno_dense_dp4a_default_on(backend_ctx) ||
+               (backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X && !adreno_e17_plane_gemm_bad(backend_ctx)));
         if (iq4nl_dense_dp4a_on && backend_ctx->mul_mat.kernel_gemm_noshuffle_iq4_nl_q8_1_dp4a
                 && N > 8 && (K % 32 == 0) && (M % 64 == 0)) {
             cl_mem a_sub = nullptr;
