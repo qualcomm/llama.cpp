@@ -2571,7 +2571,11 @@ static cl_mem ggml_cl_mul_mat_dequant_quant_to_f16(
 
             cl_mem buf_td = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, size_d, NULL, &err);
             CL_CHECK(err);
-            transpose_2d_as_16b(backend_ctx, extra->q, buf_tq, size_q, p_ne01, p_ne00 / 4);
+            if (use_q4_0_bin_kernels(backend_ctx, parent)) {
+                transpose_2d_as_32b(backend_ctx, extra->q, buf_tq, size_q, p_ne01, p_ne00 / 8);
+            } else {
+                transpose_2d_as_16b(backend_ctx, extra->q, buf_tq, size_q, p_ne01, p_ne00 / 4);
+            }
             transpose_2d_as_16b(backend_ctx, extra->d, buf_td, size_d, p_ne01, p_ne00 / 32);
 
             cl_uchar mask_0F = 0x0F;
