@@ -4856,7 +4856,7 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
                        : nullptr;
 
         if (q8gqa_on && kbuf != nullptr && (ne00 == 128 || ne00 == 256) && ne11 == 1 && ne01 >= 64 &&
-            (ne01 % 16) == 0 && ne02 > 0 && (ne13 / ne03) == 1) {
+            (ne01 % 16) == 0 && ne02 > 0 && (ne13 / ne03) == 1 && !ggml_cl_is_q8_0_soa(src0)) {
             ggml_tensor_extra_cl * extra0 = (ggml_tensor_extra_cl *)src0->extra;
             ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *)src1->extra;
             ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *)dst->extra;
@@ -4998,9 +4998,11 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
         // exclude weights implicitly (a weight has r2 == 1, never 4 or 8); this one
         // must say so explicitly -- requiring a view into the cache buffer and a
         // real GQA ratio. Without it, test-backend-ops MUL_MAT(q8_0) reads the SOA
-        // buffer as AoS blocks and returns NaN.
+        // buffer as AoS blocks and returns NaN. A broadcast view of a weight passes
+        // both, so check the layout too.
         const bool is_kv_view = (src0->view_src != nullptr) && (ne02 > 0) &&
-                                (ne12 % ne02) == 0 && (ne12 / ne02) >= 2;
+                                (ne12 % ne02) == 0 && (ne12 / ne02) >= 2 &&
+                                !ggml_cl_is_q8_0_soa(src0);
 
         if (q8gen_on && is_kv_view && ne11 == 1 && ne00 >= 32 && ne00 <= 512 && (ne00 % 32) == 0 &&
             ne03 > 0 && (ne13 % ne03) == 0) {
@@ -5089,7 +5091,7 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
                        : nullptr;
 
         if (q4gqa_on && kbuf != nullptr && (ne00 == 128 || ne00 == 256) && ne11 == 1 && ne01 >= 64 &&
-            (ne01 % 16) == 0 && ne02 > 0 && (ne13 / ne03) == 1) {
+            (ne01 % 16) == 0 && ne02 > 0 && (ne13 / ne03) == 1 && !ggml_cl_is_q4_0_soa(src0)) {
             ggml_tensor_extra_cl * extra0 = (ggml_tensor_extra_cl *)src0->extra;
             ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *)src1->extra;
             ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *)dst->extra;
@@ -5440,7 +5442,8 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
         const int ne13 = src1->ne[3];
 
         const bool is_kv_view = (src0->view_src != nullptr) && (ne02 > 0) &&
-                                (ne12 % ne02) == 0 && (ne12 / ne02) >= 2;
+                                (ne12 % ne02) == 0 && (ne12 / ne02) >= 2 &&
+                                !ggml_cl_is_q4_0_soa(src0);
 
         if (q4gen_on && is_kv_view && ne11 == 1 && ne00 >= 32 && ne00 <= 512 && (ne00 % 32) == 0 &&
             ne03 > 0 && (ne13 % ne03) == 0) {
