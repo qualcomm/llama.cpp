@@ -64,10 +64,10 @@ inline uint SIGN6(uint q6p){ uint x=q6p^0x20202020u; uint s=x&0x20202020u; retur
   #define WEIGHT_PARAMS __read_only image1d_buffer_t src0_q,
   #define LOAD_QW(step, sub) \
       uint qw[8]; { \
-        const uint qoff0 = row + ((ne01*(step))>>3)      + ((expert_id*ne00*ne01)>>3); \
-        const uint qoff1 = row + ((ne01*((step)+16))>>3) + ((expert_id*ne00*ne01)>>3); \
-        const uint r0=read_imageui(src0_q,qoff0+lid).x, r1=read_imageui(src0_q,qoff0+lid+ne01).x; \
-        const uint r2=read_imageui(src0_q,qoff1+lid).x, r3=read_imageui(src0_q,qoff1+lid+ne01).x; \
+        const uint qoff0 = row_ld + ((ne01*(step))>>3)      + ((expert_id*ne00*ne01)>>3); \
+        const uint qoff1 = row_ld + ((ne01*((step)+16))>>3) + ((expert_id*ne00*ne01)>>3); \
+        const uint r0=read_imageui(src0_q,qoff0).x, r1=read_imageui(src0_q,qoff0+ne01).x; \
+        const uint r2=read_imageui(src0_q,qoff1).x, r3=read_imageui(src0_q,qoff1+ne01).x; \
         qw[0]=EXP4(r0); qw[1]=EXP4(r0>>16); qw[2]=EXP4(r1); qw[3]=EXP4(r1>>16); \
         qw[4]=EXP4(r2); qw[5]=EXP4(r2>>16); qw[6]=EXP4(r3); qw[7]=EXP4(r3>>16); }
 
@@ -78,10 +78,10 @@ inline uint SIGN6(uint q6p){ uint x=q6p^0x20202020u; uint s=x&0x20202020u; retur
   #define WEIGHT_PARAMS __read_only image1d_buffer_t src0_q, __global uint * src0_qh,
   #define LOAD_QW(step, sub) \
       uint qw[8]; { \
-        const uint qoff0 = row + ((ne01*(step))>>3)      + ((expert_id*ne00*ne01)>>3); \
-        const uint qoff1 = row + ((ne01*((step)+16))>>3) + ((expert_id*ne00*ne01)>>3); \
-        const uint r0=read_imageui(src0_q,qoff0+lid).x, r1=read_imageui(src0_q,qoff0+lid+ne01).x; \
-        const uint r2=read_imageui(src0_q,qoff1+lid).x, r3=read_imageui(src0_q,qoff1+lid+ne01).x; \
+        const uint qoff0 = row_ld + ((ne01*(step))>>3)      + ((expert_id*ne00*ne01)>>3); \
+        const uint qoff1 = row_ld + ((ne01*((step)+16))>>3) + ((expert_id*ne00*ne01)>>3); \
+        const uint r0=read_imageui(src0_q,qoff0).x, r1=read_imageui(src0_q,qoff0+ne01).x; \
+        const uint r2=read_imageui(src0_q,qoff1).x, r3=read_imageui(src0_q,qoff1+ne01).x; \
         const uint h = src0_qh[row_ld + (sub)*ne01 + expert_id*(ne00>>5)*ne01]; \
         qw[0]=EXP4(r0)|EXP1(h);        qw[1]=EXP4(r0>>16)|EXP1(h>>4); \
         qw[2]=EXP4(r1)|EXP1(h>>8);     qw[3]=EXP4(r1>>16)|EXP1(h>>12); \
@@ -92,10 +92,10 @@ inline uint SIGN6(uint q6p){ uint x=q6p^0x20202020u; uint s=x&0x20202020u; retur
   #define WEIGHT_PARAMS __read_only image1d_buffer_t src0_ql, __global uint * src0_qh,
   #define LOAD_QW(step, sub) \
       uint qw[8]; { \
-        const uint qoff0 = row + ((ne01*(step))>>3)      + ((expert_id*ne00*ne01)>>3); \
-        const uint qoff1 = row + ((ne01*((step)+16))>>3) + ((expert_id*ne00*ne01)>>3); \
-        const uint r0=read_imageui(src0_ql,qoff0+lid).x, r1=read_imageui(src0_ql,qoff0+lid+ne01).x; \
-        const uint r2=read_imageui(src0_ql,qoff1+lid).x, r3=read_imageui(src0_ql,qoff1+lid+ne01).x; \
+        const uint qoff0 = row_ld + ((ne01*(step))>>3)      + ((expert_id*ne00*ne01)>>3); \
+        const uint qoff1 = row_ld + ((ne01*((step)+16))>>3) + ((expert_id*ne00*ne01)>>3); \
+        const uint r0=read_imageui(src0_ql,qoff0).x, r1=read_imageui(src0_ql,qoff0+ne01).x; \
+        const uint r2=read_imageui(src0_ql,qoff1).x, r3=read_imageui(src0_ql,qoff1+ne01).x; \
         const uint qhb = row_ld + ((sub)*2)*ne01 + expert_id*((ne00>>5)*2)*ne01; \
         const uint qh1=src0_qh[qhb], qh2=src0_qh[qhb+ne01]; \
         qw[0]=SIGN6(EXP4(r0)|EXP2(qh1&0xFFu));        qw[1]=SIGN6(EXP4(r0>>16)|EXP2((qh1>>8)&0xFFu)); \
