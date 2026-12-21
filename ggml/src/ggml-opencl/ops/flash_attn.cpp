@@ -3706,6 +3706,21 @@ static int ggml_cl_fa_coopmat_kv_idx(ggml_type t) {
     return t == GGML_TYPE_F16 ? 0 : t == GGML_TYPE_Q8_0 ? 1 : t == GGML_TYPE_Q4_0 ? 2 : -1;
 }
 
+// int8 Q K^T, GGML_OPENCL_FA_COOPMAT_I8=0 disables it
+bool ggml_cl_fa_coopmat_i8_enabled() {
+    static const bool on = [] { const char * e = getenv("GGML_OPENCL_FA_COOPMAT_I8"); return !(e && e[0] == '0'); }();
+    return on;
+}
+
+// Query and KV rows from which the int8 scores pay: 256 / 2048 at head 128, 64 / 256 at head 256 and 512
+// (128 KV rows per step at head 512). GGML_OPENCL_FA_COOPMAT_I8_MIN_KV sets the KV bound and drops the
+// query bound to 64.
+static bool ggml_cl_fa_coopmat_i8_rows(int dk, int n_q, int n_kv) {
+    static const int min_kv = [] { const char * e = getenv("GGML_OPENCL_FA_COOPMAT_I8_MIN_KV"); return e ? atoi(e) : -1; }();
+    return n_q >= (min_kv >= 0 || dk != 128 ? 64 : 256) &&
+           n_kv >= (min_kv >= 0 ? min_kv : dk == 128 ? 2048 : 256) && (dk != 512 || n_kv % 128 == 0);
+}
+
 // Fused coopmat flash attention (cl_qcom_kernel_cooperative_matrix, Adreno 850): DK = DV = 64, 128, 256, 512
 // (+ 96, DK/DV 96/64, 192/128, 320/256, 576/512; 80 and 112 f16 only), f32 Q, f16 / q8_0 / q4_0 K/V, f16 mask or none, sinks, ALiBi, logit softcap, KV length a
 // multiple of 64. K/V row lists (ggml_flash_attn_ext_rows): f16 and head sizes 64, 128, 256 only.
@@ -3720,7 +3735,8 @@ bool ggml_cl_fa_coopmat_can_use(const ggml_backend_opencl_context * backend_ctx,
     // kernels are built lazily (first buffer allocation), after supports_op is first asked:
     // gate on the device capability; ggml_cl_fa_coopmat_run checks that the kernel did build
     if (!backend_ctx || !backend_ctx->fa_coopmat_possible ||
-        (backend_ctx->kernels_loaded && (backend_ctx->fa.fa_coopmat[ti][hi].plain == nullptr ||
+        (backend_ctx->kernels_loaded && ((backend_ctx->fa.fa_coopmat[ti][hi].plain == nullptr &&
+                                          !(!rows && ti == 0 && hi == 3 && backend_ctx->fa.fa_coopmat[ti][hi].i8 != nullptr)) ||
                                          (rows && backend_ctx->fa.fa_coopmat[ti][hi].rows == nullptr)))) {
         return false;
     }
@@ -3728,8 +3744,17 @@ bool ggml_cl_fa_coopmat_can_use(const ggml_backend_opencl_context * backend_ctx,
     const ggml_tensor * v     = op->src[2];
     const ggml_tensor * mask  = op->src[3];
     const ggml_tensor * sinks = op->src[4];
-    // f16 K/V: the generic kernels are faster at DK 512 and for DK 256 decode (gemma-4 E4B on the 850)
-    if (!rows && k->type == GGML_TYPE_F16 && (q->ne[0] == 512 || (q->ne[0] == 256 && q->ne[1] < 64))) {
+    // f16 K/V: the generic kernels are faster for DK 256 decode and at DK 512 (gemma-4 E4B on the 850), except
+    // for the DK 512 prefill that the int8 kernel takes
+    if (!rows && k->type == GGML_TYPE_F16 && q->ne[0] == 512) {
+        float softcap;
+        memcpy(&softcap, (const float *) op->op_params + 2, sizeof(float));
+        if (hi != 3 || !ggml_cl_fa_coopmat_i8_enabled() || softcap != 0.0f ||
+            !ggml_cl_fa_coopmat_i8_rows(512, (int) q->ne[1], (int) k->ne[1])) {
+            return false;
+        }
+    }
+    if (!rows && k->type == GGML_TYPE_F16 && q->ne[0] == 256 && q->ne[1] < 64) {
         return false;
     }
     // no n_kv_max hint (the decomposed path serves the gathered QSA cells)
@@ -3802,11 +3827,16 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     // layer's K and V in f16. Qwen3-4B pp512 @ d4096 on the 850: q8_0 K/V 468 -> 596 t/s, q4_0 479 -> 594
     // (f16 K/V 594). GGML_OPENCL_FA_COOPMAT_QDEQ=0 keeps the quantized build.
     static const bool qdeq_env = [] { const char * e = getenv("GGML_OPENCL_FA_COOPMAT_QDEQ"); return !(e && e[0] == '0'); }();
-    const bool qdeq = qdeq_env && k->type != GGML_TYPE_F16 && q->ne[1] >= 64 && q->ne[0] != 512 &&
+    // DK 512 has no f16 build, only the int8 prefill one
+    const auto & f0 = backend_ctx->fa.fa_coopmat[0][hd_idx];
+    const bool f16_512 = q->ne[0] == 512 && dv == 512 && f0.i8 != nullptr && ((const float *) dst->op_params)[2] == 0.0f &&
+                         ggml_cl_fa_coopmat_i8_rows(512, (int) q->ne[1], (int) k->ne[1]);
+    const bool qdeq = qdeq_env && k->type != GGML_TYPE_F16 && q->ne[1] >= 64 &&
+                      (q->ne[0] != 512 ? f0.plain != nullptr : f16_512) &&
                       backend_ctx->fa.fa_coopmat[0][hd_idx].plain != nullptr &&
                       backend_ctx->fa.fa_coopmat[ggml_cl_fa_coopmat_kv_idx(k->type)][hd_idx].deq != nullptr;
     const auto & fk = backend_ctx->fa.fa_coopmat[qdeq ? 0 : ggml_cl_fa_coopmat_kv_idx(k->type)][hd_idx];
-    if (fk.plain == nullptr) {
+    if (fk.plain == nullptr && (fk.i8 == nullptr || q->ne[0] != 512)) {
         GGML_ABORT("ggml_opencl: FLASH_ATTN_EXT was accepted for the coopmat kernel but it failed to build; "
                    "set GGML_OPENCL_FA_COOPMAT=0");
     }
@@ -3954,8 +3984,105 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     cl_ulong offr = rows ? er->offset + rows->view_offs : 0;
     cl_ulong nbr1 = rows ? rows->nb[1] : 0;
     cl_ulong nbq3 = q->nb[3];
+    // int8 Q K^T for head 128 and 256 without softcap. Pays off from 256 query / 2048 KV rows (head 128)
+    // and 128 / 256 (head 256); GGML_OPENCL_FA_COOPMAT_I8_MIN_KV overrides the bounds.
+    cl_mem buf_q = eq->data_device;
+    const auto & f8 = backend_ctx->fa.fa_coopmat[0][hd_idx];
+    const bool i8 = f8.i8 != nullptr && !use_vec && !rows && n_slices == 1 && F == 1 && softcap == 0.0f &&
+                    (k->type == GGML_TYPE_F16 || qdeq) && (dv != 256 || split256) &&
+                    ggml_cl_fa_coopmat_i8_rows((int) q->ne[0], n_q, n_kv);
+    GGML_ASSERT(i8 || kn != nullptr);
+    if (i8) {
+        const int dk = (int) q->ne[0];
+        // once per head size
+        static int i8_logged = 0;
+        if (!(i8_logged & dk)) {
+            i8_logged |= dk;
+            GGML_LOG_INFO("ggml_opencl: coopmat FA with int8 scores (head %d, n_q %d, n_kv %d)\n", dk, n_q, n_kv);
+        }
+        // DK 512: Q as int8 rows, each followed by its f32 scale
+        const size_t q_row = dk == 512 ? (size_t) dk + 32 : (size_t) dk * sizeof(float);
+        const cl_int ns_k = (n_kv + 63) / 64, ns_q = (n_q + 63) / 64;
+        auto & pk = backend_ctx->prealloc_fa_cm_i8_pk;
+        auto & pq = backend_ctx->prealloc_fa_cm_i8_pq;
+        auto & gn = backend_ctx->prealloc_fa_cm_i8_gain;
+        auto & k8 = backend_ctx->prealloc_fa_cm_i8_k8;
+        auto & qg = backend_ctx->prealloc_fa_cm_i8_qg;
+        pk.allocate(backend_ctx->context, (size_t) ns_k * n_head_kv * dk * sizeof(float));
+        pq.allocate(backend_ctx->context, (size_t) ns_q * n_head * dk * sizeof(float));
+        gn.allocate(backend_ctx->context, (size_t) n_head_kv * (dk + 32) * sizeof(float));
+        k8.allocate(backend_ctx->context, (size_t) n_head_kv * n_kv * dk);
+        qg.allocate(backend_ctx->context, (size_t) n_head * n_q * q_row);
+        const size_t nc = dk / 16;
+        auto r64 = [](size_t x) { return (x + 63) / 64 * 64; };
+        auto run = [&](cl_kernel kp, size_t g0, size_t g1) {
+            size_t g[3] = { r64(g0), g1, 1 }, l[3] = { 64, 1, 1 };
+            backend_ctx->enqueue_ndrange_kernel(kp, 2, g, l, dst);
+        };
+        cl_uint ai = 0;
+        cl_kernel kp = f8.i8_pre[0];
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_mem),   &buf_k));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_ulong), &offk));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_ulong), &nbk1));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_ulong), &nbk2));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_mem),   &pk.buffer));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(int),      &n_kv));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(int),      &n_head_kv));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_int),   &ns_k));
+        run(kp, ns_k * nc, n_head_kv);
+        ai = 0;
+        kp = f8.i8_pre[1];
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_mem),   &buf_q));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_ulong), &offq));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_ulong), &nbq1));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_ulong), &nbq2));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_mem),   &pq.buffer));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(int),      &n_q));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(int),      &n_head));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_int),   &ns_q));
+        run(kp, ns_q * nc, n_head);
+        ai = 0;
+        kp = f8.i8_pre[2];
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_mem),   &pk.buffer));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_mem),   &pq.buffer));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_mem),   &gn.buffer));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(int),      &n_head));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(int),      &n_head_kv));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_int),   &ns_k));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_int),   &ns_q));
+        run(kp, 64, n_head_kv);
+        ai = 0;
+        kp = f8.i8_pre[3];
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_mem),   &buf_k));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_ulong), &offk));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_ulong), &nbk1));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_ulong), &nbk2));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_mem),   &gn.buffer));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_mem),   &k8.buffer));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(int),      &n_kv));
+        run(kp, n_kv * nc, n_head_kv);
+        ai = 0;
+        kp = f8.i8_pre[4];
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_mem),   &buf_q));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_ulong), &offq));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_ulong), &nbq1));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_ulong), &nbq2));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_mem),   &gn.buffer));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_mem),   &qg.buffer));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(int),      &n_q));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(int),      &n_head));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(int),      &n_head_kv));
+        run(kp, n_q * nc, n_head);
+        // FA reads the scaled Q
+        kn    = f8.i8;
+        buf_q = qg.buffer;
+        offq  = 0;
+        nbq1  = (cl_ulong) q_row;
+        nbq2  = nbq1 * n_q;
+        dv_waves = dv == 512 ? 4 : dv == 256 ? 2 : 1;
+    }
     cl_uint a = 0;
-    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_mem),   &eq->data_device));
+    CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_mem),   &buf_q));
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_ulong), &offq));
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_ulong), &nbq1));
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_ulong), &nbq2));
@@ -3997,8 +4124,12 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(float),    &m0));
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(float),    &m1));
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(int),      &n_head_log2));
+    if (i8) {
+        CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_mem), &backend_ctx->prealloc_fa_cm_i8_k8.buffer));
+    }
 
-    size_t lws[3] = { (size_t) (fk.shared_s ? 64 * fk.ndv : 64), 1, 1 };
+    // the int8 kernel's DV waves (head 256 and 512) form one work group
+    size_t lws[3] = { (size_t) (i8 ? 64 * dv_waves : fk.shared_s ? 64 * fk.ndv : 64), 1, 1 };
     size_t gws[3] = { (size_t) n_rowwg * 64 * dv_waves, (size_t) (F == 1 ? n_head : n_head_kv) * n_slices, (size_t) n_split };
     if (use_vec) {
         lws[0] = 64;

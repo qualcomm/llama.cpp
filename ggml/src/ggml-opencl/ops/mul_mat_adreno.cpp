@@ -183,9 +183,8 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
             if (hd_env && !strstr(hd_env, std::to_string(hd).c_str())) {
                 continue;
             }
-            if (ti == 0 && hd == 512) {
-                continue; // f16 DK 512 goes to the generic kernels
-            }
+            // f16 DK 512: only the int8 prefill build below, the rest goes to the generic kernels
+            const bool i8_only = ti == 0 && hd == 512;
             if (ti != 0 && (hi == 4 || hi == 6)) {
                 continue; // 80, 112: f16 K/V only (not a whole number of q8_0 / q4_0 blocks)
             }
@@ -195,6 +194,9 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
             const std::string hopts = opts + " -cl-fast-relaxed-math" + kv_defs[ti] + " -DDK=" + std::to_string(dk) +
                 (dk != hd ? " -DDR=" + std::to_string(hd) : "") + (dv != hd ? " -DDVO=" + std::to_string(dv) : "");
             auto build = [&](const char * defs, cl_kernel * kn, cl_kernel * kr, cl_kernel * kv = nullptr, cl_kernel * kd = nullptr) {
+                if (i8_only) {
+                    return;
+                }
                 cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), hopts + defs, false);
                 if (!prog) {
                     return;
@@ -234,6 +236,22 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
             }
             if (hd == 256) {
                 build(" -DFA_DV_SPLIT", &fk.prefill, nullptr);
+            }
+            // int8 Q K^T variant, GGML_OPENCL_FA_COOPMAT_I8=0 disables it
+            if (ggml_cl_fa_coopmat_i8_enabled() && ti == 0 && dv == hd && (hd == 128 || hd == 256 || hd == 512)) {
+                cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(),
+                    hopts + " -DFA_QK_I8" + (hd == 256 ? " -DFA_DV_SPLIT" : ""), false);
+                if (prog) {
+                    // DK 512 reads Q as int8 rows
+                    const char * pre_names[5] = { "kernel_fa_i8_kstat", "kernel_fa_i8_qstat", "kernel_fa_i8_gain",
+                                                  "kernel_fa_i8_kpack", hd == 512 ? "kernel_fa_i8_qpack" : "kernel_fa_i8_qgain" };
+                    CL_CHECK((fk.i8 = clCreateKernel(prog, "kernel_fa_coopmat", &err), err));
+                    for (int pi = 0; pi < 5; pi++) {
+                        CL_CHECK((fk.i8_pre[pi] = clCreateKernel(prog, pre_names[pi], &err), err));
+                    }
+                    CL_CHECK(clReleaseProgram(prog));
+                    GGML_LOG_CONT(".");
+                }
             }
             fk.ndv = dv == 512 ? 4 : 1;
         }
