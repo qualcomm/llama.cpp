@@ -2561,6 +2561,7 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
     if (ops.size() == 2 && ops.begin()[0] == GGML_OP_RMS_NORM && ops.begin()[1] == GGML_OP_MUL) {
         const ggml_tensor *rms_norm = cgraph->nodes[node_idx];
         const ggml_tensor *mul      = cgraph->nodes[node_idx+1];
+        const ggml_tensor *w        = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
 
         if (rms_norm->src[0]->type != GGML_TYPE_F32 || rms_norm->type != GGML_TYPE_F32) {
             return false;
@@ -2576,6 +2577,10 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
         // if rms_norm is the B operand, then we don't handle broadcast
         if (rms_norm == mul->src[1] &&
             !ggml_are_same_shape(mul->src[0], rms_norm)) {
+            return false;
+        }
+        // the kernel reads w as float4 and broadcasts it by whole float4s
+        if (w->ne[0] % 4 != 0) {
             return false;
         }
 
@@ -2602,6 +2607,11 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
         if (!ggml_is_contiguous(norm->src[0]) || !ggml_is_contiguous(w) || !ggml_is_contiguous(b)) {
             return false;
         }
+        // the kernel writes the norm's shape and reads full w and b rows (rows may broadcast)
+        if (!ggml_are_same_shape(add, norm) ||
+            w->ne[0] != norm->ne[0] || b->ne[0] != norm->ne[0]) {
+            return false;
+        }
     } else if (ops.size() == 3 && ops.begin()[0] == GGML_OP_RMS_NORM && ops.begin()[1] == GGML_OP_MUL && ops.begin()[2] == GGML_OP_ADD) {
         // rms_norm(x) * w + b, fused. Dominant residual pattern on Gemma
         // matformers (post_attention_norm / post_ffw_norm). Mirrors the
@@ -2622,6 +2632,10 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
         }
 
         if (rms_norm->src[0]->ne[0] % 4 != 0) {
+            return false;
+        }
+        // the kernel reads w as float4 and broadcasts it by whole float4s
+        if (w->ne[0] % 4 != 0) {
             return false;
         }
 
@@ -2665,6 +2679,10 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
         }
 
         if (rms_norm->src[0]->ne[0] % 4 != 0) {
+            return false;
+        }
+        // the kernel reads w as float4 and broadcasts it by whole float4s
+        if (w->ne[0] % 4 != 0) {
             return false;
         }
 
