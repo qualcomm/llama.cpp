@@ -823,15 +823,16 @@ kernel void kernel_fa_vec_dec(
 #define FA_I8_GS (DR + 32)
 #define FA_I8_NC (DR / 16)
 
-// amax |K| per dim over one split of the KV rows
+// amax |K| per dim over one split of the KV rows. Work items in KV row order, as in kernel_fa_i8_kpack.
 kernel void kernel_fa_i8_kstat(
         global const char * k, ulong offk, ulong nbk1, ulong nbk2,
         global float * part_k,
         int n_kv, int n_head_kv, int n_split
 ) {
     const int c  = get_global_id(0) % FA_I8_NC;
-    const int s  = get_global_id(0) / FA_I8_NC;
-    const int hk = get_global_id(1);
+    const int r  = get_global_id(0) / FA_I8_NC;
+    const int hk = r % n_head_kv;
+    const int s  = r / n_head_kv;
     if (s >= n_split) {
         return;
     }
