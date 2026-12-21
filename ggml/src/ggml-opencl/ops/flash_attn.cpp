@@ -312,6 +312,12 @@ static bool ggml_opencl_fa_shuffle_ok(const ggml_backend_opencl_context * backen
     return backend_ctx->has_subgroup_shuffle && !a7x_old_e031;
 }
 
+// Whether the indexed sub_group_shuffle (KHR only; cl_qcom_subgroup_shuffle has no indexed form)
+// compiles. The A7X compiler without cl_khr_subgroup_shuffle rejects it as an implicit declaration.
+static bool ggml_opencl_fa_indexed_shuffle_ok(const ggml_backend_opencl_context * backend_ctx) {
+    return backend_ctx->has_khr_subgroup_shuffle || backend_ctx->adreno_gen != ADRENO_GPU_GEN::A7X;
+}
+
 static std::string ggml_opencl_fa_compile_opts(ggml_backend_opencl_context * backend_ctx,
                                                 const ggml_opencl_fa_dim * cfg,
                                                 ggml_opencl_fa_variant variant) {
@@ -2044,8 +2050,9 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
                     const char * e = getenv("GGML_OPENCL_FA_Q8_MASK_SG");
                     return !(e && e[0] == '0');
                 }();
+                // The staging uses the indexed KHR sub_group_shuffle.
                 const std::string opts_q8_masksg =
-                    (q8_maskb_on && q8_masksg_on) ? " -D FA_CL_MASK_SG=1" : "";
+                    (q8_maskb_on && q8_masksg_on && ggml_opencl_fa_indexed_shuffle_ok(backend_ctx)) ? " -D FA_CL_MASK_SG=1" : "";
                 const std::string opts_q8_g8c16 = opts +
                     " -D MQ_GQA=8 -D MQ_NSG=2 -D MQ_NSG_SPLIT=2 -D FA_CL_C=16" +
                     (q8_mhred_on ? " -D FA_CL_MHRED=1" : "") + opts_q8_maskb + opts_q8_masksg +
@@ -2219,6 +2226,10 @@ static bool ggml_opencl_ensure_fa_quant_split_override(
     }
     if (!is_q8_0 && backend_ctx->fa.f32_q4_0_split.count(dk_dv)) {
         return true;
+    }
+    // A non-power-of-2 N_SPLIT reduces with the indexed KHR sub_group_shuffle.
+    if ((quant_n_split & (quant_n_split - 1)) != 0 && !ggml_opencl_fa_indexed_shuffle_ok(backend_ctx)) {
+        return false;
     }
 
     const ggml_opencl_fa_variant variant = is_q8_0 ? FA_VARIANT_Q8_0_SPLIT : FA_VARIANT_Q4_0_SPLIT;
