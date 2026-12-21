@@ -3833,7 +3833,6 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
                          ggml_cl_fa_coopmat_i8_rows(512, (int) q->ne[1], (int) k->ne[1]);
     const bool qdeq = qdeq_env && k->type != GGML_TYPE_F16 && q->ne[1] >= 64 &&
                       (q->ne[0] != 512 ? f0.plain != nullptr : f16_512) &&
-                      backend_ctx->fa.fa_coopmat[0][hd_idx].plain != nullptr &&
                       backend_ctx->fa.fa_coopmat[ggml_cl_fa_coopmat_kv_idx(k->type)][hd_idx].deq != nullptr;
     const auto & fk = backend_ctx->fa.fa_coopmat[qdeq ? 0 : ggml_cl_fa_coopmat_kv_idx(k->type)][hd_idx];
     if (fk.plain == nullptr && (fk.i8 == nullptr || q->ne[0] != 512)) {
@@ -3877,6 +3876,12 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     if (use_vec) {
         n_split = std::max(1, std::min(n_kv / 128, (512 + n_head_kv - 1) / n_head_kv));
         kv_per_split = ((n_kv / 64 + n_split - 1) / n_split) * 64;
+    }
+
+    // f16 DK 512 is only here for the int8 kernel, which takes the whole KV
+    if (fk.plain == nullptr) {
+        n_split = 1;
+        kv_per_split = n_kv;
     }
 
     auto * eq = (ggml_tensor_extra_cl *) q->extra;
