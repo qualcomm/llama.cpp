@@ -301,6 +301,17 @@ static std::string ggml_opencl_fa_kernel_src(ggml_opencl_fa_variant v) {
 #endif
 }
 
+// Whether flash attention may use subgroup shuffles (the cluster-parallel c8/c16/c32 decode
+// kernels and the shuffle split-tile paths). A7X with E031 older than E031.41 (seen on
+// E031.38.11.14) gives wrong results with c8, so leave every shuffle variant out there.
+static bool ggml_opencl_fa_shuffle_ok(const ggml_backend_opencl_context * backend_ctx) {
+    const auto & ver = backend_ctx->adreno_cl_compiler_version;
+    const bool a7x_old_e031 = backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X &&
+                              ver.type == ADRENO_CL_COMPILER_TYPE::E031 &&
+                              !ver.newer_than_or_same(ADRENO_CL_COMPILER_TYPE::E031, 41, 0, 0);
+    return backend_ctx->has_subgroup_shuffle && !a7x_old_e031;
+}
+
 static std::string ggml_opencl_fa_compile_opts(ggml_backend_opencl_context * backend_ctx,
                                                 const ggml_opencl_fa_dim * cfg,
                                                 ggml_opencl_fa_variant variant) {
@@ -327,7 +338,7 @@ static std::string ggml_opencl_fa_compile_opts(ggml_backend_opencl_context * bac
     // kernel (q1_vec_mq_split_c8) in the plain F32_F16 program. Without it the
     // c8 kernel is compiled out (HAS_SUBGROUP_SHUFFLE guard) and dispatch
     // falls back to the baseline mq_split.
-    if ((is_split || variant == FA_VARIANT_F32_F16) && backend_ctx->has_subgroup_shuffle) {
+    if ((is_split || variant == FA_VARIANT_F32_F16) && ggml_opencl_fa_shuffle_ok(backend_ctx)) {
         opts += backend_ctx->has_qcom_subgroup_shuffle
             ? " -D cl_qcom_subgroup_shuffle=1"
             : " -D cl_khr_subgroup_shuffle=1";
@@ -1461,12 +1472,10 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
             // (Qwen3-4B) / +3.2% (Llama-3-8B), X1E +18.0%, A8X +61/+42/+33% on
             // Qwen3-4B / Llama-3-8B / Mistral-7B; on the A8X it also makes FA-on
             // beat FA-off on this shape for the first time.
-            // No device gate is needed because those three families are the only
-            // ones that reach this dispatch: A7X declines every mixed and
-            // quantized FA combination above (compiler SIGSEGV) and E17 declines
-            // FLASH_ATTN_EXT outright, so the kernel is unreachable on the 740
-            // and the 850 -- both confirmed on device.
-            if (!fa_decode_only && dk == 128 && dv == 128 && backend_ctx->has_subgroup_shuffle &&
+            // No device gate: E17 declines FLASH_ATTN_EXT outright, so the kernel is
+            // unreachable on the 850. The A7X reaches it since its mixed and quantized
+            // FA declines were dropped (#34836); A7X with E031 < .41 has no shuffle FA.
+            if (!fa_decode_only && dk == 128 && dv == 128 && ggml_opencl_fa_shuffle_ok(backend_ctx) &&
                 !(getenv("GGML_OPENCL_FA_HS_GQA4") && getenv("GGML_OPENCL_FA_HS_GQA4")[0] == '0')) {
                 const std::string opts_hs4 = opts +
                     " -D FA_MQ_ONLY -D MQ_GQA=2 -D MQ_NSG=2 -D MQ_NSG_SPLIT=2"
@@ -1490,7 +1499,7 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
                     clReleaseProgram(prog_hs4);
                 }
             }
-            if (!fa_decode_only && dk == 64 && dv == 64 && backend_ctx->has_subgroup_shuffle) {
+            if (!fa_decode_only && dk == 64 && dv == 64 && ggml_opencl_fa_shuffle_ok(backend_ctx)) {
                 // Fold the 8 per-head cluster butterflies into one halving
                 // butterfly: 15 shuffles per KV row instead of 32, with the
                 // rounds ordered so each head's summation tree is unchanged
@@ -1676,7 +1685,7 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
             // X1-85 (~6 GB per-context cap) can hold it, so the per-op number is
             // what carries the other two generations.
             if (!fa_decode_only && dk == 128 && dv == 128 &&
-                backend_ctx->has_subgroup_shuffle &&
+                ggml_opencl_fa_shuffle_ok(backend_ctx) &&
                 !ggml_cl_env_flag_zero("GGML_OPENCL_FA_G8_HS_DK128")) {
                 // Two workgroups per KV head (MQ_GQA=4), with the fused multi-head
                 // cluster reduce (FA_CL_MHRED: 8 shuffles per KV row instead of 16,
@@ -1743,7 +1752,7 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
             // carry 16 in-flight rows per WG (baseline WG has 4). FA_MQ_ONLY
             // keeps these compiles minimal; skipped when the stock program c8
             // registered (some other device) or shuffles are absent.
-            if (!fa_decode_only && backend_ctx->has_subgroup_shuffle &&
+            if (!fa_decode_only && ggml_opencl_fa_shuffle_ok(backend_ctx) &&
                 backend_ctx->fa.f32_f16_q1_vec_mq_split_c8.count({dk, dv}) == 0) {
                 // Fused multi-head cluster reduce for the GQA4 program too: at
                 // DK=128 the cluster kernel sits at exactly 512 B/WI and spends
@@ -1778,7 +1787,7 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
             // FA_CL_C=32 g8 program for the DK=DV=256 GQA=8 class
             // (Qwen3.5/3.6-35B-A3B). Only compiled at (256,256): the wide
             // cluster is pointless at DK=128 and underflows below DV=128.
-            if (!fa_decode_only && backend_ctx->has_subgroup_shuffle &&
+            if (!fa_decode_only && ggml_opencl_fa_shuffle_ok(backend_ctx) &&
                 dk == 256 && dv == 256) {
                 const std::string opts_g8_c32 = opts + " -D FA_MQ_ONLY -D MQ_GQA=8 -D MQ_NSG=2 -D MQ_NSG_SPLIT=2 -D FA_CL_C=32";
                 cl_program prog_g8_c32 = build_program_from_source_ex_cached(
@@ -1798,7 +1807,7 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
                     clReleaseProgram(prog_g8_c32);
                 }
             }
-            if (!fa_decode_only && backend_ctx->has_subgroup_shuffle &&
+            if (!fa_decode_only && ggml_opencl_fa_shuffle_ok(backend_ctx) &&
                 backend_ctx->fa.f32_f16_q1_vec_mq_split_g8_c8.count({dk, dv}) == 0) {
                 const std::string opts_g8_c8_ns2 = opts + " -D FA_MQ_ONLY -D MQ_GQA=8 -D MQ_NSG=2 -D MQ_NSG_SPLIT=2 -D FA_CL_C=" + fa_cl_c_g8_val;
                 cl_program prog_g8_c8 = build_program_from_source_ex_cached(
@@ -1823,7 +1832,7 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
             // valid at MQ_GQA=1 (1 Q head/KV head); it replaces the two-pass q1 that
             // otherwise runs at ~13 GFLOPS. o_acc[1][FA_CL_DV] is the smallest of any
             // c8 variant, so the stock WG (MQ_NSG=4 -> 128 on Intel) registers freely.
-            if (!fa_decode_only && backend_ctx->has_subgroup_shuffle &&
+            if (!fa_decode_only && ggml_opencl_fa_shuffle_ok(backend_ctx) &&
                 backend_ctx->gpu_family == INTEL && dk == 128 && dv == 128) {
                 const std::string opts_g1_c8 = opts + " -D FA_MQ_ONLY -D MQ_GQA=1";
                 cl_program prog_g1_c8 = build_program_from_source_ex_cached(
@@ -1952,7 +1961,7 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
                 }
             }
             // GQA=4 cluster-parallel program (NSG_SPLIT=2 / WG=128)
-            if (backend_ctx->has_subgroup_shuffle) {
+            if (ggml_opencl_fa_shuffle_ok(backend_ctx)) {
                 auto & m_c8_gqa4 = is_q8 ? backend_ctx->fa.f32_q8_0_q1_vec_mq_split_c8
                                          : backend_ctx->fa.f32_q4_0_q1_vec_mq_split_c8;
                 const std::string name_c8_gqa4 = name_q1 + "_vec_mq_split_c8";
@@ -1986,7 +1995,7 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
             // @d8192 and 3.23 -> 10.68 @d32768. Opt out with GGML_OPENCL_FA_Q8_C8_DK128=0.
             static const bool q8_c8_dk128 = !ggml_cl_env_flag_zero("GGML_OPENCL_FA_Q8_C8_DK128");
             if (is_q8 && ((dk == 64 && dv == 64) || (q8_c8_dk128 && dk == 128 && dv == 128)) &&
-                backend_ctx->has_subgroup_shuffle) {
+                ggml_opencl_fa_shuffle_ok(backend_ctx)) {
                 // Timing probes for the q8_0-vs-f16 decode gap. Numerically
                 // WRONG -- they delete a load and keep everything else -- so
                 // they measure where the gap lives, they do not ship.
@@ -2109,7 +2118,7 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
                 }
             }
             // Cluster-parallel q4_0 decode kernel
-            if (!is_q8 && backend_ctx->has_subgroup_shuffle) {
+            if (!is_q8 && ggml_opencl_fa_shuffle_ok(backend_ctx)) {
                 const std::string opts_c8 = opts + " -D MQ_GQA=8 -D MQ_NSG=2 -D MQ_NSG_SPLIT=2";
                 cl_program prog_c8 = build_program_from_source_ex_cached(
                     backend_ctx, src.c_str(), opts_c8,
@@ -2143,7 +2152,7 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
             // N_SPLIT>1 epilogue keeps m/l in local memory rather than in every
             // lane, which the partial emit cannot use, so require shuffle.
             static const bool tile_ksplit_build = ggml_cl_env_flag("GGML_OPENCL_FA_TILE_KSPLIT");
-            if (tile_ksplit_build && backend_ctx->has_subgroup_shuffle &&
+            if (tile_ksplit_build && ggml_opencl_fa_shuffle_ok(backend_ctx) &&
                 backend_ctx->fa.f32_f16_ksplit.count(dk_dv) == 0) {
                 const std::string opts_ks = opts +
                     " -D FA_TILE_KSPLIT=1 -D FA_TILE_NAME=flash_attn_f32_f16_ksplit";
@@ -2221,7 +2230,7 @@ static bool ggml_opencl_ensure_fa_quant_split_override(
     backend_ctx->fa.variant_attempted.insert(attempt_key);
 
     std::string shuffle_opts;
-    if (backend_ctx->has_subgroup_shuffle) {
+    if (ggml_opencl_fa_shuffle_ok(backend_ctx)) {
         shuffle_opts = backend_ctx->has_qcom_subgroup_shuffle
             ? " -D cl_qcom_subgroup_shuffle=1"
             : " -D cl_khr_subgroup_shuffle=1";
@@ -4495,9 +4504,9 @@ static bool ggml_cl_flash_attn_decompose(
     // So the win does not depend on the tuned kernels at all -- the fused tile
     // at dk>=256 is weak enough that even the generic GEMM beats it comfortably.
     //
-    // A7X (740) and E17 (850) never reach this function: supports_op declines
-    // f16-KV flash attention on both, so neither needs a predicate here.
-    // Checked, rather than assumed, before leaving them out.
+    // E17 (850) never reaches this function: supports_op declines f16-KV flash
+    // attention there. The A7X (740) does since #34836; it is not in measured_gen,
+    // so it keeps the fused tile unless the env forces the decomposition.
     static const int env_override = []{
         const char * e = getenv("GGML_OPENCL_FA_PREFILL_DECOMPOSE");
         if (e == nullptr || e[0] == '\0') return -1;
@@ -5587,8 +5596,8 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
         // model on the fleet, and an X1-class per-context allocation cap (~6 GB)
         // stops it loading at full offload there, so the shape is unreachable on
         // X1E in practice rather than untested-and-risky. FLASH_ATTN_EXT coverage
-        // does run there. A7X and E17 never reach this function at all --
-        // supports_op declines f16-KV flash attention on both.
+        // does run there. E17 never reaches this function -- supports_op declines
+        // f16-KV flash attention there. The A7X does since #34836.
         static const bool mqn_gqa2 = []{
             const char * e = getenv("GGML_OPENCL_FA_MQN_GQA2");
             return e == NULL || e[0] != '0';
@@ -5618,8 +5627,8 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
         // non-deterministically (d1024 aborted while d2048 ran) and the survivors
         // carry a +-20% spread. The shape is unreachable in practice on X1E
         // rather than untested-and-risky, and the aborts reproduce with this
-        // route off. A7X and E17 never reach this function at all -- supports_op
-        // declines f16-KV flash attention on both.
+        // route off. E17 never reaches this function -- supports_op declines
+        // f16-KV flash attention there. The A7X does since #34836.
         static const bool mqn_gqa16 = []{
             const char * e = getenv("GGML_OPENCL_FA_MQN_GQA16");
             return e == NULL || e[0] != '0';
@@ -5667,7 +5676,7 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
             return backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X;
         }();
         static const bool g16_hs = !ggml_cl_env_flag_zero("GGML_OPENCL_FA_G16_HS_DK128");
-        if (g16_hs && gqa == 16 && d_head_q == 128 && backend_ctx->has_subgroup_shuffle) {
+        if (g16_hs && gqa == 16 && d_head_q == 128 && ggml_opencl_fa_shuffle_ok(backend_ctx)) {
             ggml_opencl_ensure_fa_g16_hs(backend_ctx, d_head_q, d_head_v);
         }
         if (gqa == 4 || gqa == 8 || (gqa == 2 && mqn_gqa2) || (gqa == 16 && mqn_gqa16) ||
@@ -6807,7 +6816,9 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
         use_fd_mq  = true;
         fd_mq_wg   = 128;
     }
-    if (fd_k_split == NULL &&
+    // A7X: q1_vec is faster than q1_split at all measured n_kv, so do not switch to q1_split.
+    const bool fd_keep_q1_vec = use_q1_vec && backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X;
+    if (fd_k_split == NULL && !fd_keep_q1_vec &&
         n_q >= 1 && n_q <= fd_max_n_q && n_kv >= fd_split_min_kv && !is_causal &&
         // NB: DK=512 (Gemma-4 global) is intentionally NOT routed here. Measured
         // 2026-05-29: the scalar q1_split flash-decoding path regressed DK=512
