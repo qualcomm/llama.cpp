@@ -6136,6 +6136,7 @@ static void ggml_backend_opencl_exec_graph_nodes(ggml_backend_t backend, ggml_cg
     }
     // Feed the queue from a fast core; the driver's own threads were pinned at init.
     ggml_cl_pin_self pin;
+    backend_ctx->graph_serial++;
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
