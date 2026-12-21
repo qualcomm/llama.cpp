@@ -363,6 +363,16 @@ struct ggml_opencl_fa_kernels {
     ggml_cl_buffer prealloc_fa_cm_part_o;
     ggml_cl_buffer prealloc_fa_cm_part_ml;
     ggml_cl_buffer prealloc_fa_cm_zero_mask;   // one zero mask row, read when the op has no mask
+    // prefill: copies of the mask with a longer row pitch, each made once per graph (ggml_cl_fa_coopmat_mask_pad)
+    cl_kernel fa_cm_mask_pad = nullptr;
+    struct fa_cm_mask_copy {
+        ggml_cl_buffer      buf;
+        const ggml_tensor * mask  = nullptr;
+        uint64_t            graph = 0;
+        int                 n_q   = 0;
+        int                 n_kv  = 0;
+    } fa_cm_mask[2];
+    int fa_cm_mask_evict = 0;
     ggml_cl_buffer prealloc_fa_cm_k16;         // q8_0 / q4_0 prefill: K and V dequantized to f16
     ggml_cl_buffer prealloc_fa_cm_v16;
     ggml_cl_buffer prealloc_fa_cm_i8_pk;       // int8 FA: max |K| per dim and split
@@ -558,6 +568,7 @@ struct ggml_backend_opencl_context {
     }
     bool has_qcom_subgroup_shuffle = false;  // specifically cl_qcom_subgroup_shuffle
     bool disable_fusion;
+    uint64_t graph_serial = 0;                   // number of the graph_compute call being run
     bool fuse_mm_glu = true;                     // opt-out GGML_OPENCL_FUSE_MM_GLU=0 (byte-identical gate+up GEMV + GLU, q4_K FFN)
     bool fuse_rms_add = true;                    // opt-out GGML_OPENCL_FUSE_RMS_ADD=0 (fused rms_norm*w + residual)
     bool fuse_gdn_cache = true;                  // opt-out GGML_OPENCL_FUSE_GDN_CACHE=0 (gated_delta_net writes its snapshots into the cache)

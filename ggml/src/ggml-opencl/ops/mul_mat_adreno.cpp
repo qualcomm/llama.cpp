@@ -591,6 +591,9 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
                     if (kv) {
                         CL_CHECK((*kv = clCreateKernel(prog, "kernel_fa_vec_dec", &err), err));
                     }
+                    if (kv && backend_ctx->fa.fa_cm_mask_pad == nullptr) {
+                        CL_CHECK((backend_ctx->fa.fa_cm_mask_pad = clCreateKernel(prog, "kernel_fa_mask_pad", &err), err));
+                    }
                     if (kd) {
                         CL_CHECK((*kd = clCreateKernel(prog, "kernel_fa_coopmat_deq", &err), err));
                     }

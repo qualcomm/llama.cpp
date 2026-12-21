@@ -815,6 +815,23 @@ kernel void kernel_fa_vec_dec(
     }
     VEC_EACH(VEC_O_OUT)
 }
+
+// Copy of the mask with a row pitch of nbd1 bytes, one work item per 64 KV positions of a query row.
+kernel void kernel_fa_mask_pad(global const char * mask, ulong offm, ulong nbm1, global char * dst, ulong nbd1,
+        int n_q, int n_kv) {
+    const int nc = n_kv / 64;
+    const int i  = get_global_id(0) / nc;
+    const int c  = get_global_id(0) % nc;
+    if (i >= n_q) {
+        return;
+    }
+    global const ushort * s = (global const ushort *)(mask + offm + (ulong)i * nbm1) + c * 64;
+    global ushort * d = (global ushort *)(dst + (ulong)i * nbd1) + c * 64;
+    vstore16(vload16(0, s), 0, d);
+    vstore16(vload16(1, s), 1, d);
+    vstore16(vload16(2, s), 2, d);
+    vstore16(vload16(3, s), 3, d);
+}
 #endif
 
 #ifdef FA_QK_I8

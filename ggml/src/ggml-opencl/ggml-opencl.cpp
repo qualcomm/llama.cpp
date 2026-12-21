@@ -1532,6 +1532,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
 
     ggml_cl_pin_self pin;
+    backend_ctx->graph_serial++;
 
     // nodes folded into a later node's dispatch: the get_rows that gathers a
     // gated_delta_net input state runs before the gdn, so it is marked up front

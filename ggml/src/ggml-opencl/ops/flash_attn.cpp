@@ -3844,6 +3844,50 @@ bool ggml_cl_fa_coopmat_can_use(const ggml_backend_opencl_context * backend_ctx,
            ggml_is_contiguous(op);
 }
 
+// Prefill: the 64 query rows of a wave read their mask rows at the same KV position. llama pads n_kv to 256, so the
+// rows are a multiple of 512 B apart and those reads share a few cache sets; at 2048 and 4096 KV rows (4096 B and
+// 8192 B apart) one op takes 1.5-2x. The kernels read a copy with 64 B more per row instead, made once per graph
+// and mask. GGML_OPENCL_FA_COOPMAT_MASK_PAD=0 reads the mask in place.
+static void ggml_cl_fa_coopmat_mask_pad(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * mask, const ggml_tensor * dst,
+                                        int n_q, int n_kv, cl_mem & buf_m, cl_ulong & offm, cl_ulong & nbm1) {
+    static const bool on = [] { const char * e = getenv("GGML_OPENCL_FA_COOPMAT_MASK_PAD"); return !(e && e[0] == '0'); }();
+    cl_kernel kp = backend_ctx->fa.fa_cm_mask_pad;
+    const cl_ulong nbd1 = (cl_ulong) n_kv * sizeof(ggml_fp16_t) + 64;
+    if (!on || kp == nullptr || n_q < 64 || nbm1 % 128 == 64) {
+        return;
+    }
+    const uint64_t graph = backend_ctx->graph_serial;
+    auto * mc = backend_ctx->fa.fa_cm_mask;
+    int si = -1;
+    for (int i = 0; i < 2; i++) {
+        if (mc[i].mask == mask && mc[i].graph == graph && mc[i].n_q == n_q && mc[i].n_kv == n_kv) {
+            si = i;
+        }
+    }
+    if (si < 0) {
+        // a copy of an earlier graph first, else the two of this graph in turn
+        si = mc[0].graph != graph ? 0 : mc[1].graph != graph ? 1 : (backend_ctx->fa.fa_cm_mask_evict ^= 1);
+        mc[si].buf.allocate(backend_ctx->context, (size_t) n_q * nbd1);
+        mc[si].mask  = mask;
+        mc[si].graph = graph;
+        mc[si].n_q   = n_q;
+        mc[si].n_kv  = n_kv;
+        cl_uint ai = 0;
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_mem),   &buf_m));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_ulong), &offm));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_ulong), &nbm1));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_mem),   &mc[si].buf.buffer));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(cl_ulong), &nbd1));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(int),      &n_q));
+        CL_CHECK(clSetKernelArg(kp, ai++, sizeof(int),      &n_kv));
+        size_t g[3] = { ((size_t) n_q * (n_kv / 64) + 63) / 64 * 64, 1, 1 }, l[3] = { 64, 1, 1 };
+        backend_ctx->enqueue_ndrange_kernel(kp, 1, g, l, dst);
+    }
+    buf_m = mc[si].buf.buffer;
+    offm  = 0;
+    nbm1  = nbd1;
+}
+
 static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     auto * backend_ctx = (ggml_backend_opencl_context *) backend->context;
     const ggml_tensor * q    = dst->src[0];
@@ -3928,6 +3972,7 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
         buf_m = em->data_device;
         offm  = em->offset + mask->view_offs;
         nbm1  = mask->nb[1];
+        ggml_cl_fa_coopmat_mask_pad(backend_ctx, mask, dst, n_q, n_kv, buf_m, offm, nbm1);
     } else {
         auto & zm = backend_ctx->fa.prealloc_fa_cm_zero_mask;
         const size_t zm_size = (size_t) n_kv * sizeof(ggml_fp16_t);
