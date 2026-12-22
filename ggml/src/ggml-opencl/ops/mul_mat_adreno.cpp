@@ -5393,14 +5393,17 @@ static void ggml_cl_mul_mat_q4_0_f32_adreno_ila(ggml_backend_t backend, const gg
             // (840/850), where the M ceiling follows the noshuffle q4_0 split-K rule (2560).
             const bool is_x2e = backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E;
             const bool is_a8x = backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X;
+            // X1E takes the noshuffle rule as is (24 workgroups, M <= 2560): without the split the
+            // bin layout cost X1-85 decode 4% (Qwen3-4B Q4_0).
+            const bool is_x1e = backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E;
             static const int bin_split_wgs  = []{ const char * e = getenv("GGML_OPENCL_Q4_0_BIN_SPLITK_WGS");  return e ? atoi(e) : 0; }();
             static const int bin_split_maxm = []{ const char * e = getenv("GGML_OPENCL_Q4_0_BIN_SPLITK_MAXM"); return e ? atoi(e) : 0; }();
-            const int  target_wg = bin_split_wgs > 0 ? bin_split_wgs : (is_x2e ? 24 : 18);
+            const int  target_wg = bin_split_wgs > 0 ? bin_split_wgs : ((is_x2e || is_x1e) ? 24 : 18);
             const int  max_m     = bin_split_maxm > 0 ? bin_split_maxm : (is_x2e ? 4096 : 2560);
             const int  base_wg = (int)CEIL_DIV(M / 2, 64);
             int ksplit = (target_wg + base_wg - 1) / base_wg;
             ksplit = ksplit < 1 ? 1 : (ksplit > 8 ? 8 : ksplit);
-            const bool split = (is_x2e || is_a8x) && M <= max_m && ksplit > 1;
+            const bool split = (is_x2e || is_a8x || is_x1e) && M <= max_m && ksplit > 1;
             const size_t gx = (size_t)CEIL_DIV(M / 2, 64) * 64;
             if (split) {
                 backend_ctx->prealloc_splitk_partial.allocate(context, (size_t)ksplit * M * sizeof(float));
