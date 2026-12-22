@@ -1376,6 +1376,19 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
 
         CL_CHECK((backend_ctx->mul_mat.kernel_mul_mat_f32_f32 = clCreateKernel(cl_program_for_kernel(backend_ctx, kernel_src, compile_opts, backend_ctx->program_mul_mv_f32_f32, 1), "kernel_mul_mat_f32_f32", &err), err));
         CL_CHECK((backend_ctx->rms_norm.kernel_mul_mat_f32_f32_gelu = clCreateKernel(cl_program_for_kernel(backend_ctx, kernel_src, compile_opts, backend_ctx->program_mul_mv_f32_f32, 2), "kernel_mul_mat_f32_f32_gelu", &err), err));
+        // 2-row f32 GEMV for small f32 matrices on A8X (#31577); kept only with a 64-wide work-group.
+        if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X) {
+            cl_kernel k = clCreateKernel(cl_program_for_kernel(backend_ctx, kernel_src, compile_opts, backend_ctx->program_mul_mv_f32_f32, 3), "kernel_mul_mv_f32_f32_r2", &err);
+            size_t max_wg = 0;
+            if (err == CL_SUCCESS) {
+                CL_CHECK(clGetKernelWorkGroupInfo(k, backend_ctx->device, CL_KERNEL_WORK_GROUP_SIZE, sizeof(max_wg), &max_wg, nullptr));
+            }
+            if (err == CL_SUCCESS && max_wg >= 64) {
+                backend_ctx->mul_mat.kernel_mul_mv_f32_f32_r2 = k;
+            } else if (err == CL_SUCCESS) {
+                CL_CHECK(clReleaseKernel(k));
+            }
+        }
         GGML_LOG_CONT(".");
     }
 
@@ -6300,9 +6313,20 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
     // round-trips). Override with GGML_OPENCL_A7X_F32_LM_BYPASS=0.
     static const char * a7x_f32lm_env    = getenv("GGML_OPENCL_A7X_F32_LM_BYPASS");
     static const bool   a7x_f32lm_bypass = (a7x_f32lm_env == nullptr || a7x_f32lm_env[0] != '0');
+    // Small f32 matrices (block rotations) past the small-N GEMVs below (ne11 9..16) waste most
+    // of the 64-column tile; take the GEMV path instead (#31577). X2E uses the legacy f32 GEMV,
+    // A8X the 2-row one. GGML_OPENCL_F32_SMALL_MV=0 opts out.
+    static const bool f32_small_mv_env = !ggml_cl_env_flag_zero("GGML_OPENCL_F32_SMALL_MV");
+    const bool f32_use_mv = f32_small_mv_env &&
+                            (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ||
+                             (backend_ctx->mul_mat.kernel_mul_mv_f32_f32_r2 != nullptr && ne00 <= 512)) &&
+                            src0t == GGML_TYPE_F32 && src1t == GGML_TYPE_F32 &&
+                            ne00 >= 256 && ne00 <= 1024 && ne00 % 16 == 0 && ne01 <= 512 && ne11 > 8 && ne11 <= 16 &&
+                            ne02 == 1 && ne12 == 1 && ne13 == 1 &&
+                            ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && (offset0 | offset1) % 16 == 0;
     if (src1t == GGML_TYPE_F32 &&
         ne00 % 16 == 0 &&
-        ne11 > 1 &&
+        ne11 > 1 && !f32_use_mv &&
         !(a7x_f32lm_bypass && src0t == GGML_TYPE_F32 && ne11 > 8 &&
           backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X)) {
         switch(src0t) {
@@ -8896,6 +8920,9 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
             //GGML_ASSERT(ne02 == ne12);
             GGML_ASSERT(src1t == GGML_TYPE_F32);
             kernel = backend_ctx->mul_mat.kernel_mul_mat_f32_f32;
+            if (f32_use_mv && backend_ctx->mul_mat.kernel_mul_mv_f32_f32_r2 != nullptr) {
+                kernel = backend_ctx->mul_mat.kernel_mul_mv_f32_f32_r2;
+            }
             nrows = 4;
 
             if (backend_ctx->gpu_family == INTEL) {
@@ -11865,8 +11892,9 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
             backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
         } else {
             int64_t ny = (ne11 + nrows - 1)/nrows;
+            int64_t nx = kernel == backend_ctx->mul_mat.kernel_mul_mv_f32_f32_r2 ? CEIL_DIV(ne01, 2) : ne01;
 
-            size_t global_work_size[] = {(size_t)ne01*nth0, (size_t)ny*nth1, (size_t)ne12*ne13};
+            size_t global_work_size[] = {(size_t)nx*nth0, (size_t)ny*nth1, (size_t)ne12*ne13};
             size_t local_work_size[] = {(size_t)nth0, (size_t)nth1, 1};
 
             backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
