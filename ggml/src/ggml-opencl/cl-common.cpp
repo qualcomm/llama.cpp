@@ -682,6 +682,12 @@ bool use_adreno_kernels(const ggml_backend_opencl_context *backend_ctx, const gg
         threshold_ne0 = 128;
         threshold_ne1 = 128;
     }
+    // A7X takes 128 whatever the compiler: gemma-4 E2B's 256-row K/V weights then run the
+    // Adreno GEMM, 740 pp256 2.5x. Models with no weight under 512 rows are unchanged.
+    if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X) {
+        threshold_ne0 = 128;
+        threshold_ne1 = 128;
+    }
     // The K floor on the X2 class and the X1E is 256: an MTP drafter's weights are all K = 256 (gemma-4-E4B's
     // 262144 x 256 q8_0 head ran the flat GEMV at 965 us per draft step against 567 us on the
     // Adreno GEMV, X2-90). Other parts keep 512 until measured. GGML_OPENCL_K_FLOOR_256=0/1 forces it.
