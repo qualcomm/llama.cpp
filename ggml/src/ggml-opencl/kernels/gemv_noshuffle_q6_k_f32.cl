@@ -16,6 +16,36 @@
 #define NSUBGROUPS 4
 #define SUBGROUP_SIZE 64
 
+// Q6K_BIN builds kernel_gemv_noshuffle_q6_K_f32 over the bin (32b-transposed) plane: there
+// ql texel (4*k + w)*ne01 + row holds one row's K 8w..8w+7 of 32-block k, qh texel
+// (2*k + u)*ne01 + row its K 16u..16u+15, the scales stay row-major (ne00/16 a row) and d is
+// laid out as here. The loads rebuild this layout's row-pair texels (low half the even row),
+// so the dequant below is unchanged.
+#ifdef Q6K_BIN
+#define Q6K_BIN_LD_S(r) {                                                                   \
+    global const ushort * q6s = (global const ushort *)src0_s;                              \
+    r = as_char4((ushort2)(q6s[(2 * gid_s) * (ne00 / 32) + k],                              \
+                           q6s[(2 * gid_s + 1) * (ne00 / 32) + k])); }
+#define Q6K_BIN_LD_QL(r, H) {                                                               \
+    const int  q6u = (4 * k + 2 * (H)) * ne01 + 2 * gid_s;                                  \
+    const uint a0  = read_imageui(src0_ql, q6u).x;                                          \
+    const uint a1  = read_imageui(src0_ql, q6u + 1).x;                                      \
+    const uint b0  = read_imageui(src0_ql, q6u + ne01).x;                                   \
+    const uint b1  = read_imageui(src0_ql, q6u + ne01 + 1).x;                               \
+    r.s0 = (a0 & 0xFFFFu) | (a1 << 16);                                                     \
+    r.s1 = (a0 >> 16)     | (a1 & 0xFFFF0000u);                                             \
+    r.s2 = (b0 & 0xFFFFu) | (b1 << 16);                                                     \
+    r.s3 = (b0 >> 16)     | (b1 & 0xFFFF0000u); }
+#define Q6K_BIN_LD_QH(r, H) {                                                               \
+    const int  q6v = (2 * k + (H)) * ne01 + 2 * gid_s;                                      \
+    const uint h0  = read_imageui(src0_qh, q6v).x;                                          \
+    const uint h1  = read_imageui(src0_qh, q6v + 1).x;                                      \
+    r.s0 = (ushort)(( h0        & 0xFFu) | ((h1 <<  8) & 0xFF00u));                         \
+    r.s1 = (ushort)(((h0 >>  8) & 0xFFu) | ( h1        & 0xFF00u));                         \
+    r.s2 = (ushort)(((h0 >> 16) & 0xFFu) | ((h1 >>  8) & 0xFF00u));                         \
+    r.s3 = (ushort)(( h0 >> 24)          | ((h1 >> 16) & 0xFF00u)); }
+#endif
+
 #define dequantize_block_acc_bcast_8_hi(total_sum, bits4, bits2, scale_d, scale_s, y) \
     float8 shared_y; \
     shared_y = sub_group_broadcast(y, 0); \
@@ -235,13 +265,21 @@ kernel void kernel_gemv_noshuffle_q6_K_f32(
 
     for (int k = kslice * nsg + grp; k < nb; k += ksplit * nsg) {
         reg_d = src0_d[gid_s + k/8 * line_stride_a];
+#ifdef Q6K_BIN
+        Q6K_BIN_LD_S(reg_s);
+#else
         reg_s = as_char4(src0_s[gid_s + k * line_stride_a]);
+#endif
 
         if (slid < 4) {
             reg_b.s0123 = read_imagef(src1, 0 + slid*2 + k*8);
             reg_b.s4567 = read_imagef(src1, 1 + slid*2 + k*8);
         }
 
+#ifdef Q6K_BIN
+        Q6K_BIN_LD_QL(reg_a_l, 0);
+        Q6K_BIN_LD_QH(reg_a_h, 0);
+#else
         reg_a_l.s0 = read_imageui(src0_ql, gid_s + k*block_stride_a + line_stride_a*0).x;
         reg_a_l.s1 = read_imageui(src0_ql, gid_s + k*block_stride_a + line_stride_a*1).x;
         reg_a_l.s2 = read_imageui(src0_ql, gid_s + k*block_stride_a + line_stride_a*2).x;
@@ -251,6 +289,7 @@ kernel void kernel_gemv_noshuffle_q6_K_f32(
         reg_a_h.s1 = as_ushort(read_imageh(src0_qh, gid_s + k*block_stride_a + line_stride_a*1).x);
         reg_a_h.s2 = as_ushort(read_imageh(src0_qh, gid_s + k*block_stride_a + line_stride_a*2).x);
         reg_a_h.s3 = as_ushort(read_imageh(src0_qh, gid_s + k*block_stride_a + line_stride_a*3).x);
+#endif
 
 #ifdef VECTOR_SUB_GROUP_BROADCAT
         dequantize_block_acc_bcast_8_hi(total_sum, as_ushort8(reg_a_l), as_uchar8(reg_a_h), reg_d, reg_s, reg_b);
@@ -258,6 +297,10 @@ kernel void kernel_gemv_noshuffle_q6_K_f32(
         dequantize_block_acc_bcast_1_hi(total_sum, as_ushort8(reg_a_l), as_uchar8(reg_a_h), reg_d, reg_s, reg_b);
 #endif // VECTOR_SUB_GROUP_BROADCAT
 
+#ifdef Q6K_BIN
+        Q6K_BIN_LD_QL(reg_a_l, 1);
+        Q6K_BIN_LD_QH(reg_a_h, 1);
+#else
         reg_a_l.s0 = read_imageui(src0_ql, gid_s + k*block_stride_a + line_stride_a*4).x;
         reg_a_l.s1 = read_imageui(src0_ql, gid_s + k*block_stride_a + line_stride_a*5).x;
         reg_a_l.s2 = read_imageui(src0_ql, gid_s + k*block_stride_a + line_stride_a*6).x;
@@ -267,6 +310,7 @@ kernel void kernel_gemv_noshuffle_q6_K_f32(
         reg_a_h.s1 = as_ushort(read_imageh(src0_qh, gid_s + k*block_stride_a + line_stride_a*5).x);
         reg_a_h.s2 = as_ushort(read_imageh(src0_qh, gid_s + k*block_stride_a + line_stride_a*6).x);
         reg_a_h.s3 = as_ushort(read_imageh(src0_qh, gid_s + k*block_stride_a + line_stride_a*7).x);
+#endif
 
 #ifdef VECTOR_SUB_GROUP_BROADCAT
         dequantize_block_acc_bcast_8_lo(total_sum, as_ushort8(reg_a_l), as_uchar8(reg_a_h), reg_d, reg_s, reg_b);
@@ -303,6 +347,7 @@ kernel void kernel_gemv_noshuffle_q6_K_f32(
     }
 }
 
+#ifndef Q6K_BIN
 // Multi-column (N=3) q6_K decode GEMV for the spec/MTP verify batch. Same idea
 // as the q4_K mc3: stay on the efficient GEMV path (subgroup broadcast, no
 // transpose) instead of the transposed-GEMM dead-zone. Each K-block's weights
@@ -436,3 +481,4 @@ kernel void kernel_gemv_noshuffle_q6_K_f32_mc3(
         if (n_cols > 3) { if (w0) dst[3*ne01 + gid*2 + 0] = acc.s6; if (w1) dst[3*ne01 + gid*2 + 1] = acc.s7; }
     }
 }
+#endif // Q6K_BIN

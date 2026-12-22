@@ -3588,6 +3588,19 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
 
         CL_CHECK((backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32 = clCreateKernel(prog, "kernel_gemv_noshuffle_q6_K_f32", &err), err));
         CL_CHECK((backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_mc3 = clCreateKernel(prog, "kernel_gemv_noshuffle_q6_K_f32_mc3", &err), err));
+
+        // The plain kernel over the bin plane (Q6K_BIN in the kernel source) for the bin q6_K
+        // decode at large M. Not fatal: without it that decode keeps the bin GEMV.
+        backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_bin = nullptr;
+        if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO) {
+            cl_program prog_bin = build_program_from_source_ex_cached(backend_ctx, kernel_src.c_str(),
+                                                                      CL_gemv_compile_opts + " -DQ6K_BIN", false);
+            if (prog_bin) {
+                backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_bin = clCreateKernel(prog_bin, "kernel_gemv_noshuffle_q6_K_f32", &err);
+                if (err != CL_SUCCESS) { backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_bin = nullptr; }
+                CL_CHECK(clReleaseProgram(prog_bin));
+            }
+        }
         if (getenv("GGML_OPENCL_MC3_PROBE")) {
             cl_ulong pm6 = 0, pm4 = 0; size_t wg6 = 0, wg4 = 0, mult = 0;
             clGetKernelWorkGroupInfo(backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_mc3, backend_ctx->device, CL_KERNEL_PRIVATE_MEM_SIZE, sizeof(pm6), &pm6, NULL);
@@ -12139,6 +12152,74 @@ static void ggml_cl_mul_mat_q6_K_f32_adreno_ila(ggml_backend_t backend, const gg
         static const int q6k_sb_env = []{ const char * e = getenv("GGML_OPENCL_Q6K_GEMV_SB"); return (e && e[0]) ? atoi(e) : -1; }();
         const bool use_q6k_sb = backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_k_f32_32b_trans_sb != nullptr &&
                                 (q6k_sb_env >= 0 ? q6k_sb_env != 0 : backend_ctx->adreno_850);
+
+        // Large M: the noshuffle two-rows-per-lane q6_K GEMV built over the bin plane. The gap it
+        // targets, X1-85 per call, bin GEMV vs noshuffle GEMV: 0.338 vs 0.287 ms at 2560 rows
+        // (gemma-4-E4B), 0.320 vs 0.273 (Qwen3-4B); the bin GEMV wins at 512 rows (0.0235 vs
+        // 0.0581) and 1024 (0.046 vs 0.061). The 2048 floor sits between. From 4096 rows it is
+        // slower than the bin GEMV on X1-85 (4096x14336 0.89 vs 0.86 ms, 6656x19968 2.47 vs 1.54),
+        // so it stops there. GGML_OPENCL_Q6_K_BIN_GEMV2_MIN_M / _MAX_M move the bounds,
+        // GGML_OPENCL_Q6_K_BIN_GEMV2=0 keeps the bin GEMV; the 850's super-block kernel keeps
+        // precedence. Split-K as for the noshuffle GEMV (X2E, GGML_OPENCL_Q6K_GEMV_SPLITK / _KSPLIT).
+        static const bool bin_gemv2_off  = ggml_cl_env_flag_zero("GGML_OPENCL_Q6_K_BIN_GEMV2");
+        static const int  bin_gemv2_minm = ggml_cl_env_int("GGML_OPENCL_Q6_K_BIN_GEMV2_MIN_M", 2048);
+        static const int  bin_gemv2_maxm = ggml_cl_env_int("GGML_OPENCL_Q6_K_BIN_GEMV2_MAX_M", 4096);
+        if (!bin_gemv2_off && !use_q6k_sb && M >= bin_gemv2_minm && M < bin_gemv2_maxm && (M % 2) == 0 && (K % 256) == 0 &&
+            backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_bin != nullptr) {
+            static const bool splitk_env_set = []{
+                const char * e = std::getenv("GGML_OPENCL_Q6K_GEMV_SPLITK");
+                return e && e[0] != '\0';
+            }();
+            static const bool splitk_env_on = []{
+                const char * e = std::getenv("GGML_OPENCL_Q6K_GEMV_SPLITK");
+                return !(e && e[0] == '0');
+            }();
+            const bool   splitk_on = splitk_env_set ? splitk_env_on : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+            const size_t gx        = (size_t)CEIL_DIV(M / 2, 64) * 64;
+            const int    ksplit    = splitk_on
+                ? ggml_cl_gemv_ksplit(backend_ctx, (int)(gx / 64), 4, MAX(1, MIN(8, K / 128)), "GGML_OPENCL_Q6K_GEMV_KSPLIT")
+                : 1;
+
+            cl_mem   out     = extrad->data_device;
+            cl_ulong out_off = offsetd;
+            if (ksplit > 1) {
+                backend_ctx->prealloc_splitk_partial.allocate(context, (size_t)ksplit * M * sizeof(float));
+                out     = backend_ctx->prealloc_splitk_partial.buffer;
+                out_off = 0;
+            }
+
+            cl_kernel kb = backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_bin;
+            CL_CHECK(clSetKernelArg(kb, 0, sizeof(cl_mem),   &extra0_q6_K->ql_img));
+            CL_CHECK(clSetKernelArg(kb, 1, sizeof(cl_mem),   &extra0_q6_K->qh_img));
+            CL_CHECK(clSetKernelArg(kb, 2, sizeof(cl_mem),   &extra0_q6_K->s));
+            CL_CHECK(clSetKernelArg(kb, 3, sizeof(cl_mem),   &extra0_q6_K->d));
+            CL_CHECK(clSetKernelArg(kb, 4, sizeof(cl_mem),   &b_img));
+            CL_CHECK(clSetKernelArg(kb, 5, sizeof(cl_mem),   &out));
+            CL_CHECK(clSetKernelArg(kb, 6, sizeof(cl_ulong), &out_off));
+            CL_CHECK(clSetKernelArg(kb, 7, sizeof(cl_int),   &ne00));
+            CL_CHECK(clSetKernelArg(kb, 8, sizeof(cl_int),   &ne01));
+            size_t lb[3] = { 64, 4, 1 };
+            size_t gb[3] = { gx, (size_t)(4 * ksplit), 1 };
+            backend_ctx->enqueue_ndrange_kernel(kb, 3, gb, lb, dst);
+
+            if (ksplit > 1) {
+                const cl_int ks_arg = ksplit;
+                cl_kernel kr = backend_ctx->mul_mat.kernel_gemv_splitk_reduce_f32;
+                CL_CHECK(clSetKernelArg(kr, 0, sizeof(cl_mem),   &out));
+                CL_CHECK(clSetKernelArg(kr, 1, sizeof(cl_mem),   &extrad->data_device));
+                CL_CHECK(clSetKernelArg(kr, 2, sizeof(cl_ulong), &offsetd));
+                CL_CHECK(clSetKernelArg(kr, 3, sizeof(cl_int),   &ne01));
+                CL_CHECK(clSetKernelArg(kr, 4, sizeof(cl_int),   &ks_arg));
+                size_t lr[3] = { 64, 1, 1 };
+                size_t gr[3] = { (size_t)CEIL_DIV(M, 64) * 64, 1, 1 };
+                backend_ctx->enqueue_ndrange_kernel(kr, 3, gr, lr, dst);
+            }
+
+            CL_CHECK(clReleaseMemObject(b_img));
+            CL_CHECK(clReleaseMemObject(b_sub_buf));
+            return;
+        }
+
         kernel = use_q6k_sb ? backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_k_f32_32b_trans_sb
                             : backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_k_f32_32b_trans;
         CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &extra0_q6_K->ql_img));
