@@ -1236,6 +1236,8 @@ struct ggml_opencl_mul_mat_kernels {
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_coopk_q4_k_q8_1_dp4a_tiled_c8 = nullptr;
     cl_kernel kernel_quant_a_q8_1_k4_tiled_c8 = nullptr;
+    cl_kernel kernel_gemm_coopk_q6_k_q8_1_dp4a_tiled_c8 = nullptr;
+    cl_kernel kernel_quant_a_q8_1_k4h_tiled_c8 = nullptr;
 #endif
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_cok8_q4_k_q8_1_dp4a_bin = nullptr;

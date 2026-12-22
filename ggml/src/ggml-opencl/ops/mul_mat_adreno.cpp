@@ -8778,6 +8778,59 @@ static bool ggml_cl_have_q4k_tiled_c8(ggml_backend_opencl_context * backend_ctx)
     return backend_ctx->mul_mat.kernel_gemm_coopk_q4_k_q8_1_dp4a_tiled_c8 != nullptr;
 }
 
+// kernel_gemm_coopk_q6_k_q8_1_dp4a_tiled_c8 and its activation quant, built on first use.
+// Opt-in, GGML_OPENCL_COOPK_Q6_K_TILED=1: it takes 5..8 columns from the dp4a tiled GEMM.
+static constexpr int q6k_tiled_c8_nsg = 4;
+
+static void ggml_cl_build_q6k_tiled_c8(ggml_backend_opencl_context * backend_ctx) {
+    if (ggml_cl_env_int("GGML_OPENCL_COOPK_Q6_K_TILED", 0) == 0) {
+        return;
+    }
+    cl_int err;
+    const std::string compile_opts = ggml_opencl_make_compile_opts(backend_ctx) +
+        " -DCOOPK_NSG=" + std::to_string(q6k_tiled_c8_nsg);
+#ifdef GGML_OPENCL_EMBED_KERNELS
+    const std::string kernel_src {
+        #include "gemm_coopk_q6_k_q8_1_dp4a_tiled_c8.cl.h"
+    };
+#else
+    const std::string kernel_src = read_file("gemm_coopk_q6_k_q8_1_dp4a_tiled_c8.cl");
+#endif
+    cl_program prog = build_program_from_source_ex_cached(backend_ctx, kernel_src.c_str(), compile_opts,
+        /*fatal=*/false, "q6_K tiled c8");
+    if (prog == nullptr) {
+        return;
+    }
+    cl_kernel gemm = clCreateKernel(prog, "kernel_gemm_coopk_q6_k_q8_1_dp4a_tiled_c8", &err);
+    if (err != CL_SUCCESS) {
+        gemm = nullptr;
+    }
+    cl_kernel quant = clCreateKernel(prog, "kernel_quant_a_q8_1_k4h", &err);
+    if (err != CL_SUCCESS) {
+        quant = nullptr;
+    }
+    CL_CHECK(clReleaseProgram(prog));
+    if (gemm == nullptr || quant == nullptr || backend_ctx->get_kernel_workgroup_size(quant) < 64 ||
+        backend_ctx->get_kernel_workgroup_size(gemm) < (size_t) 64 * q6k_tiled_c8_nsg) {
+        if (gemm)  { CL_CHECK(clReleaseKernel(gemm)); }
+        if (quant) { CL_CHECK(clReleaseKernel(quant)); }
+        return;
+    }
+    backend_ctx->mul_mat.kernel_gemm_coopk_q6_k_q8_1_dp4a_tiled_c8 = gemm;
+    backend_ctx->mul_mat.kernel_quant_a_q8_1_k4h_tiled_c8 = quant;
+    GGML_LOG_INFO("ggml_opencl: tiled q6_K c8 int8 GEMM loaded\n");
+}
+
+static bool ggml_cl_have_q6k_tiled_c8(ggml_backend_opencl_context * backend_ctx) {
+    if (!backend_ctx->q6k_tiled_c8_built) {
+        backend_ctx->q6k_tiled_c8_built = true;
+        if (backend_ctx->has_integer_dot_product) {
+            ggml_cl_build_q6k_tiled_c8(backend_ctx);
+        }
+    }
+    return backend_ctx->mul_mat.kernel_gemm_coopk_q6_k_q8_1_dp4a_tiled_c8 != nullptr;
+}
+
 // int8 c8 GEMM for a tiled (use_q4k_tiled / use_q6k_tiled) vocab weight at verify widths:
 // quantize the columns to q8_1, then the GEMM. ds_rows is the half8 rows per 32-K block.
 static bool ggml_cl_mul_mat_coopk_tiled_c8(ggml_backend_opencl_context * backend_ctx, cl_kernel gemm, cl_kernel quant,
@@ -12474,6 +12527,14 @@ void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             }
         }
         ggml_cl_mul_mat_q6_K_f32_adreno_ila(backend, src0, src1, dst);
+        return;
+    }
+
+    // tiled vocab weight at 5..8 columns (GGML_OPENCL_TILED_C8_MIN_N moves the floor)
+    if (ne1 >= 2 && use_q6k_tiled(backend_ctx, src0) && ggml_cl_have_q6k_tiled_c8(backend_ctx) &&
+        ggml_cl_mul_mat_coopk_tiled_c8(backend_ctx, backend_ctx->mul_mat.kernel_gemm_coopk_q6_k_q8_1_dp4a_tiled_c8,
+            backend_ctx->mul_mat.kernel_quant_a_q8_1_k4h_tiled_c8, (size_t) q6k_tiled_c8_nsg, 3,
+            { extra0_q6_K->ql, extra0_q6_K->qh, extra0_q6_K->s, extra0_q6_K->d }, 0xC0, 5, src0, src1, dst)) {
         return;
     }
 

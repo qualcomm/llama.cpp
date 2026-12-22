@@ -1807,6 +1807,7 @@ struct ggml_backend_opencl_context {
     // int8 GEMM for the tiled q4_K vocab head at verify widths
     int       q4k_tiled_c8_nsg   = 4;
     bool      q4k_tiled_c8_built = false;
+    bool      q6k_tiled_c8_built = false;
     cl_mem    coopk_c8_qa_image = nullptr;
     cl_mem    coopk_c8_qa_buffer = nullptr;
     size_t    coopk_c8_qa_image_bytes = 0;
