@@ -2050,14 +2050,17 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
                     const char * e = getenv("GGML_OPENCL_FA_Q8_MASK_SG");
                     return !(e && e[0] == '0');
                 }();
-                // The staging uses the indexed KHR sub_group_shuffle.
+                // The staging uses the indexed KHR sub_group_shuffle. Without it the c16 programs are not
+                // built: the broadcast mask without the staging got sinks wrong on the 740 (q8_0 dk64 GQA8
+                // decode), so those shapes take the other q8_0 kernels, as when the staging failed to compile.
+                const bool q8_c16_ok = !(q8_maskb_on && q8_masksg_on) || ggml_opencl_fa_indexed_shuffle_ok(backend_ctx);
                 const std::string opts_q8_masksg =
-                    (q8_maskb_on && q8_masksg_on && ggml_opencl_fa_indexed_shuffle_ok(backend_ctx)) ? " -D FA_CL_MASK_SG=1" : "";
+                    (q8_maskb_on && q8_masksg_on) ? " -D FA_CL_MASK_SG=1" : "";
                 const std::string opts_q8_g8c16 = opts +
                     " -D MQ_GQA=8 -D MQ_NSG=2 -D MQ_NSG_SPLIT=2 -D FA_CL_C=16" +
                     (q8_mhred_on ? " -D FA_CL_MHRED=1" : "") + opts_q8_maskb + opts_q8_masksg +
                     opts_q8_int + opts_q8_probe;
-                cl_program prog_q8_g8c16 = build_program_from_source_ex_cached(
+                cl_program prog_q8_g8c16 = !q8_c16_ok ? nullptr : build_program_from_source_ex_cached(
                     backend_ctx, src.c_str(), opts_q8_g8c16,
                     /*fatal=*/false, "fa q8_0 c16 GQA8 dk64", /*bin_size=*/0, backend_ctx->queue);
                 if (prog_q8_g8c16) {
@@ -2085,7 +2088,7 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
                     const char * e = getenv("GGML_OPENCL_FA_Q8_HEAD_SUB");
                     return !(e && e[0] == '0');
                 }();
-                if (q8_hs_on) {
+                if (q8_hs_on && q8_c16_ok) {
                     // dk=64 keeps FA_HEAD_SUB=2; dk=128 starts at 4, the measured optimum of the f16 dk128 GQA8
                     // head-split program (GGML_OPENCL_FA_Q8_HS_DK128_SUB = 2/4/8 overrides).
                     static const int q8_hs_dk128_sub = []{
