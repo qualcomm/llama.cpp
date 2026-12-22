@@ -3455,6 +3455,8 @@ struct ggml_backend_opencl_buffer_context {
 std::string read_file(const std::string & path);
 cl_program build_program_from_source_ex(cl_context ctx, cl_device_id dev, const char* program_buffer, const std::string &compile_opts, bool fatal, const char *tag = nullptr, size_t bin_size = 0, cl_command_queue retry_queue = nullptr);
 cl_program build_program_from_source(ggml_backend_opencl_context * backend_ctx, const char* program_buffer, const std::string &compile_opts, size_t bin_size = 0);
+cl_program build_program_from_source_cached_ex(ggml_backend_opencl_context * backend_ctx, const char * program_buffer,
+        const std::string & compile_opts, bool fatal, const char * tag, cl_command_queue retry_queue);
 cl_program build_program_from_binary(
         cl_context ctx, cl_device_id dev, const char * program_buffer,
         const std::string & compile_opts, size_t bin_size = 0);

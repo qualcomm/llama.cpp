@@ -325,6 +325,12 @@ cl_program build_program_from_source_ex_cached(
     return p;
 }
 
+// Upstream name for the cached build (#31484); same cache and key.
+cl_program build_program_from_source_cached_ex(ggml_backend_opencl_context * backend_ctx, const char * program_buffer,
+        const std::string & compile_opts, bool fatal, const char * tag, cl_command_queue retry_queue) {
+    return build_program_from_source_ex_cached(backend_ctx, program_buffer, compile_opts, fatal, tag, 0, retry_queue);
+}
+
 // Returns the program a kernel should be created from. Where a program may hold only one
 // kernel, each kernel is compiled from its own program, selected in the .cl source with
 // -DGGML_CL_ONLY=<idx> (idx being the kernel's position in the file). Everywhere else the
