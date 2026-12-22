@@ -2390,9 +2390,16 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
             gate->src[0]->ne[0] < 4096 && (gate->src[0]->ne[1] % 128) == 0) {
             return false;
         }
-        // q4_K bin kernel requires 32b transposed layout, not compatible with the fused gemv
-        if (use_q4_k_bin_kernels(backend_ctx, gate->src[0]) || use_q4_k_bin_kernels(backend_ctx, up->src[0])) {
-            return false;
+        // A weight in the bin (32b-transposed) layout needs the bin build of the fused kernel,
+        // and gate and up must share the layout. GGML_OPENCL_Q4_K_BIN_GEMV2=0 leaves them unfused.
+        {
+            static const bool bin_gemv2_off = ggml_cl_env_flag_zero("GGML_OPENCL_Q4_K_BIN_GEMV2");
+            const bool bin_g = use_q4_k_bin_kernels(backend_ctx, gate->src[0]);
+            const bool bin_u = use_q4_k_bin_kernels(backend_ctx, up->src[0]);
+            if ((bin_g || bin_u) && (bin_gemv2_off || !bin_g || !bin_u ||
+                                     backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_k_f32_glu_bin == nullptr)) {
+                return false;
+            }
         }
         // that noshuffle layout is only produced at set_tensor time when
         // use_adreno_kernels() accepts the weight (ne0 >= 512 && ne1 >= 512).

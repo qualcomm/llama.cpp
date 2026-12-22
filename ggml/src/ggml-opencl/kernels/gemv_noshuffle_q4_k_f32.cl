@@ -39,6 +39,24 @@ inline void get_scale_min_k4(
     }
 }
 
+// Weight fetch for lines J and J+1 of K-block k of rows 2*gid_s and 2*gid_s+1, as two noshuffle
+// texels (each: two rows x four K, low half the even row). Q4K_BIN reads the bin (32b-transposed)
+// plane instead, where texel (4*k + w)*M + row holds one row's eight K (word w of the block), and
+// rebuilds the same two texels from the halves of the two rows' words. d, dm and the scales have
+// the same layout in both planes.
+#ifdef Q4K_BIN
+#define Q4K_LD2(d0, d1, IMG, J) {                                                        \
+    const uint q4k_u  = (4 * k + ((J) >> 1)) * M + 2 * gid_s;                            \
+    const uint q4k_w0 = read_imageui(IMG, (int)(q4k_u    )).x;                            \
+    const uint q4k_w1 = read_imageui(IMG, (int)(q4k_u + 1)).x;                            \
+    d0 = (q4k_w0 & 0xFFFFu) | (q4k_w1 << 16);                                            \
+    d1 = (q4k_w0 >> 16)     | (q4k_w1 & 0xFFFF0000u); }
+#else
+#define Q4K_LD2(d0, d1, IMG, J) {                                                        \
+    d0 = read_imageui(IMG, (gid_s + k * BLOCK_STRIDE_A + LINE_STRIDE_A * (J))).x;        \
+    d1 = read_imageui(IMG, (gid_s + k * BLOCK_STRIDE_A + LINE_STRIDE_A * ((J) + 1))).x; }
+#endif
+
 #define dequantizeBlockAccum_ns_sgbroadcast_1_hi(total_sums, bits4, scale, minv, y) \
     float shared_y; \
     shared_y = sub_group_broadcast(y.s0, 0); \
@@ -296,20 +314,16 @@ kernel void kernel_gemv_noshuffle_q4_k_f32(
         }
 
         // load half weights for two blocks in consecutive rows
-        regA.s0 = read_imageui(src0_q, (gid_s + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 0)).x;
-        regA.s1 = read_imageui(src0_q, (gid_s + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 1)).x;
-        regA.s2 = read_imageui(src0_q, (gid_s + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 2)).x;
-        regA.s3 = read_imageui(src0_q, (gid_s + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 3)).x;
+        Q4K_LD2(regA.s0, regA.s1, src0_q, 0);
+        Q4K_LD2(regA.s2, regA.s3, src0_q, 2);
 #ifdef VECTOR_SUB_GROUP_BROADCAST
         dequantizeBlockAccum_ns_sgbroadcast_8_hi(totalSum, as_ushort8(regA), regS, regM, regB);
 #else
         dequantizeBlockAccum_ns_sgbroadcast_1_hi(totalSum, as_ushort8(regA), regS, regM, regB);
 #endif // VECTOR_SUB_GROUP_BROADCAST
 
-        regA.s0 = read_imageui(src0_q, (gid_s + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 4)).x;
-        regA.s1 = read_imageui(src0_q, (gid_s + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 5)).x;
-        regA.s2 = read_imageui(src0_q, (gid_s + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 6)).x;
-        regA.s3 = read_imageui(src0_q, (gid_s + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 7)).x;
+        Q4K_LD2(regA.s0, regA.s1, src0_q, 4);
+        Q4K_LD2(regA.s2, regA.s3, src0_q, 6);
 #ifdef VECTOR_SUB_GROUP_BROADCAST
         dequantizeBlockAccum_ns_sgbroadcast_8_lo(totalSum, as_ushort8(regA), regS, regM, regB);
 #else
@@ -446,15 +460,11 @@ kernel void kernel_gemv_noshuffle_q4_k_f32_glu(
             regB.s0123 = read_imagef(src1, (slid * 2 + k * 8));                                \
             regB.s4567 = read_imagef(src1, (1 + slid * 2 + k * 8));                            \
         }                                                                                      \
-        regA.s0 = read_imageui(Q, (gid_s + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 0)).x;           \
-        regA.s1 = read_imageui(Q, (gid_s + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 1)).x;           \
-        regA.s2 = read_imageui(Q, (gid_s + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 2)).x;           \
-        regA.s3 = read_imageui(Q, (gid_s + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 3)).x;           \
+        Q4K_LD2(regA.s0, regA.s1, Q, 0);                                                       \
+        Q4K_LD2(regA.s2, regA.s3, Q, 2);                                                       \
         DEQ_HI(SUM, as_ushort8(regA), regS, regM, regB);                                       \
-        regA.s0 = read_imageui(Q, (gid_s + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 4)).x;           \
-        regA.s1 = read_imageui(Q, (gid_s + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 5)).x;           \
-        regA.s2 = read_imageui(Q, (gid_s + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 6)).x;           \
-        regA.s3 = read_imageui(Q, (gid_s + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 7)).x;           \
+        Q4K_LD2(regA.s0, regA.s1, Q, 4);                                                       \
+        Q4K_LD2(regA.s2, regA.s3, Q, 6);                                                       \
         DEQ_LO(SUM, as_ushort8(regA), regS, regM, regB);                                       \
     }
 
@@ -493,6 +503,9 @@ kernel void kernel_gemv_noshuffle_q4_k_f32_glu(
         if (gid * 2 + 1 < M) dst[gid * 2 + 1] = glu_apply(glu_op, gateSum.s1, upSum.s1);
     }
 }
+
+// The bin build (Q4K_BIN) carries only the two kernels above.
+#ifndef Q4K_BIN
 
 // --- Dequant-once macros for the mc3 verify GEMV (Q4K_MC3_DEQUANT_ONCE) ---
 // The inline dequantizeBlockAccum_* macros recompute the dequantized weight
@@ -1278,3 +1291,5 @@ kernel void kernel_gemma4_perlayer_block_f32(
         }
     }
 }
+
+#endif // Q4K_BIN
