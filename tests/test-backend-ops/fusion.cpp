@@ -4759,6 +4759,15 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             false, 16, 8, false, false, true, false, { 1, 1 }));
     }
 
+    // Single-token q4_K gate/up + GLU on weights the OpenCL backend keeps in the bin layout
+    // (rows % 64 == 0, k % 256 == 0): a padded grid (2112 % 128 == 64), an E4B-sized FFN, and k >= 4096.
+    for (ggml_glu_op glu_op : { GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU }) {
+        for (auto [rows, k] : std::vector<std::pair<int64_t, int64_t>>{{2112, 2816}, {10240, 2560}, {6144, 4096}}) {
+            test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K, glu_op, 1, rows, k,
+                false, 1, 1, false, false, true, false, { 1, 1 }));
+        }
+    }
+
     // Fused gate/up + GLU on the MMQ path, only used if its tiling is efficient: ~1280 tiles per case, one case per type and GLU op.
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K,   GGML_GLU_OP_SWIGLU,        17, 81920, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q5_K,   GGML_GLU_OP_GEGLU,        150, 40960, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
