@@ -3671,6 +3671,16 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
         CL_CHECK((backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_tiled_mc3 =
             clCreateKernel(prog, "kernel_gemv_noshuffle_q6_K_f32_tiled_mc3", &err), err));
         CL_CHECK(clReleaseProgram(prog));
+        // N 5..8 GEMV, opt-in (GGML_OPENCL_Q6K_TILED_MC8=1); a build failure leaves it null
+        if (ggml_cl_env_int("GGML_OPENCL_Q6K_TILED_MC8", 0) != 0) {
+            cl_program prog8 = build_program_from_source_ex_cached(backend_ctx, kernel_src.c_str(),
+                compile_opts + " -DQ6K_TILED_MC8", /*fatal=*/false, "q6_K tiled mc8");
+            if (prog8 != nullptr) {
+                cl_kernel k = clCreateKernel(prog8, "kernel_gemv_noshuffle_q6_K_f32_tiled_mc8", &err);
+                backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_tiled_mc8 = err == CL_SUCCESS ? k : nullptr;
+                CL_CHECK(clReleaseProgram(prog8));
+            }
+        }
         GGML_LOG_CONT(".");
     }
 
@@ -12440,7 +12450,13 @@ void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         const char * e = std::getenv("GGML_OPENCL_Q6K_LMHEAD_MTP_DP4A");
         return !e || e[0] == '\0' || e[0] != '0';
     }();
-    const bool use_q6k_tiled_mc = q6k_mc3 && (ne1 >= 2 && ne1 <= 4) && (ne01 >= 32768) && use_q6k_tiled(backend_ctx, src0) && !q6k_mtp_dp4a;
+    const bool use_q6k_tiled_mc4 = q6k_mc3 && (ne1 >= 2 && ne1 <= 4) && (ne01 >= 32768) && use_q6k_tiled(backend_ctx, src0) && !q6k_mtp_dp4a;
+    // Verify widths 5..8: eight-column float GEMV instead of the dp4a tiled GEMM below.
+    // Opt-in until measured against it: GGML_OPENCL_Q6K_TILED_MC8=1.
+    static const bool q6k_tiled_mc8 = ggml_cl_env_int("GGML_OPENCL_Q6K_TILED_MC8", 0) != 0;
+    const bool use_q6k_tiled_mc8 = q6k_mc3 && q6k_tiled_mc8 && (ne1 >= 5 && ne1 <= 8) && (ne01 >= 32768) &&
+        backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_tiled_mc8 != nullptr && use_q6k_tiled(backend_ctx, src0);
+    const bool use_q6k_tiled_mc = use_q6k_tiled_mc4 || use_q6k_tiled_mc8;
 
     const bool use_bin = use_q6_k_bin_kernels(backend_ctx, src0);
 
@@ -12556,6 +12572,7 @@ void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X &&
                backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_0_f32_coopmat != nullptr);
         kernel = use_q6k_mc3      ? backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_mc3
+               : use_q6k_tiled_mc8 ? backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_tiled_mc8
                : use_q6k_tiled_mc ? backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_tiled_mc3
                : use_tiled        ? (q6k_tiled_h ? backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_tiled_h
                                                  : backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_tiled)
@@ -12578,7 +12595,7 @@ void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         CL_CHECK(clSetKernelArg(kernel, 7, sizeof(cl_int),   &ne00));
         CL_CHECK(clSetKernelArg(kernel, 8, sizeof(cl_int),   &ne01));
         if (use_q6k_tiled_mc || use_q6k_mc3) {
-            // mc3 / tiled_mc3 take the verify column count (2..4) as an extra arg.
+            // mc3 / tiled_mc3 / tiled_mc8 take the verify column count as an extra arg.
             CL_CHECK(clSetKernelArg(kernel, 9, sizeof(cl_int), &ne1));
         }
 
