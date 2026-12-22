@@ -2341,6 +2341,12 @@ static bool ggml_opencl_ensure_fa_quant_split_override(
     if ((quant_n_split & (quant_n_split - 1)) != 0 && !ggml_opencl_fa_indexed_shuffle_ok(backend_ctx)) {
         return false;
     }
+    // Without the KHR shuffle the N_SPLIT=3 split sums through local memory. That is
+    // faster than the non-split kernel on A7X only; on A6X it is slower.
+    if (backend_ctx->gpu_family == ADRENO && quant_n_split == 3 && !backend_ctx->has_khr_subgroup_shuffle &&
+        backend_ctx->adreno_gen != ADRENO_GPU_GEN::A7X) {
+        return false;
+    }
 
     const ggml_opencl_fa_variant variant = is_q8_0 ? FA_VARIANT_Q8_0_SPLIT : FA_VARIANT_Q4_0_SPLIT;
     const auto attempt_key = std::make_pair(variant, dk_dv);
