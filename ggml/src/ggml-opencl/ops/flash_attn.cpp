@@ -4521,8 +4521,9 @@ static bool ggml_cl_flash_attn_decompose(
     // at dk>=256 is weak enough that even the generic GEMM beats it comfortably.
     //
     // E17 (850) never reaches this function: supports_op declines f16-KV flash
-    // attention there. The A7X (740) does since #34836; it is not in measured_gen,
-    // so it keeps the fused tile unless the env forces the decomposition.
+    // attention there. The A7X (740) does since #34836, and takes dk>=128 like A8X, on the
+    // f16 GEMMs (its int8 GEMMs are slower): Qwen3-4B f16 KV pp512 105 -> 120, at depth 2048
+    // 35 -> 68.
     static const int env_override = []{
         const char * e = getenv("GGML_OPENCL_FA_PREFILL_DECOMPOSE");
         if (e == nullptr || e[0] == '\0') return -1;
@@ -4530,7 +4531,8 @@ static bool ggml_cl_flash_attn_decompose(
     }();
     const bool measured_gen = backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ||
                               backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X ||
-                              backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E;
+                              backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E ||
+                              backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X;
 
     const int n_q       = q->ne[1];
     const int n_kv      = k->ne[1];
@@ -4768,7 +4770,8 @@ static bool ggml_cl_flash_attn_decompose(
     const int dk64_min_nkv = dk64_min_nkv_env >= 0 ? dk64_min_nkv_env : std::max(1024, 2 * n_q);
     const bool dk64_ok = kqv_int8_possible && gqa_group && n_kv >= dk64_min_nkv;
     const int gen_min_dk = backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ? (dk64_ok ? 64 : 128)
-                         : backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X ? 128
+                         : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X ||
+                            backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X) ? 128
                          : 256;
     const int min_dk = min_dk_env > 0 ? min_dk_env : gen_min_dk;
     const bool measured_shape = dk >= min_dk;
@@ -4792,6 +4795,10 @@ static bool ggml_cl_flash_attn_decompose(
     }();
     if (n_q < min_n_q && !e17_dec && !ggml_cl_fa_decode_decompose(backend_ctx, q, k)) {
         FA_DECLINE("n_q");
+    }
+    // A7X only takes prefill batches: a verify-width batch gave NaN there (n_q 4, n_kv 2560).
+    if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X && n_q < 32 && env_override != 1) {
+        FA_DECLINE("n_q (a7x)");
     }
     // Except where the sinks gate keeps the KQ in f16 at head size <= 64 (gpt-oss, f16 KV): there
     // the MQ route wins below a 64-query batch (pp16 @ d4096 134.4 against 130.1 decomposed).
