@@ -1296,7 +1296,8 @@ bool enable_adreno_trans_weight_q5_K(const ggml_backend_opencl_context *backend_
 
 // Whether a bin weight layout is on: GGML_OPENCL_<type>_BIN=0 / =1 decides where set,
 // otherwise it is on for the X2E, the generation its speculative-verify and decode paths
-// were measured on, and off elsewhere.
+// were measured on, and for the X1E, where it is the only layout the prefill GEMMs read
+// (X1-85: pp512 2.0-2.4x, tg128 -4..-17%), and off elsewhere.
 static bool ggml_cl_bin_layout_on(const ggml_backend_opencl_context * backend_ctx, const char * env, bool coopmat = false,
                                   bool a8x = false) {
     const char * v = getenv(env);
@@ -1305,8 +1306,8 @@ static bool ggml_cl_bin_layout_on(const ggml_backend_opencl_context * backend_ct
     }
     // The 850's coopmat GEMM reads the bin layout. On the A8X parts (840) the bin layout is on
     // only for the types whose decode GEMV over it is measured there (q4_0, q4_K).
-    return backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || coopmat ||
-           (a8x && backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X);
+    return backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E ||
+           coopmat || (a8x && backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X);
 }
 
 // The noshuffle q4_K GEMV binds the whole weight as one image1d_buffer of
