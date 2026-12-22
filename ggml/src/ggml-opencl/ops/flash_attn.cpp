@@ -4478,12 +4478,14 @@ static bool ggml_cl_fa_decode_decompose(const ggml_backend_opencl_context * back
     return backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E && q->ne[0] == 512 && gqa >= 16 && k->ne[1] >= 4096;
 }
 
+// check_only: run the eligibility checks and return before any allocation or dispatch
+// (backend may then be null).
 static bool ggml_cl_flash_attn_decompose(
-    ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k,
+    ggml_backend_t backend, ggml_backend_opencl_context * backend_ctx,
+    const ggml_tensor * q, const ggml_tensor * k,
     const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks,
-    ggml_tensor * dst
+    ggml_tensor * dst, bool check_only
 ) {
-    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
 
     if (backend_ctx->gpu_family != ADRENO) {
         return false;
@@ -4947,14 +4949,18 @@ static bool ggml_cl_flash_attn_decompose(
     const size_t vt_bytes  = (size_t)(n_kv * kqv_m * (n_head_kv + 1)) * sizeof(cl_half);
     const size_t kq_bytes  = (size_t)(kq_m  * tile_n * (n_head + 1))  * sizeof(float);
     const size_t kqv_bytes = (size_t)(kqv_m * tile_n * (n_head + 1))  * sizeof(float);
-    backend_ctx->prealloc_fa_vt.allocate(backend_ctx->context, vt_bytes);
-    if (!kq_p8_possible) {
-        backend_ctx->prealloc_fa_kq.allocate(backend_ctx->context, kq_bytes);
+    if (!check_only) {
+        backend_ctx->prealloc_fa_vt.allocate(backend_ctx->context, vt_bytes);
+        if (!kq_p8_possible) {
+            backend_ctx->prealloc_fa_kq.allocate(backend_ctx->context, kq_bytes);
+        }
+        backend_ctx->prealloc_fa_kqv.allocate(backend_ctx->context, kqv_bytes);
     }
-    backend_ctx->prealloc_fa_kqv.allocate(backend_ctx->context, kqv_bytes);
     // One float per (query row, head) for the deferred softmax normalisation.
-    backend_ctx->prealloc_fa_sums.allocate(backend_ctx->context,
-        (size_t)n_q_chunk*n_head*sizeof(float));
+    if (!check_only) {
+        backend_ctx->prealloc_fa_sums.allocate(backend_ctx->context,
+            (size_t)n_q_chunk*n_head*sizeof(float));
+    }
 
     // int8 KQV: P as u8 and V^T as int8, each with one scale per 32 elements along n_kv (f32 for
     // P, half for V^T).
@@ -5017,7 +5023,7 @@ static bool ggml_cl_flash_attn_decompose(
             GGML_LOG_INFO("ggml_opencl: FA_KQV_INT8 %s n_kv=%d rem32=%d dv=%d kqv_m=%d n_head_kv=%d vt_q8=%s pitch=%d\n", kqv_int8 ? "ON" : "DECLINED", (int)n_kv, (int)(n_kv % 32), (int)dv, (int)kqv_m, (int)n_head_kv, backend_ctx->fa.kernel_fa_v_transpose_q8 ? "yes" : "NULL", (int)kv_pitch);
         }
     }
-    if (kqv_int8) {
+    if (kqv_int8 && !check_only) {
         const size_t nblk = (size_t)kv_pitch / 32;
         backend_ctx->prealloc_fa_vtq.allocate(backend_ctx->context, (size_t)kv_pitch*dv*n_head_kv);
         backend_ctx->prealloc_fa_vtd.allocate(backend_ctx->context, nblk*dv*n_head_kv*sizeof(cl_half));
@@ -5044,7 +5050,7 @@ static bool ggml_cl_flash_attn_decompose(
                           (int)dk, (int)n_kv, (int)n_head_kv, kq_int8_sinks && !kq_int8 ? " (declined: sinks at dk<=64)" : "");
         }
     }
-    if (kq_int8) {
+    if (kq_int8 && !check_only) {
         const size_t nblk = (size_t)dk / 32;
         backend_ctx->prealloc_fa_kq_q.allocate(backend_ctx->context, (size_t)n_kv*dk*n_head_kv);
         backend_ctx->prealloc_fa_kq_d.allocate(backend_ctx->context, (size_t)n_kv*nblk*n_head_kv*sizeof(cl_half));
@@ -5084,6 +5090,9 @@ static bool ggml_cl_flash_attn_decompose(
     ggml_cl_fa_trace_once("decompose kqv_direct=%d n_q=%d gqa=%d dv=%d", (int)kqv_direct, (int)n_q, (int)(n_head/n_head_kv), (int)dv);
     if (e17_dec && !kqv_direct) {
         FA_DECLINE("e17 decode without the direct KQV");
+    }
+    if (check_only) {
+        return true;
     }
     // The S8 V^T scale of a 32-row block covers its masked rows too, so masked V (a stale or
     // non-finite cell) could change the result. The P producers mark the blocks that mix visible
@@ -5422,6 +5431,17 @@ static bool ggml_cl_flash_attn_decompose(
     return true;
 }
 
+// f16-KV DK=512 prefill for supports_op: the decomposed path takes the op whenever it can, so
+// the fused BM-tile program is compiled only when it would actually run (#34148).
+bool ggml_opencl_supports_fa_prefill_512(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * op) {
+    ggml_opencl_ensure_fa_pre_kernels(backend_ctx, 512, 512);
+    if (ggml_cl_flash_attn_decompose(nullptr, backend_ctx, op->src[0], op->src[1], op->src[2], op->src[3],
+                                     op->src[4], const_cast<ggml_tensor *>(op), /*check_only=*/true)) {
+        return true;
+    }
+    return ggml_opencl_ensure_fa_f32_f16_prefill_512(backend_ctx, /*split=*/false);
+}
+
 void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst) {
     const ggml_tensor * v = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
@@ -5482,7 +5502,7 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
     // Placed after the prepass compile because the V transpose it needs ships in
     // that program.
     if ((n_q > 1 || adreno_art_compiler_quirks(backend_ctx) || ggml_cl_fa_decode_decompose(backend_ctx, q, k)) &&
-        ggml_cl_flash_attn_decompose(backend, q, k, v, mask, sinks, dst)) {
+        ggml_cl_flash_attn_decompose(backend, backend_ctx, q, k, v, mask, sinks, dst, /*check_only=*/false)) {
         return;
     }
     cl_kernel kernel = NULL;
