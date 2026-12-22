@@ -2288,6 +2288,17 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                 return false;
             }
 
+            // A7X quantized KV prefill: the fused q8_0/q4_0 tiles are slower than the CPU here (740,
+            // pp512 at depth 2048 about 2x on the CPU for Qwen3-4B and Llama-3.2-3B), so batches over
+            // 16 queries go to the CPU. Decode and speculative verify batches stay on the GPU.
+            // GGML_OPENCL_A7X_FA_QUANT_PREFILL=1 keeps prefill on the GPU.
+            if ((is_f32_q8_0 || is_f32_q4_0) && backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X && q->ne[1] > 16) {
+                static const bool a7x_q_prefill = [] { const char * e = getenv("GGML_OPENCL_A7X_FA_QUANT_PREFILL"); return e && atoi(e) != 0; }();
+                if (!a7x_q_prefill) {
+                    return false;
+                }
+            }
+
             if (dk == 512) {
                 if (backend_ctx->gpu_family == INTEL) {
                     return false;
