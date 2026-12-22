@@ -5478,6 +5478,9 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
         ggml_cl_adreno_xmem_attn_run(backend, q, k, dst);
         return;
     }
+    if (ggml_cl_flash_attn_gmem(backend, q, k, dst)) {
+        return;
+    }
 #endif
 
     if (ggml_cl_fa_coopmat_can_use(backend_ctx, dst)) {

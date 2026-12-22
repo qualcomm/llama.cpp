@@ -1573,6 +1573,11 @@ void ggml_cl_timestep_embedding(ggml_backend_t backend, const ggml_tensor * src0
 void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst);
 void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst);
 
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+// returns false when it declines the op
+bool ggml_cl_flash_attn_gmem(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst);
+#endif
+
 // adreno mul_mat
 bool ggml_cl_can_use_adreno_xmem_gemm_f16_f32(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
 void ggml_cl_mul_mat_f16_f32_adreno_xmem(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);

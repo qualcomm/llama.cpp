@@ -804,6 +804,13 @@ struct ggml_opencl_fa_kernels {
     cl_mem fd_partial_pool      = nullptr;
     size_t fd_partial_pool_size = 0;
 
+    // prefill in on-chip global memory, key is (dk, dv, gqa)
+    std::map<std::tuple<int, int, int>, cl_kernel> gmem_kernels;
+    // the same for a few query rows, key is (dk, dv, rows per job)
+    std::map<std::tuple<int, int, int>, cl_kernel> gmem_decode_kernels;
+    ggml_cl_buffer gmem;
+    cl_mem gmem_counters = nullptr;
+
     // FA bin kernels
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_flash_attn_f32_f16_bin;
@@ -957,7 +964,9 @@ struct ggml_backend_opencl_context {
     size_t alignment;
     size_t global_mem_size;
     size_t max_alloc_size;
+    cl_ulong local_mem_size = 0;
     size_t max_workgroup_size;
+    size_t gmem_size = 0;                    // cl_qcom_onchip_global_memory
     bool fp16_support;
     bool half_denorm_support = false;        // CL_DEVICE_HALF_FP_CONFIG & CL_FP_DENORM (A7X flushes f16 denorms)
     bool has_vector_subgroup_broadcast;
@@ -1893,6 +1902,15 @@ struct ggml_backend_opencl_context {
                 CL_CHECK(clReleaseMemObject(fa.fd_partial_pool));
                 fa.fd_partial_pool      = nullptr;
                 fa.fd_partial_pool_size = 0;
+            }
+            if (fa.gmem.buffer) {
+                CL_CHECK(clReleaseMemObject(fa.gmem.buffer));
+                fa.gmem.buffer = nullptr;
+                fa.gmem.size = 0;
+            }
+            if (fa.gmem_counters) {
+                CL_CHECK(clReleaseMemObject(fa.gmem_counters));
+                fa.gmem_counters = nullptr;
             }
 
             // Release pooled image1d_buffer views over KV cache layers.
