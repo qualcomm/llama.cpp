@@ -1037,6 +1037,7 @@ struct ggml_opencl_mul_mat_kernels {
     cl_kernel kernel_gemv_f16_f32_mcr = nullptr;
     cl_kernel kernel_mul_mm_f16_f32_l4_lm_splitk_reduce = nullptr;
     cl_kernel kernel_mul_mm_f16_f32_skinny = nullptr;
+    cl_kernel kernel_mul_mm_f16_f32_skinny_direct_img[11] = {}; // by N, 2..10
     cl_kernel kernel_mul_mm_tq1_0_f32_l4_lm;
     cl_kernel kernel_mul_mm_tq2_0_f32_l4_lm;
     cl_kernel kernel_mul_mm_nvfp4_f32_l4_lm;

@@ -1486,6 +1486,30 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
                 backend_ctx->mul_mat.kernel_mul_mm_f16_f32_l4_lm_n8 = nullptr;
             }
         }
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+        // skinny f16 GEMM for 2..10 columns, src1 through an image. Opt-in:
+        // GGML_OPENCL_F16_SKINNY=1. A build failure leaves the entries null.
+        if (ggml_cl_env_int("GGML_OPENCL_F16_SKINNY", 0) != 0 &&
+            (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X)) {
+            cl_program sk_prog = build_program_from_source_ex_cached(backend_ctx, kernel_src.c_str(),
+                compile_opts + " -DF16_SKINNY_DIRECT", /*fatal=*/false, "f16 skinny direct_img");
+            for (int n = 2; n <= 10 && sk_prog != nullptr; ++n) {
+                const std::string kn = "kernel_mul_mm_f16_f32_skinny_n" + std::to_string(n) + "_direct_img";
+                cl_int kerr = CL_SUCCESS;
+                cl_kernel k = clCreateKernel(sk_prog, kn.c_str(), &kerr);
+                if (kerr != CL_SUCCESS) {
+                    k = nullptr;
+                } else if (backend_ctx->get_kernel_workgroup_size(k) < 256) {
+                    CL_CHECK(clReleaseKernel(k));
+                    k = nullptr;
+                }
+                backend_ctx->mul_mat.kernel_mul_mm_f16_f32_skinny_direct_img[n] = k;
+            }
+            if (sk_prog != nullptr) {
+                CL_CHECK(clReleaseProgram(sk_prog));
+            }
+        }
+#endif
         GGML_LOG_CONT(".");
     }
 
@@ -6571,6 +6595,59 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
                     size_t lws[3] = {64, 1, 1};
                     backend_ctx->enqueue_ndrange_kernel(kr, 3, gws, lws, dst);
                     return;
+                }
+                // Skinny f16 GEMM for a plain 2D weight at 2..10 columns, after the
+                // row-shared GEMV above. Loaded only with GGML_OPENCL_F16_SKINNY=1.
+                {
+                    cl_kernel skinny = ne11 >= 2 && ne11 <= 10 ?
+                        backend_ctx->mul_mat.kernel_mul_mm_f16_f32_skinny_direct_img[ne11] : nullptr;
+                    const size_t src1_bytes = ggml_nbytes(src1);
+                    if (skinny != nullptr && src1t == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+                        ne00 >= 256 && ne01 >= 64 && ne00 % 128 == 0 &&
+                        ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 && dst->ne[2] == 1 && dst->ne[3] == 1 &&
+                        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+                        offset0 % sizeof(cl_half4) == 0 && offset1 % backend_ctx->alignment == 0 && offsetd % sizeof(cl_float) == 0 &&
+                        src1_bytes > 0 && src1_bytes % sizeof(cl_float4) == 0 &&
+                        src1_bytes / sizeof(cl_float4) <= backend_ctx->image_max_buffer_size) {
+                        cl_int ierr = CL_SUCCESS;
+                        cl_buffer_region region = { (size_t) offset1, src1_bytes };
+                        cl_mem src1_sub = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &ierr);
+                        cl_mem src1_img = nullptr;
+                        if (ierr == CL_SUCCESS) {
+                            cl_image_format format = { CL_RGBA, CL_FLOAT };
+                            cl_image_desc desc = {};
+                            desc.image_type = CL_MEM_OBJECT_IMAGE1D_BUFFER;
+                            desc.image_width = src1_bytes / sizeof(cl_float4);
+                            desc.buffer = src1_sub;
+                            src1_img = clCreateImage(backend_ctx->context, CL_MEM_READ_ONLY, &format, &desc, nullptr, &ierr);
+                        }
+                        if (ierr == CL_SUCCESS) {
+                            const cl_ulong image_offset = 0;
+                            const int stride_a = ne00;
+                            const int stride_b = ne00;
+                            const int stride_d = ne01;
+                            CL_CHECK(clSetKernelArg(skinny,  0, sizeof(cl_mem),   &extra0->data_device));
+                            CL_CHECK(clSetKernelArg(skinny,  1, sizeof(cl_ulong), &offset0));
+                            CL_CHECK(clSetKernelArg(skinny,  2, sizeof(cl_mem),   &src1_img));
+                            CL_CHECK(clSetKernelArg(skinny,  3, sizeof(cl_ulong), &image_offset));
+                            CL_CHECK(clSetKernelArg(skinny,  4, sizeof(cl_mem),   &extrad->data_device));
+                            CL_CHECK(clSetKernelArg(skinny,  5, sizeof(cl_ulong), &offsetd));
+                            CL_CHECK(clSetKernelArg(skinny,  6, sizeof(int),      &ne00));
+                            CL_CHECK(clSetKernelArg(skinny,  7, sizeof(int),      &ne01));
+                            CL_CHECK(clSetKernelArg(skinny,  8, sizeof(int),      &ne11));
+                            CL_CHECK(clSetKernelArg(skinny,  9, sizeof(int),      &stride_a));
+                            CL_CHECK(clSetKernelArg(skinny, 10, sizeof(int),      &stride_b));
+                            CL_CHECK(clSetKernelArg(skinny, 11, sizeof(int),      &stride_d));
+                            size_t gws[3] = { (size_t) CEIL_DIV(ne01, 16) * 256, 1, 1 };
+                            size_t lws[3] = { 256, 1, 1 };
+                            backend_ctx->enqueue_ndrange_kernel(skinny, 3, gws, lws, dst);
+                            CL_CHECK(clReleaseMemObject(src1_img));
+                            CL_CHECK(clReleaseMemObject(src1_sub));
+                            return;
+                        }
+                        if (src1_img != nullptr) { CL_CHECK(clReleaseMemObject(src1_img)); }
+                        if (src1_sub != nullptr) { CL_CHECK(clReleaseMemObject(src1_sub)); }
+                    }
                 }
                 // Narrow-N tile for skinny-N f16 matmuls -- the KQ/KQV of a
                 // speculative / MTP verify batch. Every ne11 == 1 attention
