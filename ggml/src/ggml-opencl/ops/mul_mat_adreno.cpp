@@ -145,6 +145,19 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
             CL_CHECK(clReleaseProgram(prog16));
             GGML_LOG_CONT(".");
         }
+        // both layouts again with 128 of K per iteration, for short batches of narrow matrices
+        cl_program prog_k128 = build_program_from_source(backend_ctx, kernel_src.c_str(), opts + " -DQ4K_K128", false);
+        if (prog_k128) {
+            CL_CHECK((backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat_k128 = clCreateKernel(prog_k128, "kernel_gemm_noshuffle_q4_k_f32_coopmat_k128", &err), err));
+            CL_CHECK(clReleaseProgram(prog_k128));
+            GGML_LOG_CONT(".");
+        }
+        cl_program prog16_k128 = build_program_from_source(backend_ctx, kernel_src.c_str(), opts + " -DQ4K_Q16 -DQ4K_K128", false);
+        if (prog16_k128) {
+            CL_CHECK((backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat_q16_k128 = clCreateKernel(prog16_k128, "kernel_gemm_noshuffle_q4_k_f32_coopmat_q16_k128", &err), err));
+            CL_CHECK(clReleaseProgram(prog16_k128));
+            GGML_LOG_CONT(".");
+        }
     }
 
     // mul_mm_f16_f32_attn_coopmat (attention KQ / KQV)
@@ -9909,7 +9922,13 @@ void ggml_cl_mul_mat_q4_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
 
     const bool use_bin = use_q4_k_bin_kernels(backend_ctx, src0);
 
-    if (use_bin && ggml_cl_mul_mat_coopmat(backend_ctx, backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat,
+    // a single output tile (N <= 64) of a narrow matrix is faster with 128 of K per iteration
+    const bool coopmat_k128 = N <= 64 && M <= 3072;
+
+    if (use_bin && ggml_cl_mul_mat_coopmat(backend_ctx,
+            coopmat_k128 && backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat_k128
+                ? backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat_k128
+                : backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat,
             { extra0_q4_k->q, extra0_q4_k->s, extra0_q4_k->d, extra0_q4_k->dm }, src1, dst, K, M, N)) {
         return;
     }
@@ -9919,7 +9938,10 @@ void ggml_cl_mul_mat_q4_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
     // instead, the same weights the bin path excludes.
     if (!use_bin && src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
         !use_q4k_tiled(backend_ctx, src0) && !use_flat_gemv_for_large_m_q4_K(backend_ctx, src0) &&
-        ggml_cl_mul_mat_coopmat(backend_ctx, backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat_q16,
+        ggml_cl_mul_mat_coopmat(backend_ctx,
+            coopmat_k128 && backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat_q16_k128
+                ? backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat_q16_k128
+                : backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat_q16,
             { extra0_q4_k->q, extra0_q4_k->s, extra0_q4_k->d, extra0_q4_k->dm }, src1, dst, K, M, N)) {
         return;
     }

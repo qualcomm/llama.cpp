@@ -99,10 +99,19 @@ inline void store_c16(global float * p, half16 h, int j0, int nv, int M) {
         MMA_K32(qv.s4, qv.s5, qv.s6, qv.s7, sb_, nb_, bp + 2048) \
         bp += 4096; }
 
+// Q4K_K128 builds the kernel with 128 of K per iteration (name suffix _k128), see the loop below.
 #ifdef Q4K_Q16
+#ifdef Q4K_K128
+kernel void kernel_gemm_noshuffle_q4_k_f32_coopmat_q16_k128(
+#else
 kernel void kernel_gemm_noshuffle_q4_k_f32_coopmat_q16(
+#endif
+#else
+#ifdef Q4K_K128
+kernel void kernel_gemm_noshuffle_q4_k_f32_coopmat_k128(
 #else
 kernel void kernel_gemm_noshuffle_q4_k_f32_coopmat(
+#endif
 #endif
         global const Q_T   * src0_q,   // A: q4_K quants, [K/8][M] u32 or [K/4][M] u16
         global const uchar * src0_s,   // A: 6-bit scale/min codes, [K/256*12][M] u8
@@ -131,6 +140,30 @@ kernel void kernel_gemm_noshuffle_q4_k_f32_coopmat(
 
     mat_c_t acc = qcom_coop_mat_init(0.0);
 
+#ifdef Q4K_K128
+    // 128 of K per iteration: half the iterations, faster on short batches of narrow matrices
+#pragma unroll 1
+    for (int k0 = 0; k0 < K; k0 += 128) {
+        const int  sb  = k0 >> 8;
+        const half dd  = src0_d [(ulong)sb * M + lrow];
+        const half dmm = src0_dm[(ulong)sb * M + lrow];
+
+        global const uchar * sp = src0_s + (ulong)(sb * K_SCALE_SIZE) * M + lrow;
+        const uchar4 c0 = (uchar4)(sp[0],     sp[M],     sp[2 * M],  sp[3 * M]);
+        const uchar4 c1 = (uchar4)(sp[4 * M], sp[5 * M], sp[6 * M],  sp[7 * M]);
+        const uchar4 c2 = (uchar4)(sp[8 * M], sp[9 * M], sp[10 * M], sp[11 * M]);
+        const uchar4 sl = c0 & (uchar)0x3F;
+        const uchar4 ml = c1 & (uchar)0x3F;
+        const uchar4 sh = (c2 & (uchar)0x0F) | ((c0 >> (uchar)2) & (uchar)0x30);
+        const uchar4 mh = (c2 >> (uchar)4)   | ((c1 >> (uchar)2) & (uchar)0x30);
+        const int    hi = (k0 >> 7) & 1;
+        const half4  S  = dd * convert_half4(hi ? sh : sl);
+        const half4  Nm = -(dmm * convert_half4(hi ? mh : ml));
+
+        STEP64(S.s0, Nm.s0, S.s1, Nm.s1)
+        STEP64(S.s2, Nm.s2, S.s3, Nm.s3)
+    }
+#else
     // 64 of K per iteration, with only the scale bytes of its two sub-blocks: 128 of K kept 16 quant rows and
     // 12 scale rows open at once, which is slow when the rows are a whole number of pages apart (M % 1024 == 0)
 #pragma unroll 1
@@ -158,6 +191,7 @@ kernel void kernel_gemm_noshuffle_q4_k_f32_coopmat(
 
         STEP64(S.s0, Nm.s0, S.s1, Nm.s1)
     }
+#endif
 
     c_row_t uc;
     uc.v = __builtin_astype(acc, half4096);
