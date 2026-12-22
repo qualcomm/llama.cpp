@@ -1214,6 +1214,17 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32,  512, n, 2048, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 8192, n,  256, {1, 1}, {1, 1}));
     }
+    // q4_K / q6_K decode on weights the OpenCL backend keeps in the bin layout (m % 64 == 0,
+    // k % 256 == 0, both >= 512): both sides of its m <= 2560 split-K bound and of the q6_K
+    // m >= 2048 two-row bound, and a padded grid (2112 % 128 == 64)
+    {
+        const int64_t bin_mk[][2] = { {512, 2560}, {2112, 2816}, {2560, 10240}, {4096, 2560}, {10240, 2560} };
+        for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
+            for (const auto & mk : bin_mk) {
+                test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, mk[0], 1, mk[1], {1, 1}, {1, 1}));
+            }
+        }
+    }
 
     // q4_0 small-N multi-column GEMV (the spec/MTP verify batch and 2..4-way
     // multi-slot decode). Same blind spot as the f32 route above: the generic
