@@ -9952,8 +9952,9 @@ void ggml_cl_mul_mat_q4_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
 
     const bool use_bin = use_q4_k_bin_kernels(backend_ctx, src0);
 
-    // a single output tile (N <= 64) of a narrow matrix is faster with 128 of K per iteration
-    const bool coopmat_k128 = N <= 64 && M <= 3072;
+    // a single output tile (N <= 64) of a narrow matrix is faster with 128 of K per iteration;
+    // the 16-bit layout stops gaining at fewer rows
+    const bool coopmat_k128 = N <= 64 && M <= (use_bin ? 3072 : 2304);
 
     if (use_bin && ggml_cl_mul_mat_coopmat(backend_ctx,
             coopmat_k128 && backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat_k128
