@@ -131,26 +131,32 @@ kernel void kernel_gemm_noshuffle_q4_k_f32_coopmat(
 
     mat_c_t acc = qcom_coop_mat_init(0.0);
 
+    // 64 of K per iteration, with only the scale bytes of its two sub-blocks: 128 of K kept 16 quant rows and
+    // 12 scale rows open at once, which is slow when the rows are a whole number of pages apart (M % 1024 == 0)
 #pragma unroll 1
-    for (int k0 = 0; k0 < K; k0 += 128) {
+    for (int k0 = 0; k0 < K; k0 += 64) {
         const int  sb  = k0 >> 8;
+        const int  j   = (k0 >> 5) & 7;
         const half dd  = src0_d [(ulong)sb * M + lrow];
         const half dmm = src0_dm[(ulong)sb * M + lrow];
 
         global const uchar * sp = src0_s + (ulong)(sb * K_SCALE_SIZE) * M + lrow;
-        const uchar4 c0 = (uchar4)(sp[0],     sp[M],     sp[2 * M],  sp[3 * M]);
-        const uchar4 c1 = (uchar4)(sp[4 * M], sp[5 * M], sp[6 * M],  sp[7 * M]);
-        const uchar4 c2 = (uchar4)(sp[8 * M], sp[9 * M], sp[10 * M], sp[11 * M]);
-        const uchar4 sl = c0 & (uchar)0x3F;
-        const uchar4 ml = c1 & (uchar)0x3F;
-        const uchar4 sh = (c2 & (uchar)0x0F) | ((c0 >> (uchar)2) & (uchar)0x30);
-        const uchar4 mh = (c2 >> (uchar)4)   | ((c1 >> (uchar)2) & (uchar)0x30);
-        const int    hi = (k0 >> 7) & 1;
-        const half4  S  = dd * convert_half4(hi ? sh : sl);
-        const half4  Nm = -(dmm * convert_half4(hi ? mh : ml));
+        uchar2 sc;
+        uchar2 mn;
+        if (j < 4) {
+            sc = (uchar2)(sp[(ulong)j * M], sp[(ulong)(j + 1) * M]) & (uchar)0x3F;
+            mn = (uchar2)(sp[(ulong)(4 + j) * M], sp[(ulong)(5 + j) * M]) & (uchar)0x3F;
+        } else {
+            const uchar2 c2 = (uchar2)(sp[(ulong)(4 + j) * M], sp[(ulong)(5 + j) * M]);
+            const uchar2 c0 = (uchar2)(sp[(ulong)(j - 4) * M], sp[(ulong)(j - 3) * M]);
+            const uchar2 c1 = (uchar2)(sp[(ulong)j * M], sp[(ulong)(j + 1) * M]);
+            sc = (c2 & (uchar)0x0F) | ((c0 >> (uchar)2) & (uchar)0x30);
+            mn = (c2 >> (uchar)4)   | ((c1 >> (uchar)2) & (uchar)0x30);
+        }
+        const half2 S  = dd * convert_half2(sc);
+        const half2 Nm = -(dmm * convert_half2(mn));
 
         STEP64(S.s0, Nm.s0, S.s1, Nm.s1)
-        STEP64(S.s2, Nm.s2, S.s3, Nm.s3)
     }
 
     c_row_t uc;

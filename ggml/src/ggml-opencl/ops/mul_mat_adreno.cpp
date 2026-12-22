@@ -20,8 +20,7 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
     const std::string opts = "-cl-std=CL" + std::to_string(backend_ctx->opencl_c_version.major) + "." +
                              std::to_string(backend_ctx->opencl_c_version.minor) + " -qcom-ray-tracing-kernel" +
                              (backend_ctx->adreno_use_large_buffer ? " -qcom-enable-large-buffer" : "");
-    // q4_K and q8_0 are faster without the ray-tracing flag (q4_K 6.2 vs 8.5 ms at 4096x512x14336),
-    // q5_0, q5_K and q6_K are faster with it
+    // q8_0 is built without the ray-tracing flag (6.6 vs 8.0-8.5 ms at 4096x512x14336)
     const std::string opts_nort = "-cl-std=CL" + std::to_string(backend_ctx->opencl_c_version.major) + "." +
                                   std::to_string(backend_ctx->opencl_c_version.minor) +
                                   (backend_ctx->adreno_use_large_buffer ? " -qcom-enable-large-buffer" : "");
@@ -132,7 +131,7 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
 #else
         const std::string kernel_src = read_file("gemm_noshuffle_q4_k_f32_coopmat.cl");
 #endif
-        cl_program prog = build_program_from_source_ex(backend_ctx->context, backend_ctx->device, kernel_src.c_str(), opts_nort, false);
+        cl_program prog = build_program_from_source_ex(backend_ctx->context, backend_ctx->device, kernel_src.c_str(), opts, false);
         if (prog) {
             CL_CHECK((backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat = clCreateKernel(prog, "kernel_gemm_noshuffle_q4_k_f32_coopmat", &err), err));
             CL_CHECK(clReleaseProgram(prog));
@@ -140,7 +139,7 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
         }
         // the same kernel reading the 16-bit transposed quants of the plain Q4_K layout, so that loading
         // coopmat does not move Q4_K weights to the binary layout (decode keeps its GEMV and fused GLU kernels)
-        cl_program prog16 = build_program_from_source(backend_ctx, kernel_src.c_str(), opts_nort + " -DQ4K_Q16", false);
+        cl_program prog16 = build_program_from_source(backend_ctx, kernel_src.c_str(), opts + " -DQ4K_Q16", false);
         if (prog16) {
             CL_CHECK((backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat_q16 = clCreateKernel(prog16, "kernel_gemm_noshuffle_q4_k_f32_coopmat_q16", &err), err));
             CL_CHECK(clReleaseProgram(prog16));
