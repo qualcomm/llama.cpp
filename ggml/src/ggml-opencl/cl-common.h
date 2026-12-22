@@ -2558,6 +2558,7 @@ struct ggml_backend_opencl_buffer_context {
 };
 
 std::string read_file(const std::string & path);
+extern bool ggml_cl_e031_38_workarounds;
 cl_program build_program_from_source_ex(
         cl_context ctx, cl_device_id dev, const char * program_buffer,
         const std::string & compile_opts, bool fatal,
