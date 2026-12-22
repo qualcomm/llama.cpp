@@ -14,6 +14,7 @@
 // name, so calling it is an implicit declaration and the program fails to build.
 // Route it to the qcom builtin.
 #define sub_group_shuffle_xor(val, mask) qcom_sub_group_shuffle_xor((val), (mask), CLK_SUB_GROUP_SHUFFLE_WIDTH_WAVE_SIZE_QCOM, 0.0f)
+#define FA_QCOM_SHUFFLE_ONLY 1
 #endif
 
 // Flash attention: Q=f32, K=q4_0, V=q4_0.
@@ -1661,6 +1662,9 @@ __kernel void flash_attn_f32_q4_0(
 #endif
 
     __local half4 l_v[BLOCK_N][DV_VEC];
+#if defined(FA_QCOM_SHUFFLE_ONLY) && N_SPLIT == 3
+    __local float l_red[WG_SIZE][4];
+#endif
 
     for (int k_start = 0; k_start < n_kv; k_start += BLOCK_N) {
         // Skip fully-masked KV tiles (uniform branch across WG).
@@ -1852,11 +1856,24 @@ __kernel void flash_attn_f32_q4_0(
                         s3 += sub_group_shuffle_xor(s3, step);
                     }
                 #else
+                    #ifdef FA_QCOM_SHUFFLE_ONLY
+                    // No indexed shuffle here: sum the three lanes through local memory (the
+                    // qcom up/down shuffles give wrong sums in this loop on the Adreno 740).
+                    l_red[tid][0] = s0; l_red[tid][1] = s1; l_red[tid][2] = s2; l_red[tid][3] = s3;
+                    barrier(CLK_LOCAL_MEM_FENCE);
+                    const int tri_b = q_lane * N_SPLIT;
+                    s0 = l_red[tri_b][0] + l_red[tri_b + 1][0] + l_red[tri_b + 2][0];
+                    s1 = l_red[tri_b][1] + l_red[tri_b + 1][1] + l_red[tri_b + 2][1];
+                    s2 = l_red[tri_b][2] + l_red[tri_b + 1][2] + l_red[tri_b + 2][2];
+                    s3 = l_red[tri_b][3] + l_red[tri_b + 1][3] + l_red[tri_b + 2][3];
+                    barrier(CLK_LOCAL_MEM_FENCE);
+                    #else
                     const uint tri_base = (get_sub_group_local_id() / N_SPLIT) * N_SPLIT;
                     s0 = sub_group_shuffle(s0, tri_base + 0) + sub_group_shuffle(s0, tri_base + 1) + sub_group_shuffle(s0, tri_base + 2);
                     s1 = sub_group_shuffle(s1, tri_base + 0) + sub_group_shuffle(s1, tri_base + 1) + sub_group_shuffle(s1, tri_base + 2);
                     s2 = sub_group_shuffle(s2, tri_base + 0) + sub_group_shuffle(s2, tri_base + 1) + sub_group_shuffle(s2, tri_base + 2);
                     s3 = sub_group_shuffle(s3, tri_base + 0) + sub_group_shuffle(s3, tri_base + 1) + sub_group_shuffle(s3, tri_base + 2);
+                    #endif
                 #endif
 #endif
                 s0 *= scale; s1 *= scale; s2 *= scale; s3 *= scale;
