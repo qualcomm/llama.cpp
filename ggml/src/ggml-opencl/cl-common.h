@@ -3502,6 +3502,7 @@ bool enable_adreno_trans_weight_q5_K(const ggml_backend_opencl_context * backend
 bool use_flat_gemv_for_large_m_q4_K(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
 bool use_flat_gemv_for_large_m_q6_K(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
 bool ggml_cl_is_q4_0_soa(const ggml_tensor * tensor);
+bool ggml_cl_iq_moe_aos(const ggml_tensor * tensor);
 bool ggml_cl_is_q8_0_soa(const ggml_tensor * tensor);
 cl_mem ggml_cl_img_pool_get_or_create(
         ggml_backend_opencl_context * backend_ctx,

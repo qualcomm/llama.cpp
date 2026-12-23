@@ -1606,6 +1606,27 @@ bool ggml_cl_is_q8_0_soa(const ggml_tensor * tensor) {
 
 // check if a Q4_0 tensor has been SOA'ed in set_tensor
 // we store SOA'ed tensors in a map in set_tensor, check against that map
+// MoE expert stacks (3-D / 4-D) of the IQ types MUL_MAT_ID serves stay AoS blocks: the expert
+// GEMV and GEMM read ggml's block layout. 2-D weights keep the flat layout. A view resolves to
+// the tensor it views, so a slice of an expert stack is AoS too.
+bool ggml_cl_iq_moe_aos(const ggml_tensor * tensor) {
+    if (tensor->view_src) {
+        tensor = tensor->view_src;
+    }
+    switch (tensor->type) {
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+            return tensor->ne[2] > 1 || tensor->ne[3] > 1;
+        default:
+            return false;
+    }
+}
+
 bool ggml_cl_is_q4_0_soa(const ggml_tensor * tensor) {
     if (tensor == nullptr || tensor->type != GGML_TYPE_Q4_0 || tensor->buffer == nullptr) {
         return false;
