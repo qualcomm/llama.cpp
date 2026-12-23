@@ -2397,7 +2397,8 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
             const bool bin_g = use_q4_k_bin_kernels(backend_ctx, gate->src[0]);
             const bool bin_u = use_q4_k_bin_kernels(backend_ctx, up->src[0]);
             if ((bin_g || bin_u) && (bin_gemv2_off || !bin_g || !bin_u ||
-                                     backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_k_f32_glu_bin == nullptr)) {
+                                     (backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_k_f32_glu_bin == nullptr &&
+                                      backend_ctx->mul_mat.kernel_gemv_q4_k_bin_r4_glu == nullptr))) {
                 return false;
             }
         }

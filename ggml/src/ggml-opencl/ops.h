@@ -1081,6 +1081,8 @@ struct ggml_opencl_mul_mat_kernels {
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemv_noshuffle_q4_k_f32_bin        = nullptr;
     cl_kernel kernel_gemv_noshuffle_q4_k_f32_glu_bin    = nullptr;
+    cl_kernel kernel_gemv_q4_k_bin_r4                   = nullptr;  // four rows per lane, all images
+    cl_kernel kernel_gemv_q4_k_bin_r4_glu               = nullptr;
 #endif
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_1_f32_cok    = nullptr;
