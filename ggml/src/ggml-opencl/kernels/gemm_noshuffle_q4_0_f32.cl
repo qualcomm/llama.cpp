@@ -25,8 +25,10 @@ kernel void kernel_gemm_noshuffle_q4_0_f32(
         int m,                              // M
         int n,                              // N with padding
         int k,                              // K
-        int n_no_padding                    // N without padding
+        int n_no_padding,                   // N without padding
+        ulong offsetd                       // dst byte offset
 ) {
+    dst = (global float *)((global char *)dst + offsetd);
 
     int m_4 = m >> 2;
     int n_4 = n >> 2;
