@@ -75,7 +75,12 @@ inline void store_c16(global float * p, half16 h, int j0, int nv, int M) {
         acc = qcom_coop_mat_mulAdd(a0, b0, acc, CLK_COOPERATIVE_MATRIX_OPERAND_NONE_QCOM); \
         acc = qcom_coop_mat_mulAdd(a1, b1, acc, CLK_COOPERATIVE_MATRIX_OPERAND_NONE_QCOM); }
 
+// Q8_K32 builds the kernel with 32 of K per iteration (name suffix _k32), see the loop below.
+#ifdef Q8_K32
+kernel void kernel_gemm_noshuffle_q8_0_f32_coopmat_k32(
+#else
 kernel void kernel_gemm_noshuffle_q8_0_f32_coopmat(
+#endif
         global const uint * src0_q,  // A: q8_0 quants, [K/4][M] u32
         global const half * src0_d,  // A: q8_0 scales, [K/32][M] f16
         global const half * src1,    // B: packed f16 tiles
@@ -132,6 +137,18 @@ kernel void kernel_gemm_noshuffle_q8_0_f32_coopmat(
         bp += (kb / 16 + 2) * 1024;
     }
 
+#ifdef Q8_K32
+    // 32 of K per iteration: 64 of K keeps 16 quant rows and 2 scale rows open at once, which is slow on
+    // wide matrices
+#pragma unroll 1
+    for (int k0 = (K / 32) & 1 ? 32 : 64; k0 < K; k0 += 32) {
+        uint8 qa;
+        half  da;
+        LOAD_Q(qa, da)
+        MMA_K32(qa, da, bp)
+        bp += 2048;
+    }
+#else
 #pragma unroll 1
     for (int k0 = (K / 32) & 1 ? 32 : 64; k0 < K; k0 += 64) {
         uint8 qa;
@@ -144,6 +161,7 @@ kernel void kernel_gemm_noshuffle_q8_0_f32_coopmat(
         MMA_K32(qb, db, bp + 2048)
         bp += 4096;
     }
+#endif
 
     c_row_t uc;
     uc.v = __builtin_astype(acc, half4096);

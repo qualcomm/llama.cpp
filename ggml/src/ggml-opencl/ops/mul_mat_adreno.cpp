@@ -505,6 +505,13 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
             CL_CHECK(clReleaseProgram(prog));
             GGML_LOG_CONT(".");
         }
+        // again with 32 of K per iteration, for wide matrices
+        cl_program prog_k32 = build_program_from_source(backend_ctx, kernel_src.c_str(), opts + " -DQ8_K32", false);
+        if (prog_k32) {
+            CL_CHECK((backend_ctx->mul_mat.kernel_gemm_noshuffle_q8_0_f32_coopmat_k32 = clCreateKernel(prog_k32, "kernel_gemm_noshuffle_q8_0_f32_coopmat_k32", &err), err));
+            CL_CHECK(clReleaseProgram(prog_k32));
+            GGML_LOG_CONT(".");
+        }
     }
 
     // gemm_noshuffle_q4_k_f32_coopmat
@@ -6895,7 +6902,13 @@ void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
     int N = ne1;
     int K = ne00;
 
-    if (ggml_cl_mul_mat_coopmat(backend_ctx, backend_ctx->mul_mat.kernel_gemm_noshuffle_q8_0_f32_coopmat,
+    // wide matrices are faster with 32 of K per iteration
+    const bool coopmat_k32 = M >= 4096;
+
+    if (ggml_cl_mul_mat_coopmat(backend_ctx,
+            coopmat_k32 && backend_ctx->mul_mat.kernel_gemm_noshuffle_q8_0_f32_coopmat_k32
+                ? backend_ctx->mul_mat.kernel_gemm_noshuffle_q8_0_f32_coopmat_k32
+                : backend_ctx->mul_mat.kernel_gemm_noshuffle_q8_0_f32_coopmat,
             { extra0_q8_0->q, extra0_q8_0->d }, src1, dst, K, M, N)) {
         return;
     }
