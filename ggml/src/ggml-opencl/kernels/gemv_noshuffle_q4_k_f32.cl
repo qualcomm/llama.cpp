@@ -780,6 +780,7 @@ kernel void kernel_gemv_noshuffle_q4_k_f32_mc3(
     uint M = ne01;
 
     uint nsg            = get_local_size(1);   // K-split chosen by the host
+    MATERIALIZE_WG(nsg);
     uint LINE_STRIDE_A  = M / 2;
     // Physical per-K-block stride in the packed image: 8 uints/block-row-pair *
     // (M/2) row-pairs = 4*M uints. A layout constant, NOT tied to nsg (it was
@@ -989,6 +990,7 @@ kernel void kernel_gemv_noshuffle_q4_k_f32_splitk(
     uint gid     = get_global_id(0);
     ushort slid  = get_sub_group_local_id();
     uint nsg     = get_local_size(1);
+    MATERIALIZE_WG(nsg);
     uint ksplit  = get_num_groups(1);
     uint kslice  = get_group_id(1);
 
@@ -1275,6 +1277,7 @@ kernel void kernel_gemma4_perlayer_block(
     uint lid0    = get_local_id(0);
     uint groupId = get_local_id(1);
     uint nsg     = get_local_size(1);
+    MATERIALIZE_WG(nsg);
     ushort slid  = get_sub_group_local_id();
     uint flid    = groupId * SUBGROUP_SIZE + lid0;   // flat lane id
     uint nflat   = nsg * SUBGROUP_SIZE;
@@ -1423,6 +1426,7 @@ kernel void kernel_gemma4_perlayer_block_f32(
     uint lid0    = get_local_id(0);
     uint groupId = get_local_id(1);
     uint nsg     = get_local_size(1);
+    MATERIALIZE_WG(nsg);
     uint flid    = groupId * SUBGROUP_SIZE + lid0;
     uint nflat   = nsg * SUBGROUP_SIZE;
     uint gstride = get_global_size(0);
