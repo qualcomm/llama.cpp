@@ -1024,6 +1024,7 @@ struct ggml_backend_opencl_context {
     ggml_opencl_solve_tri_kernels solve_tri = {};
     ggml_opencl_im2col_kernels im2col = {};
     ggml_opencl_im2col_3d_kernels im2col_3d = {};
+    ggml_opencl_col2im_1d_kernels col2im_1d = {};
     ggml_opencl_argmax_kernels argmax = {};
     ggml_opencl_top_k_kernels top_k = {};
     ggml_opencl_top_k_mask_kernels top_k_mask = {};

@@ -3,6 +3,29 @@
 
 #include <climits>
 
+#ifdef GGML_OPENCL_USE_ADRENO_BIN_KERNELS
+// directory of the module this code is in: the ggml-opencl library, or the executable in a static build
+static fs::path ggml_opencl_module_dir() {
+#ifdef _WIN32
+    HMODULE module = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCWSTR) &ggml_opencl_module_dir, &module)) {
+        wchar_t path[MAX_PATH];
+        const DWORD len = GetModuleFileNameW(module, path, MAX_PATH);
+        if (len > 0 && len < MAX_PATH) {
+            return fs::path(path).parent_path();
+        }
+    }
+#else
+    Dl_info info;
+    if (dladdr((void *) &ggml_opencl_module_dir, &info) && info.dli_fname && strchr(info.dli_fname, '/')) {
+        return fs::path(info.dli_fname).parent_path();
+    }
+#endif // _WIN32
+    return {};
+}
+#endif // GGML_OPENCL_USE_ADRENO_BIN_KERNELS
+
 // Recording guard. A recording captures only the NDRange kernels enqueued on the recordable
 // queue. Anything else an op does while it is being captured -- reading or writing a buffer
 // from the host, a fill or copy, a wait, a kernel enqueued straight on the live queue -- runs
@@ -1363,7 +1386,16 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     // try loading adreno binary kernels if enabled
     // if fails to load, builtin kernels will be used
     {
-        dl_handle * kernel_lib_handle = dl_load_library(KERNEL_LIB_NAME);
+        dl_handle * kernel_lib_handle = nullptr;
+        // a bare name is not searched for next to the backend (dlopen: not at all; LoadLibrary: only
+        // next to the executable), so try that directory first
+        const fs::path module_dir = ggml_opencl_module_dir();
+        if (!module_dir.empty()) {
+            kernel_lib_handle = dl_load_library(module_dir / KERNEL_LIB_NAME);
+        }
+        if (!kernel_lib_handle) {
+            kernel_lib_handle = dl_load_library(KERNEL_LIB_NAME);
+        }
         backend_ctx->adreno_use_bin_kernels = false;
 
         if (kernel_lib_handle) {
@@ -6550,6 +6582,21 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                         case GGML_TYPE_F16:
                         case GGML_TYPE_F32:
                             return true;
+                        case GGML_TYPE_Q8_0:
+                        case GGML_TYPE_Q4_0: {
+                            // whole blocks from contiguous source rows into a contiguous destination
+                            const ggml_tensor * dst = op->op == GGML_OP_CPY ? op->src[1] : op;
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+                            // a whole q4_0 tensor uploaded with set_tensor has the Adreno weight layout, which ggml_cl_cpy cannot write
+                            if (op->type == GGML_TYPE_Q4_0 && ggml_cl_is_q4_0_soa(dst)) {
+                                const ggml_tensor * base = dst->view_src != nullptr ? dst->view_src : dst;
+                                if (use_adreno_kernels(backend_ctx, base) || use_adreno_moe_kernels(backend_ctx, base)) {
+                                    return false;
+                                }
+                            }
+#endif
+                            return op->src[0]->nb[0] == sizeof(float) && op->src[0]->ne[0] % 32 == 0 && ggml_is_contiguous(dst);
+                        }
                         default:
                             return false;
                     }
@@ -7222,6 +7269,9 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
         case GGML_OP_IM2COL:
         case GGML_OP_IM2COL_3D:
             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
+        case GGML_OP_COL2IM_1D:
+            return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) &&
+                   op->src[0]->type == op->type && ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op);
         case GGML_OP_TOP_K: {
             if (op->src[0]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_I32) {
                 return false;
@@ -8608,6 +8658,12 @@ bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor
                 return false;
             }
             func = ggml_cl_im2col_3d;
+            break;
+        case GGML_OP_COL2IM_1D:
+            if (!any_on_device) {
+                return false;
+            }
+            func = ggml_cl_col2im_1d;
             break;
         case GGML_OP_ARGMAX:
             if (!any_on_device) {
