@@ -901,6 +901,15 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
         !backend_ctx->adreno_cl_compiler_version.newer_than_or_same(E031, 38, 11, 0)) {
         ggml_cl_e031_38_workarounds = true;
         backend_ctx->has_integer_dot = false;
+        // with its subgroup arithmetic routed through shuffles a program may hold several
+        // kernels again, unless GGML_OPENCL_SPLIT_PROGRAMS asks for the split
+        if (backend_ctx->has_qcom_subgroup_shuffle) {
+            ggml_cl_e031_38_sg_preamble = true;
+            const char * e = getenv("GGML_OPENCL_SPLIT_PROGRAMS");
+            if (!(e && e[0] != '\0')) {
+                backend_ctx->split_kernel_programs = false;
+            }
+        }
     }
 
     backend_ctx->alignment       = dev_ctx->alignment;

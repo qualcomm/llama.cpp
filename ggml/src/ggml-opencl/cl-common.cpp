@@ -22,6 +22,31 @@ std::string read_file(const std::string &path) {
 // the E031.38 compiler (642L) does not declare the cl_khr_integer_dot_product builtins it
 // advertises, and its qcom shuffles miscompute partial reductions
 bool ggml_cl_e031_38_workarounds = false;
+// it also fails a program in which a kernel that is not the last one uses subgroup arithmetic:
+// route those builtins through full-subgroup qcom shuffles
+bool ggml_cl_e031_38_sg_preamble = false;
+
+static const char * ggml_cl_sg_arith_preamble = R"CLC(
+#pragma OPENCL EXTENSION cl_qcom_subgroup_shuffle : enable
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#define GGML_SG_XOR(v, m) qcom_sub_group_shuffle_xor((v), (m), CLK_SUB_GROUP_SHUFFLE_WIDTH_WAVE_SIZE_QCOM, (v))
+#define GGML_SG_UP(v, d, z) qcom_sub_group_shuffle_up((v), (d), CLK_SUB_GROUP_SHUFFLE_WIDTH_WAVE_SIZE_QCOM, (z))
+#define GGML_SG_DEF(T, ZERO) \
+__attribute__((overloadable)) inline T ggml_sg_reduce_add(T v) { for (uint m = get_sub_group_size() >> 1; m > 0; m >>= 1) v += GGML_SG_XOR(v, m); return v; } \
+__attribute__((overloadable)) inline T ggml_sg_reduce_max(T v) { for (uint m = get_sub_group_size() >> 1; m > 0; m >>= 1) v = max(v, GGML_SG_XOR(v, m)); return v; } \
+__attribute__((overloadable)) inline T ggml_sg_reduce_min(T v) { for (uint m = get_sub_group_size() >> 1; m > 0; m >>= 1) v = min(v, GGML_SG_XOR(v, m)); return v; } \
+__attribute__((overloadable)) inline T ggml_sg_scan_inclusive_add(T v) { for (uint d = 1; d < get_sub_group_size(); d <<= 1) v += GGML_SG_UP(v, d, ZERO); return v; } \
+__attribute__((overloadable)) inline T ggml_sg_scan_exclusive_add(T v) { return ggml_sg_scan_inclusive_add(v) - v; }
+GGML_SG_DEF(float, 0.0f)
+GGML_SG_DEF(half, (half)0.0f)
+GGML_SG_DEF(int, 0)
+GGML_SG_DEF(uint, 0u)
+#define sub_group_reduce_add         ggml_sg_reduce_add
+#define sub_group_reduce_max         ggml_sg_reduce_max
+#define sub_group_reduce_min         ggml_sg_reduce_min
+#define sub_group_scan_inclusive_add ggml_sg_scan_inclusive_add
+#define sub_group_scan_exclusive_add ggml_sg_scan_exclusive_add
+)CLC";
 
 static const char * ggml_cl_idot_preamble = R"CLC(
 inline int ggml_idot_ss(uint a, uint b) { const char4 x = as_char4(a), y = as_char4(b); return x.s0*y.s0 + x.s1*y.s1 + x.s2*y.s2 + x.s3*y.s3; }
@@ -40,6 +65,10 @@ cl_program build_program_from_source_ex(cl_context ctx, cl_device_id dev, const 
     std::string compat_src;
     if (ggml_cl_e031_38_workarounds) {
         std::string pre;
+        if (ggml_cl_e031_38_sg_preamble &&
+            (strstr(program_buffer, "sub_group_reduce_") || strstr(program_buffer, "sub_group_scan_"))) {
+            pre += ggml_cl_sg_arith_preamble;
+        }
         if (strstr(program_buffer, "_4x8packed_")) {
             pre += ggml_cl_idot_preamble;
         }

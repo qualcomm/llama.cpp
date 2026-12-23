@@ -777,6 +777,10 @@ static void ggml_opencl_ensure_fa_f32_f16_mq_decode(ggml_backend_opencl_context 
     }
 
     const bool cluster = dk == 64 || dk == 128;
+    // its in-cluster shuffle reductions are partial ones, which the E031.38 compiler gets wrong
+    if (cluster && ggml_cl_e031_38_workarounds) {
+        return;
+    }
     // an odd ratio (Llama-3.2-3B: 24 Q heads over 8 KV heads) cannot be split, so one group takes all of it
     const int head_sub = gqa == 16 ? (cluster ? 4 : 8) :
                          gqa % 2   ? 1 :
@@ -864,6 +868,14 @@ static bool ggml_opencl_ensure_fa_f32_f16_prefill_512(ggml_backend_opencl_contex
     if (err != CL_SUCCESS) {
         clReleaseProgram(prog);
         failed[split ? 1 : 0] = true;
+        return false;
+    }
+    // the split tile is optional: the dispatch falls back to the BM tile when it does not fit
+    if (split && !ggml_opencl_fa_kernel_fits_wg(backend_ctx, k, cfg->bm * cfg->n_split,
+                                                "flash_attn_f32_f16 (prefill512 split)", dk, dv)) {
+        clReleaseKernel(k);
+        clReleaseProgram(prog);
+        failed[1] = true;
         return false;
     }
     target[dk_dv] = k;
@@ -1420,6 +1432,12 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
         case FA_VARIANT_F32_F16_SPLIT: {
             cl_kernel k;
             CL_CHECK((k = clCreateKernel(prog, "flash_attn_f32_f16", &err), err));
+            // optional: the dispatch falls back to the BM tile when it does not fit
+            if (!ggml_opencl_fa_kernel_fits_wg(backend_ctx, k, cfg->bm * cfg->n_split,
+                                               "flash_attn_f32_f16 split", dk, dv)) {
+                CL_CHECK(clReleaseKernel(k));
+                break;
+            }
             backend_ctx->fa.f32_f16_split[{dk, dv}]               = k;
             backend_ctx->fa.f32_f16_split_wg_size[{dk, dv}]       = cfg->bm * cfg->n_split;
             backend_ctx->fa.f32_f16_split_nkv_threshold[{dk, dv}] = cfg->nkv_split_threshold;

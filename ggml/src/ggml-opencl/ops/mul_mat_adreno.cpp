@@ -4006,10 +4006,10 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
             cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 1, "kernel_mul_mat_f16_f32_l4_x8_gqa4_img", &err_x8gi);
         if (err_x8gi != CL_SUCCESS) { backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_x8_gqa4_img = nullptr; }
 
-        // The compiler that needs the program split miscompiles permuted n=1 nr=[4,1] f16/bf16
-        // here; the variant is optional and null-checked by the dispatch, so skip it there.
+        // The E031.38 compiler miscompiles permuted n=1 nr=[4,1] f16/bf16 here; the variant is
+        // optional and null-checked by the dispatch, so skip it there.
         backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_x8_gqa_r4_img = nullptr;
-        if (!backend_ctx->split_kernel_programs) {
+        if (!backend_ctx->split_kernel_programs && !ggml_cl_e031_38_workarounds) {
             cl_int err_x8gi_r4 = CL_SUCCESS;
             backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_x8_gqa_r4_img =
                 cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 3, "kernel_mul_mat_f16_f32_l4_x8_gqa_r4_img", &err_x8gi_r4);
