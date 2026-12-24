@@ -1,4 +1,5 @@
 #include "ggml-vulkan-common.h"
+#include "ggml-vulkan-shaderc.h"
 
 #include <numeric>
 
@@ -659,6 +660,24 @@ static void ggml_vk_init_iq_grids(vk_device & device) {
     ggml_vk_buffer_write(device->iq_grid_buf, 0, grids.get(), sizeof(vk_iq_grids));
 }
 
+// Scratch (spill) bytes per shader instance from the driver's pipeline statistics, 0 if not reported.
+static uint64_t ggml_vk_pipeline_scratch_size(const vk::Device & device, vk::Pipeline pipeline) {
+    vk::PipelineExecutableInfoKHR executable_info;
+    executable_info.pipeline = pipeline;
+    uint64_t scratch = 0;
+    for (const auto & s : device.getPipelineExecutableStatisticsKHR(executable_info)) {
+        if (strstr(s.name, "Scratch") == nullptr) {
+            continue;
+        }
+        if (s.format == vk::PipelineExecutableStatisticFormatKHR::eUint64) {
+            scratch = std::max<uint64_t>(scratch, s.value.u64);
+        } else if (s.format == vk::PipelineExecutableStatisticFormatKHR::eInt64 && s.value.i64 > 0) {
+            scratch = std::max<uint64_t>(scratch, (uint64_t) s.value.i64);
+        }
+    }
+    return scratch;
+}
+
 static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipeline, size_t spv_size, const void* spv_data, const std::string entrypoint,
                                          uint32_t parameter_count, std::array<uint32_t, 3> wg_denoms, std::vector<uint32_t> specialization_constants,
                                          bool disable_robustness, bool require_full_subgroups, uint32_t required_subgroup_size) {
@@ -867,6 +886,41 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
     } catch (const vk::SystemError& e) {
         std::cerr << "ggml_vulkan: compute pipeline creation failed for " << pipeline->name << ": " << e.what() << std::endl;
         throw;
+    }
+
+    // The Adreno compilers keep the register caches of the integer dot matmul in scratch memory when their loop
+    // bounds are specialization constants. If the driver reports scratch, rebuild the pipeline from SPIR-V with the
+    // constants applied and the loops unrolled, and keep it if it uses less scratch.
+    if (device->rebuild_spilling_mmq && pipeline->name.rfind("matmul", 0) == 0 && pipeline->name.find("_q8_1") != std::string::npos) {
+        const uint64_t scratch = ggml_vk_pipeline_scratch_size(device->device, pipeline->pipeline);
+        std::vector<uint32_t> specialized;
+        if (scratch > 0) {
+            ggml_vk_specialize_shader(shader_module_create_info.pCode, shader_module_create_info.codeSize / sizeof(uint32_t),
+                specialization_constants.data(), specialization_constants.size(),
+                [](void * user, const uint32_t * words, size_t n, const char *) {
+                    if (words) {
+                        static_cast<std::vector<uint32_t> *>(user)->assign(words, words + n);
+                    }
+                }, &specialized);
+        }
+        if (!specialized.empty()) {
+            vk::ShaderModule module = device->device.createShaderModule({ {}, specialized.size() * sizeof(uint32_t), specialized.data() });
+            compute_pipeline_create_info.stage.module = module;
+            vk::Pipeline rebuilt;
+            try {
+                rebuilt = device->device.createComputePipeline(VK_NULL_HANDLE, compute_pipeline_create_info).value;
+            } catch (const vk::SystemError & e) {
+                VK_LOG_DEBUG("ggml_vulkan: rebuild of " << pipeline->name << " failed: " << e.what());
+            }
+            if (rebuilt && ggml_vk_pipeline_scratch_size(device->device, rebuilt) < scratch) {
+                std::swap(pipeline->pipeline, rebuilt);
+                std::swap(pipeline->shader_module, module);
+            }
+            if (rebuilt) {
+                device->device.destroyPipeline(rebuilt);
+            }
+            device->device.destroyShaderModule(module);
+        }
     }
 
     if (vk_instance.debug_utils_support) {
@@ -6018,6 +6072,8 @@ vk_device ggml_vk_get_device(size_t idx) {
         }
 
         device->pipeline_executable_properties_support = pipeline_executable_properties_support;
+        device->rebuild_spilling_mmq = device->vendor_id == VK_VENDOR_ID_QUALCOMM && pipeline_executable_properties_support &&
+                                       getenv("GGML_VK_DISABLE_MMQ_REBUILD") == nullptr;
 
         device->fp16 = device->fp16 && vk12_features.shaderFloat16;
 

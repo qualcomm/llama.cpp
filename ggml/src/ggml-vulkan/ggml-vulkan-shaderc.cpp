@@ -2,6 +2,7 @@
 #include "ggml-vulkan-shaderc.h"
 
 #include <shaderc/shaderc.hpp>
+#include <spirv-tools/optimizer.hpp>
 #ifdef GGML_VULKAN_VALIDATE
 #include <spirv-tools/libspirv.h>
 #endif
@@ -10,6 +11,8 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace {
 
@@ -135,5 +138,36 @@ void ggml_vk_compile_shader_variant(size_t size, const char * data, bool optimiz
         receive(user, result.cbegin(), result.cend() - result.cbegin(), nullptr);
     } else {
         receive(user, nullptr, 0, error.c_str());
+    }
+}
+
+void ggml_vk_specialize_shader(const uint32_t * spirv, size_t n_words, const uint32_t * values, size_t n_values,
+                               void (*receive)(void *, const uint32_t *, size_t, const char *), void * user) {
+    std::unordered_map<uint32_t, std::vector<uint32_t>> constants;
+    for (size_t i = 0; i < n_values; ++i) {
+        constants[(uint32_t) i] = { values[i] };
+    }
+    std::string error;
+    spvtools::Optimizer opt(SPV_ENV_VULKAN_1_3);
+    opt.SetMessageConsumer([&error](spv_message_level_t level, const char *, const spv_position_t &, const char * message) {
+        if (level <= SPV_MSG_ERROR) {
+            error += message;
+            error += "\n";
+        }
+    });
+    // Fold the spec constant ops before unrolling, so every loop with a constant trip count is unrolled here.
+    opt.RegisterPass(spvtools::CreateSetSpecConstantDefaultValuePass(constants))
+       .RegisterPass(spvtools::CreateFreezeSpecConstantValuePass())
+       .RegisterPass(spvtools::CreateFoldSpecConstantOpAndCompositePass())
+       .RegisterPerformancePasses()
+       .RegisterPass(spvtools::CreateLoopUnrollPass(true))
+       .RegisterPerformancePasses();
+    spvtools::OptimizerOptions options;
+    options.set_run_validator(false);
+    std::vector<uint32_t> result;
+    if (opt.Run(spirv, n_words, &result, options)) {
+        receive(user, result.data(), result.size(), nullptr);
+    } else {
+        receive(user, nullptr, 0, error.empty() ? "spirv-opt failed" : error.c_str());
     }
 }

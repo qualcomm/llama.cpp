@@ -23,3 +23,8 @@ const char * ggml_vk_embedded_shader_source(const char * name, size_t * size);
 // Compile a recipe with an optional epilogue. The SPIR-V or error is valid during the callback.
 extern "C" GGML_VK_SHADERC_API void ggml_vk_compile_shader_variant(size_t size, const char * data, bool optimize, const char * epilogue,
     size_t epilogue_size, size_t n_slots, void (*receive)(void *, const uint32_t *, size_t, const char *), void * user);
+
+// Set the specialization constants (constant id i = values[i]) as constants, then optimize and fully unroll the loops.
+// The SPIR-V or error is valid during the callback.
+extern "C" GGML_VK_SHADERC_API void ggml_vk_specialize_shader(const uint32_t * spirv, size_t n_words, const uint32_t * values, size_t n_values,
+    void (*receive)(void *, const uint32_t *, size_t, const char *), void * user);
