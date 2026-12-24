@@ -888,10 +888,12 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
         throw;
     }
 
-    // The Adreno compilers keep the register caches of the integer dot matmul in scratch memory when their loop
-    // bounds are specialization constants. If the driver reports scratch, rebuild the pipeline from SPIR-V with the
-    // constants applied and the loops unrolled, and keep it if it uses less scratch.
-    if (device->rebuild_spilling_mmq && pipeline->name.rfind("matmul", 0) == 0 && pipeline->name.find("_q8_1") != std::string::npos) {
+    // The Adreno compilers keep the register caches of the integer dot matmul and of flash attention in scratch
+    // memory when their loop bounds are specialization constants. If the driver reports scratch, rebuild the pipeline
+    // from SPIR-V with the constants applied and the loops unrolled, and keep it if it uses less scratch.
+    const bool rebuild_candidate = (pipeline->name.rfind("matmul", 0) == 0 && pipeline->name.find("_q8_1") != std::string::npos) ||
+                                   pipeline->name.rfind("flash_attn", 0) == 0;
+    if (device->rebuild_spilling_pipelines && rebuild_candidate) {
         const uint64_t scratch = ggml_vk_pipeline_scratch_size(device->device, pipeline->pipeline);
         std::vector<uint32_t> specialized;
         if (scratch > 0) {
@@ -6072,8 +6074,8 @@ vk_device ggml_vk_get_device(size_t idx) {
         }
 
         device->pipeline_executable_properties_support = pipeline_executable_properties_support;
-        device->rebuild_spilling_mmq = device->vendor_id == VK_VENDOR_ID_QUALCOMM && pipeline_executable_properties_support &&
-                                       getenv("GGML_VK_DISABLE_MMQ_REBUILD") == nullptr;
+        device->rebuild_spilling_pipelines = device->vendor_id == VK_VENDOR_ID_QUALCOMM && pipeline_executable_properties_support &&
+                                             getenv("GGML_VK_DISABLE_SPILL_REBUILD") == nullptr;
 
         device->fp16 = device->fp16 && vk12_features.shaderFloat16;
 

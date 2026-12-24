@@ -938,7 +938,7 @@ struct vk_device_struct {
     bool workgroup_memory_explicit_layout_16bit {};
 
     bool pipeline_executable_properties_support {};
-    bool rebuild_spilling_mmq {};
+    bool rebuild_spilling_pipelines {};
 
     bool device_fault {};
     PFN_vkGetDeviceFaultInfoEXT pfn_vkGetDeviceFaultInfoEXT {};
