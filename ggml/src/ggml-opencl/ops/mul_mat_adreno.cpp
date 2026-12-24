@@ -86,6 +86,13 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
             CL_CHECK(clReleaseProgram(prog));
             GGML_LOG_CONT(".");
         }
+        // again without the ray-tracing flag, for the row counts that are slower with it
+        cl_program prog_nort = build_program_from_source_ex(backend_ctx->context, backend_ctx->device, kernel_src.c_str(), opts_nort, false);
+        if (prog_nort) {
+            CL_CHECK((backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_1_f32_coopmat_nort = clCreateKernel(prog_nort, "kernel_gemm_noshuffle_q4_1_f32_coopmat", &err), err));
+            CL_CHECK(clReleaseProgram(prog_nort));
+            GGML_LOG_CONT(".");
+        }
     }
 
     // gemm_noshuffle_q5_0_f32_coopmat
@@ -6897,7 +6904,12 @@ void ggml_cl_mul_mat_q4_1_f32_adreno(ggml_backend_t backend, const ggml_tensor *
     int N = ne1;
     int K = ne00;
 
-    if (ggml_cl_mul_mat_coopmat(backend_ctx, backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_1_f32_coopmat,
+    // these row counts are faster without the ray-tracing flag
+    const bool coopmat_nort = (M > 4608 && M <= 6144) || (M > 9216 && M <= 12288);
+    if (ggml_cl_mul_mat_coopmat(backend_ctx,
+            coopmat_nort && backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_1_f32_coopmat_nort
+                ? backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_1_f32_coopmat_nort
+                : backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_1_f32_coopmat,
             { extra0_q4_1->q, extra0_q4_1->d, extra0_q4_1->m }, src1, dst, K, M, N)) {
         return;
     }
