@@ -420,6 +420,8 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
     const std::string opts = "-cl-std=CL" + std::to_string(backend_ctx->opencl_c_version.major) + "." +
                              std::to_string(backend_ctx->opencl_c_version.minor) +
                              (backend_ctx->adreno_use_large_buffer ? " -qcom-enable-large-buffer" : "");
+    // q4_0, q4_1, q5_0, q5_K, q6_K are faster built as ray-tracing kernels, like the MoE GEMMs
+    const std::string opts_rt = opts + " -qcom-ray-tracing-kernel";
 
     // pack_b_f16_coopmat
     {
@@ -448,7 +450,7 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
 #else
         const std::string kernel_src = read_file("gemm_noshuffle_q4_0_f32_coopmat.cl");
 #endif
-        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), opts, false);
+        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), opts_rt, false);
         if (prog) {
             CL_CHECK((backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_0_f32_coopmat = clCreateKernel(prog, "kernel_gemm_noshuffle_q4_0_f32_coopmat", &err), err));
             CL_CHECK(clReleaseProgram(prog));
@@ -465,10 +467,17 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
 #else
         const std::string kernel_src = read_file("gemm_noshuffle_q4_1_f32_coopmat.cl");
 #endif
-        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), opts, false);
+        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), opts_rt, false);
         if (prog) {
             CL_CHECK((backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_1_f32_coopmat = clCreateKernel(prog, "kernel_gemm_noshuffle_q4_1_f32_coopmat", &err), err));
             CL_CHECK(clReleaseProgram(prog));
+            GGML_LOG_CONT(".");
+        }
+        // again without the ray-tracing flag, for the row counts that are slower with it
+        cl_program prog_nort = build_program_from_source(backend_ctx, kernel_src.c_str(), opts, false);
+        if (prog_nort) {
+            CL_CHECK((backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_1_f32_coopmat_nort = clCreateKernel(prog_nort, "kernel_gemm_noshuffle_q4_1_f32_coopmat", &err), err));
+            CL_CHECK(clReleaseProgram(prog_nort));
             GGML_LOG_CONT(".");
         }
     }
@@ -482,7 +491,7 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
 #else
         const std::string kernel_src = read_file("gemm_noshuffle_q5_0_f32_coopmat.cl");
 #endif
-        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), opts, false);
+        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), opts_rt, false);
         if (prog) {
             CL_CHECK((backend_ctx->mul_mat.kernel_gemm_noshuffle_q5_0_f32_coopmat = clCreateKernel(prog, "kernel_gemm_noshuffle_q5_0_f32_coopmat", &err), err));
             CL_CHECK(clReleaseProgram(prog));
@@ -637,7 +646,7 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
 #else
         const std::string kernel_src = read_file("gemm_noshuffle_q5_k_f32_coopmat.cl");
 #endif
-        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), opts, false);
+        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), opts_rt, false);
         if (prog) {
             CL_CHECK((backend_ctx->mul_mat.kernel_gemm_noshuffle_q5_k_f32_coopmat = clCreateKernel(prog, "kernel_gemm_noshuffle_q5_k_f32_coopmat", &err), err));
             CL_CHECK(clReleaseProgram(prog));
@@ -654,10 +663,17 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
 #else
         const std::string kernel_src = read_file("gemm_noshuffle_q6_k_f32_coopmat.cl");
 #endif
-        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), opts, false);
+        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), opts_rt, false);
         if (prog) {
             CL_CHECK((backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_k_f32_coopmat = clCreateKernel(prog, "kernel_gemm_noshuffle_q6_k_f32_coopmat", &err), err));
             CL_CHECK(clReleaseProgram(prog));
+            GGML_LOG_CONT(".");
+        }
+        // again without the ray-tracing flag, for long batches of wide matrices
+        cl_program prog_nort = build_program_from_source(backend_ctx, kernel_src.c_str(), opts, false);
+        if (prog_nort) {
+            CL_CHECK((backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_k_f32_coopmat_nort = clCreateKernel(prog_nort, "kernel_gemm_noshuffle_q6_k_f32_coopmat", &err), err));
+            CL_CHECK(clReleaseProgram(prog_nort));
             GGML_LOG_CONT(".");
         }
     }
@@ -6064,7 +6080,12 @@ void ggml_cl_mul_mat_q4_1_f32_adreno(ggml_backend_t backend, const ggml_tensor *
     int N = ne1;
     int K = ne00;
 
-    if (ggml_cl_mul_mat_coopmat(backend_ctx, backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_1_f32_coopmat,
+    // these row counts are faster without the ray-tracing flag
+    const bool coopmat_nort = (M > 4608 && M <= 6144) || (M > 9216 && M <= 12288);
+    if (ggml_cl_mul_mat_coopmat(backend_ctx,
+            coopmat_nort && backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_1_f32_coopmat_nort
+                ? backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_1_f32_coopmat_nort
+                : backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_1_f32_coopmat,
             { extra0_q4_1->q, extra0_q4_1->d, extra0_q4_1->m }, src1, dst, K, M, N)) {
         return;
     }
@@ -9842,7 +9863,13 @@ void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
 
     const bool use_bin = use_q6_k_bin_kernels(backend_ctx, src0);
 
-    if (use_bin && ggml_cl_mul_mat_coopmat(backend_ctx, backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_k_f32_coopmat,
+    // long batches of wide matrices are faster without the ray-tracing flag
+    const bool coopmat_nort = ne01 > 8704 && ne1 > 384;
+
+    if (use_bin && ggml_cl_mul_mat_coopmat(backend_ctx,
+            coopmat_nort && backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_k_f32_coopmat_nort
+                ? backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_k_f32_coopmat_nort
+                : backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_k_f32_coopmat,
             { extra0_q6_K->ql, extra0_q6_K->qh, extra0_q6_K->s, extra0_q6_K->d }, src1, dst, ne00, ne01, ne1)) {
         return;
     }
