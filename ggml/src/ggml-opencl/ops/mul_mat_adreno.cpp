@@ -7169,7 +7169,7 @@ void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
 
             cl_mem d_sub_buf = nullptr;
             cl_mem d_img = nullptr;
-            region.origin = extrad->offset;
+            region.origin = offsetd;
             region.size = (size_t)M * N * sizeof(float);
             CL_CHECK((d_sub_buf = clCreateSubBuffer(extrad->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &err), err));
 
@@ -7399,7 +7399,7 @@ void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             CL_CHECK((b_sub_buf = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &err), err));
 
             // Create subbuffer and image1d_buffer for dst
-            region.origin = (extrad->offset); // + dst->view_offs;
+            region.origin = offsetd;
             region.size = M * N * sizeof(float);
             CL_CHECK((d_sub_buf = clCreateSubBuffer((extrad->data_device), 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &err), err));
 
