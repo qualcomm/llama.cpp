@@ -287,6 +287,8 @@ struct ggml_opencl_argsort_kernels {
     cl_kernel kernel_top_k_unmap    = nullptr;
     cl_kernel kernel_fa_sparse_compact = nullptr;
     cl_kernel kernel_fa_sparse_gather  = nullptr;
+    cl_kernel kernel_argsort_f32_i32_step;
+    cl_kernel kernel_argsort_f32_i32_blk;
 };
 
 struct ggml_opencl_sum_rows_kernels {
