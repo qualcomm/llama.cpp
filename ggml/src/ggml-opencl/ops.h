@@ -1101,6 +1101,7 @@ void ggml_cl_top_k_mask(ggml_backend_t backend, const ggml_tensor * src0, const 
 void ggml_cl_argsort(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_dsv4_hc(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_sum_rows(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+void ggml_cl_sum(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_cumsum(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_glu(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_pad(ggml_backend_t backend, const ggml_tensor * src0, ggml_tensor * dst);
@@ -1237,6 +1238,7 @@ void ggml_cl_load_kernels_top_k_mask(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_argsort(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_dsv4_hc(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_sum_rows(ggml_backend_opencl_context * backend_ctx);
+void ggml_cl_load_kernels_sum(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_cumsum(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_glu(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_gated_delta_net(ggml_backend_opencl_context * backend_ctx);

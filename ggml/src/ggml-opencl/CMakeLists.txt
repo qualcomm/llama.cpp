@@ -77,6 +77,7 @@ ggml_add_backend_library(${TARGET_NAME}
                          ops/argsort.cpp
                          ops/dsv4_hc.cpp
                          ops/sum_rows.cpp
+                         ops/sum.cpp
                          ops/cumsum.cpp
                          ops/glu.cpp
                          ops/gated_delta_net.cpp
@@ -521,6 +522,7 @@ set(GGML_OPENCL_KERNELS
     gated_delta_net_chunk
     sub
     sum_rows
+    sum
     cumsum
     transpose
     concat
