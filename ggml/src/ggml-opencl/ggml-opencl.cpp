@@ -2395,8 +2395,10 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                                      v->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
             const bool is_f16_f16  = q->type == GGML_TYPE_F16 && k->type == GGML_TYPE_F16 &&
                                      v->type == GGML_TYPE_F16 && op->type == GGML_TYPE_F16;
-            const bool is_f32_f16  = q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 &&
-                                     v->type == GGML_TYPE_F16 && op->type == GGML_TYPE_F32;
+            // bf16 K/V is stored as f16 on the device
+            const bool is_f32_f16  = q->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                                     (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_BF16) &&
+                                     (v->type == GGML_TYPE_F16 || v->type == GGML_TYPE_BF16);
 
             const bool is_f32_q8_0 = q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_Q8_0 &&
                                      v->type == GGML_TYPE_Q8_0 && op->type == GGML_TYPE_F32 &&

@@ -4500,7 +4500,10 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
     bool use_prefill_k_img = false;  //  K is image1d_buffer_t for DK=512 prefill
 
     const bool is_f16 = q->type == GGML_TYPE_F16;
-    const bool is_mixed = q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16;
+    // bf16 K/V is stored as f16 on the device
+    const bool is_mixed = q->type == GGML_TYPE_F32 &&
+                          (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_BF16) &&
+                          (v->type == GGML_TYPE_F16 || v->type == GGML_TYPE_BF16);
     const bool is_q8_0 = q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0;
     const bool is_q4_0 = q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_Q4_0 && v->type == GGML_TYPE_Q4_0;
 
