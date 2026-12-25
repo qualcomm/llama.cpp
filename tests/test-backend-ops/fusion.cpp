@@ -4255,6 +4255,148 @@ struct test_l2_norm_batch : public test_case {
     }
 };
 
+// Gemma 4's clippable linears (vision and audio towers): every mat-mul clamps its input and its
+// output. A backend may apply the clamps inside the mat-mul and prepare an input once for the
+// mat-muls that read it through equal bounds.
+// - n_mm mat-muls read x and their outputs are summed; with diff_bounds each has its own input bounds
+// - ffn: gate and up read x, their split GEGLU feeds the down mat-mul
+struct test_clippable_linear : public test_case {
+    const ggml_type type_a;
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+    const int n_mm;
+    const bool clamp;
+    const bool diff_bounds;
+    const bool ffn;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "CLIPPABLE_LINEAR";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR8(type_a, m, n, k, n_mm, clamp, diff_bounds, ffn);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_clippable_linear(ggml_type type_a, int64_t m, int64_t n, int64_t k, int n_mm = 3, bool clamp = true,
+            bool diff_bounds = false, bool ffn = false)
+        : type_a(type_a), m(m), n(n), k(k), n_mm(n_mm), clamp(clamp), diff_bounds(diff_bounds), ffn(ffn) {}
+
+    ggml_tensor * linear(ggml_context * ctx, ggml_tensor * x, int64_t rows, float in_lim, float out_lim) {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a, x->ne[0], rows);
+        if (clamp) {
+            x = ggml_clamp(ctx, x, -in_lim, in_lim);
+        }
+        ggml_tensor * out = ggml_mul_mat(ctx, a, x);
+        if (clamp) {
+            out = ggml_clamp(ctx, out, -out_lim, out_lim);
+        }
+        return out;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_tensor * out = nullptr;
+        if (ffn) {
+            ggml_tensor * gate = linear(ctx, x, m, 0.75f, 2.0f);
+            ggml_tensor * up   = linear(ctx, x, m, diff_bounds ? 0.5f : 0.75f, 3.0f);
+            out = ggml_geglu_split(ctx, gate, up);
+            out = linear(ctx, out, k, 4.0f, 16.0f);
+        } else {
+            for (int i = 0; i < n_mm; ++i) {
+                ggml_tensor * cur = linear(ctx, x, m, diff_bounds ? 0.75f - 0.125f * i : 0.75f, 2.0f + i);
+                out = out ? ggml_add(ctx, out, cur) : cur;
+            }
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// K and V computed in f32, then cast to f16 and permuted for the attention (Gemma 4 vision tower).
+// A backend may read the f32 tensors in the attention and skip the casts.
+struct test_cast_flash_attn : public test_case {
+    const int64_t hs;
+    const int64_t nh;
+    const int64_t n_q;
+    const int64_t n_kv;
+    const bool mask;
+    const bool cast_k;
+    const bool cast_v;
+    const bool reuse; // K is read by a second node too, so its cast has to be kept
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "CAST_FLASH_ATTN";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR8(hs, nh, n_q, n_kv, mask, cast_k, cast_v, reuse);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_cast_flash_attn(int64_t hs, int64_t nh, int64_t n_q, int64_t n_kv, bool mask = false, bool cast_k = true,
+            bool cast_v = true, bool reuse = false)
+        : hs(hs), nh(nh), n_q(n_q), n_kv(n_kv), mask(mask), cast_k(cast_k), cast_v(cast_v), reuse(reuse) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hs, nh, n_q);
+        ggml_tensor * k = ggml_new_tensor_3d(ctx, cast_k ? GGML_TYPE_F32 : GGML_TYPE_F16, hs, nh, n_kv);
+        ggml_tensor * v = ggml_new_tensor_3d(ctx, cast_v ? GGML_TYPE_F32 : GGML_TYPE_F16, hs, nh, n_kv);
+        ggml_tensor * m = nullptr;
+        if (mask) {
+            m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, n_q, 1, 1);
+            ggml_set_name(m, "mask");
+        }
+
+        q = ggml_scale(ctx, q, 0.5f);
+        ggml_tensor * k16 = k;
+        if (cast_k) {
+            k   = ggml_scale(ctx, k, 0.5f);
+            k16 = ggml_cast(ctx, k, GGML_TYPE_F16);
+        }
+        if (cast_v) {
+            v = ggml_scale(ctx, v, 2.0f);
+            v = ggml_cast(ctx, v, GGML_TYPE_F16);
+        }
+        q = ggml_permute(ctx, q, 0, 2, 1, 3);
+        ggml_tensor * kp = ggml_permute(ctx, k16, 0, 2, 1, 3);
+        v = ggml_permute(ctx, v, 0, 2, 1, 3);
+
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, kp, v, m, 1.0f / sqrtf((float) hs), 0.0f, 0.0f);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        out = ggml_reshape_2d(ctx, out, out->ne[0] * out->ne[1], out->ne[2] * out->ne[3]);
+        if (reuse && cast_k && n_q == n_kv) {
+            ggml_tensor * k32 = ggml_cast(ctx, k16, GGML_TYPE_F32);
+            out = ggml_add(ctx, out, ggml_reshape_2d(ctx, k32, hs * nh, n_kv));
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "mask") == 0) {
+                init_tensor_kq_mask(t);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 #ifdef _MSC_VER
 // Workaround long compile time with msvc
 #pragma optimize("", off)
@@ -5182,6 +5324,31 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   1, 1, false, 4));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, false, 4));
+
+    // clippable linears: mat-muls of one clamped input, and gate / up + GEGLU + down
+    for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_F16}) {
+        test_cases.emplace_back(new test_clippable_linear(type,  768, 150,  768, 3));
+        test_cases.emplace_back(new test_clippable_linear(type,  768,   5,  768, 3));
+        test_cases.emplace_back(new test_clippable_linear(type,  768,  37,  768, 3, true, true));   // own bounds
+        test_cases.emplace_back(new test_clippable_linear(type,  768,  37,  768, 2, false));        // no clamps
+        test_cases.emplace_back(new test_clippable_linear(type,  128,  37,   96, 3));
+        test_cases.emplace_back(new test_clippable_linear(type,  100,  37,   96, 3));
+        test_cases.emplace_back(new test_clippable_linear(type, 3072, 150,  768, 2, true,  false, true));
+        test_cases.emplace_back(new test_clippable_linear(type, 1536,  37,  768, 2, true,  true,  true));
+        test_cases.emplace_back(new test_clippable_linear(type, 1536,  37,  768, 2, false, false, true));
+        test_cases.emplace_back(new test_clippable_linear(type,  256,  37,  128, 2, true,  false, true));
+        test_cases.emplace_back(new test_clippable_linear(type,  160,   5,  128, 2, true,  false, true));
+    }
+
+    // f32 K / V cast to f16 for the attention
+    test_cases.emplace_back(new test_cast_flash_attn(64, 12,  150, 150));
+    test_cases.emplace_back(new test_cast_flash_attn(64, 12,  150, 150, true));
+    test_cases.emplace_back(new test_cast_flash_attn(64, 12,  256, 256, false, true,  false));
+    test_cases.emplace_back(new test_cast_flash_attn(64, 12,  256, 256, false, false, true));
+    test_cases.emplace_back(new test_cast_flash_attn(64, 12,  150, 150, false, true,  true, true));
+    test_cases.emplace_back(new test_cast_flash_attn(64,  4,    1,  37));
+    test_cases.emplace_back(new test_cast_flash_attn(64,  3,    9,   9));
+    test_cases.emplace_back(new test_cast_flash_attn(128, 4,   70,  70));
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
