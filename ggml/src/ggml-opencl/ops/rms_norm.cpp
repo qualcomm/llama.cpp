@@ -157,8 +157,6 @@ void ggml_cl_rms_norm_scaled(ggml_backend_t backend, const ggml_tensor * src0, c
     const cl_ulong nb02 = src0 ? src0->nb[2] : 0;
     const cl_ulong nb03 = src0 ? src0->nb[3] : 0;
 
-    GGML_ASSERT(ne00 % 4 == 0);
-
     // a full subgroup even for short rows: the kernel's local scratch holds nth/sgs partials
     const int nth = 64;
 
