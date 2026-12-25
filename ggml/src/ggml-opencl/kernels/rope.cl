@@ -1054,7 +1054,9 @@ kernel void kernel_rope_neox_f32_rms_2d(
         float attn_factor,
         float beta_fast,
         float beta_slow,
-        local float * sum
+        local float * sum,
+        float clamp_lo,
+        float clamp_hi
 ) {
     src0  = (global void*)((global char*)src0 + offset0);
     pos_a = (global int*)((global char*)pos_a + offset_pa);
@@ -1092,7 +1094,7 @@ kernel void kernel_rope_neox_f32_rms_2d(
         global float4 * x4 = (global float4 *) x;
         float sumf = 0.0f;
         for (int i00 = get_local_id(0); i00 < ne00/4; i00 += get_local_size(0)) {
-            const float4 v = x4[i00];
+            const float4 v = rope_clamp4(x4[i00], clamp_lo, clamp_hi);
             sumf += dot(v, v);
         }
         sumf = sub_group_reduce_add(sumf);
@@ -1108,8 +1110,8 @@ kernel void kernel_rope_neox_f32_rms_2d(
         const float scale = 1.0f/sqrt(sumf / ne00 + eps);
 
         if (act) {
-            const float x0 = x[ic] * scale * w0;
-            const float x1 = x[jc] * scale * w1;
+            const float x0 = rope_clamp1(x[ic], clamp_lo, clamp_hi) * scale * w0;
+            const float x1 = rope_clamp1(x[jc], clamp_lo, clamp_hi) * scale * w1;
             y[ic] = x0*cs.s0 - x1*cs.s1;
             y[jc] = x0*cs.s1 + x1*cs.s0;
         }

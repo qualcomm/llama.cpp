@@ -354,8 +354,8 @@ void ggml_cl_rope_rms_2d_fused(ggml_backend_t backend, ggml_tensor * rms_norm_te
     ggml_tensor_extra_cl * extra3 = (ggml_tensor_extra_cl *) w->extra;
     ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *) dst->extra;
 
-    ggml_tensor_extra_cl * extra0 = (ggml_tensor_extra_cl *) src0->extra;
-    cl_ulong offset0  = extra0->offset + src0->view_offs;
+    const ggml_cl_src_read x = ggml_cl_read_src(backend_ctx, src0);
+    cl_ulong offset0  = x.offset;
     cl_ulong offsetpa = extrapa->offset + pa->view_offs;
     cl_ulong offsetpb = extrapb->offset + pb->view_offs;
     cl_ulong offset3  = extra3->offset + w->view_offs;
@@ -392,7 +392,7 @@ void ggml_cl_rope_rms_2d_fused(ggml_backend_t backend, ggml_tensor * rms_norm_te
 
     const int nth = 64; // one WG per token, a lane per pair (ne00 <= 128)
 
-    CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0->data_device));
+    CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &x.mem));
     CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &offset0));
     CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),   &extrapa->data_device));
     CL_CHECK(clSetKernelArg(kernel,  3, sizeof(cl_ulong), &offsetpa));
@@ -423,6 +423,8 @@ void ggml_cl_rope_rms_2d_fused(ggml_backend_t backend, ggml_tensor * rms_norm_te
     CL_CHECK(clSetKernelArg(kernel, 28, sizeof(float),    &beta_fast));
     CL_CHECK(clSetKernelArg(kernel, 29, sizeof(float),    &beta_slow));
     CL_CHECK(clSetKernelArg(kernel, 30, sizeof(float)*sgs, NULL));
+    CL_CHECK(clSetKernelArg(kernel, 31, sizeof(float),    &x.lo));
+    CL_CHECK(clSetKernelArg(kernel, 32, sizeof(float),    &x.hi));
 
     size_t global_work_size[] = {(size_t)nth, (size_t)ne02, (size_t)ne03};
     size_t local_work_size[]  = {(size_t)nth, 1, 1};
