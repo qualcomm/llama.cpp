@@ -90,6 +90,7 @@ void ggml_cl_pad(ggml_backend_t backend, const ggml_tensor * src0, ggml_tensor *
     const int rp2 = ((const int*)(dst->op_params))[5];
     const int lp3 = ((const int*)(dst->op_params))[6];
     const int rp3 = ((const int*)(dst->op_params))[7];
+    const int circular = ((const int*)(dst->op_params))[8];
 
     cl_kernel kernel = backend_ctx->pad.kernel_pad;
 
@@ -121,6 +122,7 @@ void ggml_cl_pad(ggml_backend_t backend, const ggml_tensor * src0, ggml_tensor *
     CL_CHECK(clSetKernelArg(kernel, 25, sizeof(int),       &rp2));
     CL_CHECK(clSetKernelArg(kernel, 26, sizeof(int),       &lp3));
     CL_CHECK(clSetKernelArg(kernel, 27, sizeof(int),       &rp3));
+    CL_CHECK(clSetKernelArg(kernel, 28, sizeof(int),       &circular));
 
     size_t lws0 = 64;
     size_t gws0 = (( (size_t)d_ne0 + lws0 - 1 ) / lws0) * lws0;
