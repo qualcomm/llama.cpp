@@ -2425,6 +2425,7 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
 #endif
         cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
         CL_CHECK((backend_ctx->mul_mat.kernel_quant_a_q8_1 = clCreateKernel(prog, "kernel_quant_a_q8_1", &err), err));
+        CL_CHECK((backend_ctx->mul_mat.kernel_quant_a_q8_1_clamp = clCreateKernel(prog, "kernel_quant_a_q8_1_clamp", &err), err));
         if (use_adreno_bin_kernels(backend_ctx)) {
             CL_CHECK((backend_ctx->mul_mat.kernel_quant_b_q8_1_dp4a_a7 = clCreateKernel(prog, "kernel_quant_b_q8_1_dp4a_a7", &err), err));
             ggml_cl_a7_dp4a_gemm & g_q4_0 = backend_ctx->mul_mat.a7_dp4a_q4_0;
@@ -8096,6 +8097,66 @@ bool ggml_cl_mul_mat_q8_0_hc_pre_fused(ggml_backend_t backend, const ggml_tensor
     return true;
 }
 
+// The path ggml_cl_mul_mat_q8_0_f32_adreno takes for an M x K q8_0 weight and N activation columns:
+// 1 = the bin library int8 GEMM, 2 = the dense int8 GEMM (both quantize the activation with
+// kernel_quant_a_q8_1 first), 0 = any other (coopmat, GEMV, f16 GEMMs).
+static int ggml_cl_q8_0_int8_gemm_path(const ggml_backend_opencl_context * backend_ctx, int M, int N, int K) {
+    const cl_kernel coopmat = M >= 4096 && backend_ctx->mul_mat.kernel_gemm_noshuffle_q8_0_f32_coopmat_k32
+        ? backend_ctx->mul_mat.kernel_gemm_noshuffle_q8_0_f32_coopmat_k32
+        : backend_ctx->mul_mat.kernel_gemm_noshuffle_q8_0_f32_coopmat;
+    if (coopmat != nullptr && M % 64 == 0 && N >= 2) {
+        return 0;
+    }
+    static const char * q8_mc_env = getenv("GGML_OPENCL_Q8_0_MC");
+    const bool q8_r4_mc = ggml_cl_q8_0_r4_mc(backend_ctx) && M % 4 == 0 && backend_ctx->adreno_wave_size == 64;
+    const bool q8_mc = q8_mc_env ? atoi(q8_mc_env) != 0 : backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || q8_r4_mc;
+    if (N == 1 || (q8_mc && N >= 2 && N <= 4 && backend_ctx->mul_mat.kernel_gemv_noshuffle_q8_0_f32_mc != nullptr)) {
+        return 0;
+    }
+    static const char * q8_bin_dp4a_env = getenv("GGML_OPENCL_Q8_0_BIN_DP4A");
+    // Default on, as upstream; GGML_OPENCL_Q8_0_BIN_DP4A=0 opts out.
+    const bool q8_bin_dp4a_on = backend_ctx->has_integer_dot_product &&
+        (q8_bin_dp4a_env ? (atoi(q8_bin_dp4a_env) != 0) : true);
+    // Smallest width the library GEMM takes (GGML_OPENCL_Q8_0_BIN_DP4A_MIN_N overrides). Widths
+    // up to 8 stay on cooperative-K below, which is faster there and keeps MTP verify logits
+    // equal to the N=1 GEMV's; 9..16 would otherwise fall to the ILA f16 bin kernel, which the
+    // library GEMM beats by about a third.
+    static const char * q8_bin_dp4a_min_n_env = getenv("GGML_OPENCL_Q8_0_BIN_DP4A_MIN_N");
+    static const int q8_bin_dp4a_min_n = q8_bin_dp4a_min_n_env ? atoi(q8_bin_dp4a_min_n_env) : 9;
+    if (q8_bin_dp4a_on && backend_ctx->mul_mat.kernel_gemm_noshuffle_q8_0_q8_1_dp4a_ila_a8_bin
+            && M % 64 == 0 && N >= q8_bin_dp4a_min_n) {
+        return 1;
+    }
+    static const char * q8_dense_dp4a_env = getenv("GGML_OPENCL_Q8_DENSE_DP4A");
+    static const char * q8_dense_wimg_env = getenv("GGML_OPENCL_Q8_DENSE_DP4A_WIMG");
+    const bool q8_dense_wimg_on = q8_dense_wimg_env && (atoi(q8_dense_wimg_env) != 0);
+    const bool q8_bin_loaded   = (backend_ctx->mul_mat.kernel_gemm_noshuffle_q8_0_f32_bin != nullptr);
+    const bool q8_dense_dp4a_on = q8_dense_wimg_on
+        ? true
+        : q8_dense_dp4a_env
+        ? (atoi(q8_dense_dp4a_env) != 0)
+        : (adreno_dense_dp4a_default_on(backend_ctx) && !q8_bin_loaded);
+    if (q8_dense_dp4a_on && backend_ctx->mul_mat.kernel_gemm_noshuffle_q8_0_q8_1_dp4a
+            && N > 8 && (K % 32 == 0) && (M % 64 == 0)) {
+        return 2;
+    }
+    return 0;
+}
+
+bool ggml_cl_mul_mat_q8_0_quantizes_src1(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    // the route ggml_cl_mul_mat takes to ggml_cl_mul_mat_q8_0_f32_adreno without copying src1
+    if (dst->op != GGML_OP_MUL_MAT || src0->type != GGML_TYPE_Q8_0 || src1->type != GGML_TYPE_F32 ||
+        dst->type != GGML_TYPE_F32 || src0->view_src != nullptr || !ggml_is_contiguous(src0) ||
+        src0->ne[2] != 1 || src0->ne[3] != 1 || !ggml_is_contiguous(src1) || src1->ne[2] != 1 ||
+        src1->ne[3] != 1 || src0->ne[1] == 0 || src1->ne[1] == 0 ||
+        !use_adreno_kernels(backend_ctx, src0) || !enable_adreno_trans_weight(backend_ctx, src0)) {
+        return false;
+    }
+    return ggml_cl_q8_0_int8_gemm_path(backend_ctx, (int)src0->ne[1], (int)src1->ne[1], (int)src0->ne[0]) != 0;
+}
+
 void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_ASSERT(src0);
     GGML_ASSERT(src0->extra);
@@ -8372,23 +8433,15 @@ void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         CL_CHECK(clReleaseMemObject(b_img));
         CL_CHECK(clReleaseMemObject(b_sub_buf));
     } else {
-        static const char * q8_bin_dp4a_env = getenv("GGML_OPENCL_Q8_0_BIN_DP4A");
-        // Default on, as upstream; GGML_OPENCL_Q8_0_BIN_DP4A=0 opts out.
-        const bool q8_bin_dp4a_on = backend_ctx->has_integer_dot_product &&
-            (q8_bin_dp4a_env ? (atoi(q8_bin_dp4a_env) != 0) : true);
-        // Smallest width the library GEMM takes (GGML_OPENCL_Q8_0_BIN_DP4A_MIN_N overrides). Widths
-        // up to 8 stay on cooperative-K below, which is faster there and keeps MTP verify logits
-        // equal to the N=1 GEMV's; 9..16 would otherwise fall to the ILA f16 bin kernel, which the
-        // library GEMM beats by about a third.
-        static const char * q8_bin_dp4a_min_n_env = getenv("GGML_OPENCL_Q8_0_BIN_DP4A_MIN_N");
-        static const int q8_bin_dp4a_min_n = q8_bin_dp4a_min_n_env ? atoi(q8_bin_dp4a_min_n_env) : 9;
+        const int int8_path = ggml_cl_q8_0_int8_gemm_path(backend_ctx, M, N, K);
+        // the activation, or the source of a CLAMP folded into it (applied by the quantizer)
+        const ggml_cl_src_read act = int8_path != 0 ? ggml_cl_read_src(backend_ctx, src1) : ggml_cl_src_read{};
 
-        if (q8_bin_dp4a_on && backend_ctx->mul_mat.kernel_gemm_noshuffle_q8_0_q8_1_dp4a_ila_a8_bin
-                && M % 64 == 0 && N >= q8_bin_dp4a_min_n) {
+        if (int8_path == 1) {
             cl_mem a_sub = nullptr;
-            region.origin = offset1;
+            region.origin = act.offset;
             region.size   = (size_t)K * N * sizeof(float);
-            CL_CHECK((a_sub = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &err), err));
+            CL_CHECK((a_sub = clCreateSubBuffer(act.mem, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &err), err));
 
             const size_t n_blocks = (size_t)N * (K / 32);
 
@@ -8399,12 +8452,17 @@ void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             backend_ctx->prealloc_moe_sa.allocate(context, n_blocks_pad * sizeof(cl_half));
 
             cl_int tb = (cl_int)n_blocks;
-            cl_kernel qk = backend_ctx->mul_mat.kernel_quant_a_q8_1;
+            const bool clamped = act.lo != -INFINITY || act.hi != INFINITY;
+            cl_kernel qk = clamped ? backend_ctx->mul_mat.kernel_quant_a_q8_1_clamp : backend_ctx->mul_mat.kernel_quant_a_q8_1;
             CL_CHECK(clSetKernelArg(qk, 0, sizeof(cl_mem), &a_sub));
             CL_CHECK(clSetKernelArg(qk, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
             CL_CHECK(clSetKernelArg(qk, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
             CL_CHECK(clSetKernelArg(qk, 3, sizeof(cl_mem), &backend_ctx->prealloc_moe_sa.buffer));
             CL_CHECK(clSetKernelArg(qk, 4, sizeof(cl_int), &tb));
+            if (clamped) {
+                CL_CHECK(clSetKernelArg(qk, 5, sizeof(float), &act.lo));
+                CL_CHECK(clSetKernelArg(qk, 6, sizeof(float), &act.hi));
+            }
             size_t q_local[1]  = { 64 };
             size_t q_global[1] = { (size_t)(((n_blocks + 63) / 64) * 64) };
             backend_ctx->enqueue_ndrange_kernel(qk, 1, q_global, q_local, dst);
@@ -8499,15 +8557,9 @@ void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         // Weight-as-texture variant (X1 lever): reads the q8_0 int8 weight plane
         // through an image1d_buffer. Opt-in GGML_OPENCL_Q8_DENSE_DP4A_WIMG; when
         // set it also forces the dense dp4a path on so it can be A/B'd anywhere.
-        static const char * q8_dense_dp4a_env = getenv("GGML_OPENCL_Q8_DENSE_DP4A");
+        // Selected in ggml_cl_q8_0_int8_gemm_path.
         static const char * q8_dense_wimg_env = getenv("GGML_OPENCL_Q8_DENSE_DP4A_WIMG");
         const bool q8_dense_wimg_on = q8_dense_wimg_env && (atoi(q8_dense_wimg_env) != 0);
-        const bool q8_bin_loaded   = (backend_ctx->mul_mat.kernel_gemm_noshuffle_q8_0_f32_bin != nullptr);
-        const bool q8_dense_dp4a_on = q8_dense_wimg_on
-            ? true
-            : q8_dense_dp4a_env
-            ? (atoi(q8_dense_dp4a_env) != 0)
-            : (adreno_dense_dp4a_default_on(backend_ctx) && !q8_bin_loaded);
         // Same probe as the cooperative-K gate below: this is the fork that decides
         // whether a q8_0 matmul ever reaches it, so a silent cooperative-K probe is
         // explained here rather than costing a second build.
@@ -8515,20 +8567,16 @@ void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             static int n_q80_dp4a_probe = 0;
             if (n_q80_dp4a_probe < 24) {
                 n_q80_dp4a_probe++;
-                fprintf(stderr, "[Q80-COK-PROBE] fork M=%d N=%d K=%d | dense_dp4a_on=%d "
-                                "N>8=%d -> %s\n",
-                        M, N, K, q8_dense_dp4a_on, N > 8,
-                        (q8_dense_dp4a_on && backend_ctx->mul_mat.kernel_gemm_noshuffle_q8_0_q8_1_dp4a
-                         && N > 8 && (K % 32 == 0) && (M % 64 == 0)) ? "dense_dp4a" : "trans_gemm");
+                fprintf(stderr, "[Q80-COK-PROBE] fork M=%d N=%d K=%d | N>8=%d -> %s\n",
+                        M, N, K, N > 8, int8_path == 2 ? "dense_dp4a" : "trans_gemm");
                 fflush(stderr);
             }
         }
-        if (q8_dense_dp4a_on && backend_ctx->mul_mat.kernel_gemm_noshuffle_q8_0_q8_1_dp4a
-                && N > 8 && (K % 32 == 0) && (M % 64 == 0)) {
+        if (int8_path == 2) {
             cl_mem a_sub = nullptr;
-            region.origin = offset1;
+            region.origin = act.offset;
             region.size   = (size_t)K * N * sizeof(float);
-            CL_CHECK((a_sub = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &err), err));
+            CL_CHECK((a_sub = clCreateSubBuffer(act.mem, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &err), err));
 
             const size_t n_blocks = (size_t)N * (K / 32);
             backend_ctx->prealloc_moe_qa.allocate(context, (size_t)N * K * sizeof(cl_char));
@@ -8536,12 +8584,17 @@ void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             backend_ctx->prealloc_moe_sa.allocate(context, n_blocks * sizeof(cl_half));
 
             cl_int tb = (cl_int)n_blocks;
-            cl_kernel qk = backend_ctx->mul_mat.kernel_quant_a_q8_1;
+            const bool clamped = act.lo != -INFINITY || act.hi != INFINITY;
+            cl_kernel qk = clamped ? backend_ctx->mul_mat.kernel_quant_a_q8_1_clamp : backend_ctx->mul_mat.kernel_quant_a_q8_1;
             CL_CHECK(clSetKernelArg(qk, 0, sizeof(cl_mem), &a_sub));
             CL_CHECK(clSetKernelArg(qk, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
             CL_CHECK(clSetKernelArg(qk, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
             CL_CHECK(clSetKernelArg(qk, 3, sizeof(cl_mem), &backend_ctx->prealloc_moe_sa.buffer));
             CL_CHECK(clSetKernelArg(qk, 4, sizeof(cl_int), &tb));
+            if (clamped) {
+                CL_CHECK(clSetKernelArg(qk, 5, sizeof(float), &act.lo));
+                CL_CHECK(clSetKernelArg(qk, 6, sizeof(float), &act.hi));
+            }
             size_t q_local[1]  = { 64 };
             size_t q_global[1] = { (size_t)(((n_blocks + 63) / 64) * 64) };
             backend_ctx->enqueue_ndrange_kernel(qk, 1, q_global, q_local, dst);

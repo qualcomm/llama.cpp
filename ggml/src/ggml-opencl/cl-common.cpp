@@ -630,6 +630,23 @@ static bool q4k_noshuffle_gemv_miscompiles(const ggml_backend_opencl_context *ba
     return strstr(backend_ctx->device_name.c_str(), "619") != nullptr;
 }
 
+ggml_cl_src_read ggml_cl_read_src(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t) {
+    const ggml_tensor * clamp = t->op == GGML_OP_CLAMP ? t : t->view_src;
+    for (ggml_cl_clamp_fold & f : backend_ctx->clamp_folds) {
+        if (clamp == nullptr || f.clamp != clamp) {
+            continue;
+        }
+        // the clamp and its source are contiguous and of the same shape, so a view of the
+        // clamp is the same view of the source
+        const ggml_tensor * s = clamp->src[0];
+        const ggml_tensor_extra_cl * es = (const ggml_tensor_extra_cl *) s->extra;
+        f.used = true;
+        return { es->data_device, es->offset + s->view_offs + (t == clamp ? 0 : t->view_offs), f.lo, f.hi };
+    }
+    const ggml_tensor_extra_cl * e = (const ggml_tensor_extra_cl *) t->extra;
+    return { e->data_device, e->offset + t->view_offs, -INFINITY, INFINITY };
+}
+
 bool use_adreno_kernels(const ggml_backend_opencl_context *backend_ctx, const ggml_tensor *tensor) {
     // See q4k_noshuffle_gemv_miscompiles: the 619 returns wrong values from the noshuffle
     // q4_K GEMV for every shape this predicate would admit. Decline q4_K there so the

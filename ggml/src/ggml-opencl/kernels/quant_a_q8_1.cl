@@ -39,6 +39,47 @@ __kernel void kernel_quant_a_q8_1(
     sa[blk] = (half)(d * (float)sum);
 }
 
+// kernel_quant_a_q8_1 of the activation clamped to [lo, hi] (a CLAMP folded into the GEMM that reads it)
+__kernel void kernel_quant_a_q8_1_clamp(
+        __global const float * src,
+        __global       char  * qa,
+        __global       half  * da,
+        __global       half  * sa,
+        int total_blocks,
+        float lo,
+        float hi
+) {
+    const int blk = get_global_id(0);
+    if (blk >= total_blocks) {
+        return;
+    }
+
+    const int base = blk * 32;
+
+    float v[32];
+    float amax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        const float x = src[base + i];
+        v[i] = x < lo ? lo : (x > hi ? hi : x);
+        amax = fmax(amax, fabs(v[i]));
+    }
+
+    const float d  = amax / 127.0f;
+    const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+
+    int sum = 0;
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        const int q = (int)rint(v[i] * id);
+        qa[base + i] = (char)q;
+        sum += q;
+    }
+
+    da[blk] = (half)d;
+    sa[blk] = (half)(d * (float)sum);
+}
+
 inline int4 quant_b_a7_q8(float4 v, int lid, __local float * red, float * d) {
     const float4 a = fabs(v);
     red[lid] = fmax(fmax(a.x, a.y), fmax(a.z, a.w));

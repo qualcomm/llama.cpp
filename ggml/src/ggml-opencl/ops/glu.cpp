@@ -106,15 +106,16 @@ void ggml_cl_glu(ggml_backend_t backend, const ggml_tensor * src0, const ggml_te
             GGML_ABORT("Unsupported glu op");
     }
 
-    ggml_tensor_extra_cl * extra0 = (ggml_tensor_extra_cl *)src0->extra;
     ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *)dst->extra;
 
-    ggml_tensor_extra_cl * extra1 = src1 ? (ggml_tensor_extra_cl *)src1->extra : nullptr;
+    // either operand may be a folded CLAMP (only kernel_geglu applies the bounds)
+    const ggml_cl_src_read r0 = ggml_cl_read_src(backend_ctx, src0);
+    const ggml_cl_src_read r1 = src1 ? ggml_cl_read_src(backend_ctx, src1) : r0;
 
-    cl_ulong offset0 = extra0->offset + src0->view_offs;
+    cl_ulong offset0 = r0.offset;
     cl_ulong offsetd = extrad->offset + dst->view_offs;
 
-    cl_ulong offset1 = extra1 ? extra1->offset + src1->view_offs : offset0;
+    cl_ulong offset1 = r1.offset;
 
     const int ne0       = dst->ne[0];
 
@@ -130,9 +131,9 @@ void ggml_cl_glu(ggml_backend_t backend, const ggml_tensor * src0, const ggml_te
     const int ne00_off = src1 ? 0 : (swp ? ne0 : 0);
     const int ne10_off = src1 ? 0 : (swp ? 0 : ne0);
 
-    CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0->data_device));
+    CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &r0.mem));
     CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &offset0));
-    CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),   src1 ? &extra1->data_device : &extra0->data_device));
+    CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),   &r1.mem));
     CL_CHECK(clSetKernelArg(kernel,  3, sizeof(cl_ulong), &offset1));
     CL_CHECK(clSetKernelArg(kernel,  4, sizeof(cl_mem),   &extrad->data_device));
     CL_CHECK(clSetKernelArg(kernel,  5, sizeof(cl_ulong), &offsetd));
@@ -148,6 +149,12 @@ void ggml_cl_glu(ggml_backend_t backend, const ggml_tensor * src0, const ggml_te
     }
     if (ggml_get_glu_op(dst) == GGML_GLU_OP_SWIGLU_OAI) {
         CL_CHECK(clSetKernelArg(kernel, 13, sizeof(float), &alpha));
+    }
+    if (kernel == backend_ctx->glu.kernel_geglu) {
+        CL_CHECK(clSetKernelArg(kernel, 12, sizeof(float), &r0.lo));
+        CL_CHECK(clSetKernelArg(kernel, 13, sizeof(float), &r0.hi));
+        CL_CHECK(clSetKernelArg(kernel, 14, sizeof(float), &r1.lo));
+        CL_CHECK(clSetKernelArg(kernel, 15, sizeof(float), &r1.hi));
     }
 
     const size_t nrows = ggml_nrows(src0);
