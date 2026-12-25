@@ -10,7 +10,8 @@ kernel void kernel_pad(
         int lp0, int rp0,
         int lp1, int rp1,
         int lp2, int rp2,
-        int lp3, int rp3
+        int lp3, int rp3,
+        int circular
 ) {
     src0 = (global float*)((global char*)src0 + offset0);
     dst  = (global float*)((global char*)dst  + offsetd);
@@ -24,7 +25,19 @@ kernel void kernel_pad(
         return;
     }
 
-    uint src0_idx = (i3 - lp3)*nb03 + (i2 - lp2)*nb02 + (i1 - lp1)*nb01 + (i0 - lp0)*nb00;
+    int j0 = i0 - lp0;
+    int j1 = i1 - lp1;
+    int j2 = i2 - lp2;
+    int j3 = i3 - lp3;
+    if (circular) {
+        // wrap around on a torus
+        j0 = (j0 % ne00 + ne00) % ne00;
+        j1 = (j1 % ne01 + ne01) % ne01;
+        j2 = (j2 % ne02 + ne02) % ne02;
+        j3 = (j3 % ne03 + ne03) % ne03;
+    }
+
+    uint src0_idx = j3*nb03 + j2*nb02 + j1*nb01 + j0*nb00;
     uint dst_idx  =         i3*nb3  +         i2*nb2  +         i1*nb1  +         i0*nb0;
 
     global float * src0_ptr = (global float *)((global char *)src0 + src0_idx);
@@ -35,7 +48,7 @@ kernel void kernel_pad(
                          (i2 >= lp2 && i2 < ne2 - rp2) &&
                          (i3 >= lp3 && i3 < ne3 - rp3);
 
-    *dst_ptr = in_src_bounds ? *src0_ptr : 0.0f;
+    *dst_ptr = in_src_bounds || circular ? *src0_ptr : 0.0f;
 }
 
 kernel void kernel_pad_reflect_1d(
