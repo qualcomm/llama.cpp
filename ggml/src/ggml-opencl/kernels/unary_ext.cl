@@ -100,6 +100,8 @@ kernel void kernel_##NAME##_f16_nc(                                       \
 }
 
 UNARY_EXT(log,          log(x),                                            log(x))
+UNARY_EXT(sin,          sin(x),                                            sin(x))
+UNARY_EXT(cos,          cos(x),                                            cos(x))
 UNARY_EXT(sgn,          sign(x),                                           sign(x))
 UNARY_EXT(step,         x > 0.0f ? 1.0f : 0.0f,                            select((float4)0.0f, (float4)1.0f, x > 0.0f))
 UNARY_EXT(elu,          x > 0.0f ? x : expm1_acc(x),                       select(expm1_acc4(x), x, x > 0.0f))
