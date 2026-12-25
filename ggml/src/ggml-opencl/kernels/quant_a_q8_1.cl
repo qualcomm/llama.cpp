@@ -103,6 +103,57 @@ inline int quant_b_a7_sum(int4 q, int lid, int n, __local int * rsum) {
     return sum;
 }
 
+inline float4 quant_a_geglu4(float4 x0, float4 x1, float lo0, float hi0, float lo1, float hi1, float lo, float hi) {
+    x0 = fmax(fmin(x0, hi0), lo0);
+    x1 = fmax(fmin(x1, hi1), lo1);
+    const float4 x = 0.5f*x0*(1.0f + tanh(0.79788456080286535587989211986876f*x0*(1.0f + 0.044715f*x0*x0)))*x1;
+    return fmax(fmin(x, hi), lo);
+}
+
+// kernel_quant_a_q8_1_clamp of gelu(g) * u: a split GEGLU folded into the GEMM that reads it.
+// g and u are clamped to their own bounds first (CLAMPs folded into the GEGLU).
+// 8 work-items of 4 values per block, 8 blocks per workgroup.
+__kernel void kernel_quant_a_q8_1_geglu(
+        __global const char  * src0,  // g
+        ulong                  offset0,
+        __global const char  * src1,  // u
+        ulong                  offset1,
+        __global       char  * qa,
+        __global       half  * da,
+        __global       half  * sa,
+        int total_blocks,
+        float lo0,
+        float hi0,
+        float lo1,
+        float hi1,
+        float lo,
+        float hi
+) {
+    __local float red[64];
+    __local int   rsum[64];
+    const int lid = get_local_id(0);
+    const int w   = lid & 7;
+    const int blk = get_group_id(0) * 8 + (lid >> 3);
+    const bool valid = blk < total_blocks;
+
+    float4 v = (float4)(0.0f);
+    if (valid) {
+        __global const float * g = (__global const float *)(src0 + offset0) + (size_t)blk * 32;
+        __global const float * u = (__global const float *)(src1 + offset1) + (size_t)blk * 32;
+        v = quant_a_geglu4(vload4(w, g), vload4(w, u), lo0, hi0, lo1, hi1, lo, hi);
+    }
+    float d;
+    const int4 q = quant_b_a7_q8(v, lid, red, &d);
+    const int sum = quant_b_a7_sum(q, lid, 8, rsum);
+    if (valid) {
+        vstore4(convert_char4(q), w, qa + (size_t)blk * 32);
+        if (w == 0) {
+            da[blk] = (half)d;
+            sa[blk] = (half)(d * (float)sum);
+        }
+    }
+}
+
 __kernel void kernel_quant_b_q8_1_dp4a_a7(
         __global const char * src,
         ulong                 offset,
