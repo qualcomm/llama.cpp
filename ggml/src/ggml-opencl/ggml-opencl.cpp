@@ -2374,8 +2374,10 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             const int dv = v->ne[0];
 
             const struct { int dk; int dv; } supported_dims[] = {
+                {  8,   8}, { 16,  16},
                 { 40,  40}, { 64,  64}, { 80,  80}, { 96,  96},
-                {112, 112}, {128, 128}, {192, 128},
+                { 64,  72}, { 72,  64}, { 72,  72}, { 96,  64},
+                {112, 112}, {128, 128}, {128,  96}, {192, 128},
                 {192, 192}, {256, 256},
                 {512, 512},
             };

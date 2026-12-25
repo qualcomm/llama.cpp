@@ -14,9 +14,14 @@ struct ggml_opencl_fa_dim {
 // Split variant fires when n_kv >= threshold (threshold=0 -> always split).
 // Default tuning covers Adreno 7xx/8xx mobile and X1-series laptop GPUs.
 static const ggml_opencl_fa_dim g_fa_dims_adreno_default[] = {
+    {  8,   8, 64, 32, 1, 0}, { 16,  16, 64, 32, 1, 0},
     { 40,  40, 64, 32, 1, 0}, { 64,  64, 64, 32, 2, 64},
+    { 64,  72, 64, 32, 2, 64}, { 72,  64, 64, 32, 2, 64},
+    { 72,  72, 64, 32, 2, 64},
     { 80,  80, 64, 32, 2, 64}, { 96,  96, 64, 32, 2, 64},
+    { 96,  64, 64, 32, 2, 64},
     {112, 112, 64, 32, 2, 64}, {128, 128, 64, 32, 2, 64},
+    {128,  96, 64, 32, 2, 64},
     {192, 128, 16, 16, 1, 0},
     {192, 192, 16, 16, 1, 0},
     {256, 256, 16, 16, 16, 0},
