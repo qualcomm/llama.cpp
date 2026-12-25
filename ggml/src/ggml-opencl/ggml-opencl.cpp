@@ -7214,7 +7214,7 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             return op->src[0]->type == GGML_TYPE_F32 && op->ne[0] % 4 == 0 && ggml_is_contiguous_rows(op->src[0]) &&
                    ggml_is_contiguous(op);
         case GGML_OP_L2_NORM:
-            return ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous(op);
+            return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op);
         case GGML_OP_REPEAT:
             switch (op->type) {
                 case GGML_TYPE_F32:

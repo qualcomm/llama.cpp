@@ -24,6 +24,7 @@ kernel void kernel_l2_norm_f32(
         int ne01,
         int ne02,
         int ne03,
+        ulong nb00,
         ulong nb01,
         ulong nb02,
         ulong nb03,
@@ -37,14 +38,15 @@ kernel void kernel_l2_norm_f32(
     int i02 = get_group_id(1);
     int i01 = get_group_id(0);
 
-    global float * x = (global float *) ((global char *) src0 + i03*nb03 + i02*nb02 + i01*nb01);
+    global char * x = (global char *) src0 + i03*nb03 + i02*nb02 + i01*nb01;
     global float * y = (global float *) (dst + i03*ne02*ne01*ne00 + i02*ne01*ne00 + i01*ne00);
 
     float sumf = 0;
 
     // parallel sum
     for (int i00 = get_local_id(0); i00 < ne00; i00 += get_local_size(0)) {
-        sumf += x[i00] * x[i00];
+        const float v = *(global float *) (x + i00*nb00);
+        sumf += v * v;
     }
     sumf = sub_group_reduce_add(sumf);
 
@@ -66,6 +68,6 @@ kernel void kernel_l2_norm_f32(
     const float scale = 1.0f/max(sqrt(sum[0]), eps);
 
     for (int i00 = get_local_id(0); i00 < ne00; i00 += get_local_size(0)) {
-        y[i00] = x[i00] * scale;
+        y[i00] = *(global float *) (x + i00*nb00) * scale;
     }
 }
