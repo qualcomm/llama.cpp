@@ -395,6 +395,30 @@ struct ggml_opencl_unary_ext_kernels {
     cl_kernel kernel_log_f16;
     cl_kernel kernel_log_f16_4;
     cl_kernel kernel_log_f16_nc;
+    cl_kernel kernel_gelu_f32;
+    cl_kernel kernel_gelu_f32_4;
+    cl_kernel kernel_gelu_f32_nc;
+    cl_kernel kernel_gelu_f16;
+    cl_kernel kernel_gelu_f16_4;
+    cl_kernel kernel_gelu_f16_nc;
+    cl_kernel kernel_gelu_erf_f32;
+    cl_kernel kernel_gelu_erf_f32_4;
+    cl_kernel kernel_gelu_erf_f32_nc;
+    cl_kernel kernel_gelu_erf_f16;
+    cl_kernel kernel_gelu_erf_f16_4;
+    cl_kernel kernel_gelu_erf_f16_nc;
+    cl_kernel kernel_gelu_quick_f32;
+    cl_kernel kernel_gelu_quick_f32_4;
+    cl_kernel kernel_gelu_quick_f32_nc;
+    cl_kernel kernel_gelu_quick_f16;
+    cl_kernel kernel_gelu_quick_f16_4;
+    cl_kernel kernel_gelu_quick_f16_nc;
+    cl_kernel kernel_relu_f32;
+    cl_kernel kernel_relu_f32_4;
+    cl_kernel kernel_relu_f32_nc;
+    cl_kernel kernel_relu_f16;
+    cl_kernel kernel_relu_f16_4;
+    cl_kernel kernel_relu_f16_nc;
 };
 
 struct ggml_opencl_softplus_kernels {
@@ -1061,6 +1085,10 @@ void ggml_cl_ceil(ggml_backend_t backend, const ggml_tensor * src0, const ggml_t
 void ggml_cl_round(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_trunc(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_log(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+void ggml_cl_gelu_ext(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+void ggml_cl_gelu_erf_ext(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+void ggml_cl_gelu_quick_ext(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+void ggml_cl_relu_ext(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_softplus(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_repeat(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_concat(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);

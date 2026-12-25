@@ -1910,7 +1910,8 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                 case GGML_UNARY_OP_RELU:
                 case GGML_UNARY_OP_GELU_ERF:
                 case GGML_UNARY_OP_GELU_QUICK:
-                    return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32;
+                    return op->src[0]->type == op->type &&
+                           (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16);
                 case GGML_UNARY_OP_SIGMOID:
                     return op->src[0]->type == op->type &&
                            (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_BF16);
@@ -3160,19 +3161,20 @@ static bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor *
                     if (!any_on_device) {
                         return false;
                     }
-                    func = ggml_cl_gelu;
+                    // f16 and non-contiguous inputs take the unary_ext kernels
+                    func = tensor->type == GGML_TYPE_F32 && ggml_is_contiguous(tensor->src[0]) ? ggml_cl_gelu : ggml_cl_gelu_ext;
                     break;
                 case GGML_UNARY_OP_GELU_ERF:
                     if (!any_on_device) {
                         return false;
                     }
-                    func = ggml_cl_gelu_erf;
+                    func = tensor->type == GGML_TYPE_F32 && ggml_is_contiguous(tensor->src[0]) ? ggml_cl_gelu_erf : ggml_cl_gelu_erf_ext;
                     break;
                 case GGML_UNARY_OP_GELU_QUICK:
                     if (!any_on_device) {
                         return false;
                     }
-                    func = ggml_cl_gelu_quick;
+                    func = tensor->type == GGML_TYPE_F32 && ggml_is_contiguous(tensor->src[0]) ? ggml_cl_gelu_quick : ggml_cl_gelu_quick_ext;
                     break;
                 case GGML_UNARY_OP_SILU:
                     if (!any_on_device) {
@@ -3184,7 +3186,7 @@ static bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor *
                     if (!any_on_device) {
                         return false;
                     }
-                    func = ggml_cl_relu;
+                    func = tensor->type == GGML_TYPE_F32 && ggml_is_contiguous(tensor->src[0]) ? ggml_cl_relu : ggml_cl_relu_ext;
                     break;
                 case GGML_UNARY_OP_SIGMOID:
                     if (!any_on_device) {

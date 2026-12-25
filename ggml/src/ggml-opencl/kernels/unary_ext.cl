@@ -109,3 +109,12 @@ UNARY_EXT(floor,        floor(x),                                          floor
 UNARY_EXT(ceil,         ceil(x),                                           ceil(x))
 UNARY_EXT(round,        round(x),                                          round(x))
 UNARY_EXT(trunc,        trunc(x),                                          trunc(x))
+
+// f16 and non-contiguous forms of the ops in gelu.cl and relu.cl
+#define GELU_TANH(x)  (0.5f*(x)*(1.0f + tanh(0.79788456080286535587989211986876f*(x)*(1.0f + 0.044715f*(x)*(x)))))
+#define GELU_ERF(x)   (0.5f*(x)*(1.0f + erf((x)*0.70710678118654752440084436210484f)))
+#define GELU_QUICK(x) ((x)*(1.0f/(1.0f + exp(-1.702f*(x)))))
+UNARY_EXT(gelu,         GELU_TANH(x),                                      GELU_TANH(x))
+UNARY_EXT(gelu_erf,     GELU_ERF(x),                                       GELU_ERF(x))
+UNARY_EXT(gelu_quick,   GELU_QUICK(x),                                     GELU_QUICK(x))
+UNARY_EXT(relu,         fmax(0.0f, x),                                     fmax((float4)0.0f, x))

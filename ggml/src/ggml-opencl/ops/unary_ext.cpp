@@ -32,6 +32,10 @@ void ggml_cl_load_kernels_unary_ext(ggml_backend_opencl_context * backend_ctx) {
         CL_UNARY_EXT_K(round)
         CL_UNARY_EXT_K(trunc)
         CL_UNARY_EXT_K(log)
+        CL_UNARY_EXT_K(gelu)
+        CL_UNARY_EXT_K(gelu_erf)
+        CL_UNARY_EXT_K(gelu_quick)
+        CL_UNARY_EXT_K(relu)
 #undef CL_UNARY_EXT_K
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
@@ -129,5 +133,9 @@ GGML_CL_UNARY_EXT_WRAP(ggml_cl_ceil,        ceil)
 GGML_CL_UNARY_EXT_WRAP(ggml_cl_round,       round)
 GGML_CL_UNARY_EXT_WRAP(ggml_cl_trunc,       trunc)
 GGML_CL_UNARY_EXT_WRAP(ggml_cl_log,         log)
+GGML_CL_UNARY_EXT_WRAP(ggml_cl_gelu_ext,       gelu)
+GGML_CL_UNARY_EXT_WRAP(ggml_cl_gelu_erf_ext,   gelu_erf)
+GGML_CL_UNARY_EXT_WRAP(ggml_cl_gelu_quick_ext, gelu_quick)
+GGML_CL_UNARY_EXT_WRAP(ggml_cl_relu_ext,       relu)
 
 #undef GGML_CL_UNARY_EXT_WRAP
