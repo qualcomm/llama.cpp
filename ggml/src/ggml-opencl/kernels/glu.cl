@@ -20,7 +20,11 @@ kernel void kernel_geglu(
     int ne0,
     ulong nb1,
     int ne00_off,
-    int ne10_off
+    int ne10_off,
+    float lo0,  // CLAMPs folded into the reads of src0 / src1; -inf/+inf changes nothing
+    float hi0,
+    float lo1,
+    float hi1
 ) {
     src0 = (global char*)((global char*)src0 + offset0);
     src1 = (global char*)((global char*)src1 + offset1);
@@ -31,8 +35,10 @@ kernel void kernel_geglu(
     global float * dst_row  = (global float *) ((global char *) dst  + get_group_id(0)*nb1);
 
     for (int i0 = get_local_id(0); i0 < ne0; i0 += get_local_size(0)) {
-        const float x0 = src0_row[i0];
-        const float x1 = src1_row[i0];
+        float x0 = src0_row[i0];
+        float x1 = src1_row[i0];
+        x0 = x0 < lo0 ? lo0 : (x0 > hi0 ? hi0 : x0);
+        x1 = x1 < lo1 ? lo1 : (x1 > hi1 ? hi1 : x1);
 
         const float gelu = 0.5f*x0*(1.0f + tanh(SQRT_2_OVER_PI*x0*(1.0f + GELU_COEF_A*x0*x0)));
 

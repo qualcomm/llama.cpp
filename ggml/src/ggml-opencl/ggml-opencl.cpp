@@ -1051,6 +1051,9 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     if (const char * env = getenv("GGML_OPENCL_FUSE_RMS_ADD")) {
         backend_ctx->fuse_rms_add = atoi(env) != 0;
     }
+    if (const char * env = getenv("GGML_OPENCL_FUSE_CLAMP")) {
+        backend_ctx->fuse_clamp = atoi(env) != 0;
+    }
     if (const char * env = getenv("GGML_OPENCL_FUSE_GDN_CACHE")) {
         backend_ctx->fuse_gdn_cache = atoi(env) != 0;
     }
@@ -1146,6 +1149,106 @@ static bool ggml_cl_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b
     const cl_ulong a0 = ea->offset + a->view_offs;
     const cl_ulong b0 = eb->offset + b->view_offs;
     return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+}
+
+static bool ggml_cl_tensors_alias(const ggml_tensor * a, const ggml_tensor * b) {
+    const ggml_tensor_extra_cl * ea = (const ggml_tensor_extra_cl *) a->extra;
+    const ggml_tensor_extra_cl * eb = (const ggml_tensor_extra_cl *) b->extra;
+    return ea && eb && ea->data_device == eb->data_device && ea->offset + a->view_offs == eb->offset + b->view_offs &&
+           ggml_nbytes(a) == ggml_nbytes(b) && ggml_is_contiguous(a) && ggml_is_contiguous(b);
+}
+
+static int ggml_opencl_next_reader(const struct ggml_cgraph * cgraph, int i, const ggml_tensor * t) {
+    for (int j = i + 1; j < cgraph->n_nodes; ++j) {
+        for (int k = 0; k < GGML_MAX_SRC; ++k) {
+            if (cgraph->nodes[j]->src[k] == t) {
+                return j;
+            }
+        }
+    }
+    return -1;
+}
+
+// Gemma 4's clippable linears put a CLAMP before and after every vision and audio GEMM. A CLAMP
+// whose only reader can apply the bounds while it loads (the activation quantizer of the q8_0 int8
+// GEMMs, RMS_NORM and its fused forms, GEGLU) is folded into that reader: the reader loads the
+// clamp's source through ggml_cl_read_src and the CLAMP node is skipped.
+static void ggml_opencl_mark_clamp_folds(ggml_backend_opencl_context * backend_ctx, const struct ggml_cgraph * cgraph,
+                                         std::vector<char> & skip_node) {
+    backend_ctx->clamp_folds.clear();
+    // backwards: a later CLAMP that is folded writes nothing, which matters to the checks of an earlier one
+    for (int i = cgraph->n_nodes - 1; i >= 0; --i) {
+        const ggml_tensor * clamp = cgraph->nodes[i];
+        if (clamp->op != GGML_OP_CLAMP || skip_node[i]) {
+            continue;
+        }
+        const ggml_tensor * src = clamp->src[0];
+        if (clamp->type != GGML_TYPE_F32 || src->type != GGML_TYPE_F32 || !ggml_is_contiguous(clamp) ||
+            !ggml_is_contiguous(src) || !ggml_are_same_shape(clamp, src) ||
+            (clamp->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || !ggml_node_has_n_uses(cgraph, i, 1)) {
+            continue;
+        }
+        // the reader, directly or through one reshape / view of the whole clamp
+        const ggml_tensor * read = clamp;
+        int r = ggml_opencl_next_reader(cgraph, i, clamp);
+        if (r >= 0 && (cgraph->nodes[r]->op == GGML_OP_RESHAPE || cgraph->nodes[r]->op == GGML_OP_VIEW)) {
+            const ggml_tensor * view = cgraph->nodes[r];
+            if (view->view_src != clamp || view->view_offs != 0 || !ggml_is_contiguous(view) ||
+                (view->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, r) != 1) {
+                continue;
+            }
+            read = view;
+            r = ggml_opencl_next_reader(cgraph, r, view);
+        }
+        if (r < 0) {
+            continue;
+        }
+        const ggml_tensor * reader = cgraph->nodes[r];
+        if ((reader->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+        bool ok = false;
+        bool reads_all_first = false; // the source is fully read before the reader writes anything
+        switch (reader->op) {
+            case GGML_OP_MUL_MAT:
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+                ok = reader->src[1] == read && reader->src[0] != read &&
+                     ggml_cl_mul_mat_q8_0_quantizes_src1(backend_ctx, reader);
+#endif
+                reads_all_first = true;
+                break;
+            case GGML_OP_RMS_NORM:
+                ok = reader->src[0] == read && reader->type == GGML_TYPE_F32;
+                break;
+            case GGML_OP_GLU:
+                ok = ggml_get_glu_op(reader) == GGML_GLU_OP_GEGLU && reader->type == GGML_TYPE_F32 &&
+                     reader->src[1] != nullptr && ((reader->src[0] == read) != (reader->src[1] == read));
+                break;
+            default:
+                break;
+        }
+        if (!ok) {
+            continue;
+        }
+        // The source now has to live until the reader: nothing before it may write over it. The
+        // reader, or the two nodes it can be fused with, may write exactly over it (row-wise in place).
+        bool safe = true;
+        const int last = std::min(r + 2, cgraph->n_nodes - 1);
+        for (int k = i + 1; k <= last && safe; ++k) {
+            const ggml_tensor * n = cgraph->nodes[k];
+            if (skip_node[k] || ggml_is_empty(n) || n->op == GGML_OP_NONE || n->op == GGML_OP_RESHAPE ||
+                n->op == GGML_OP_VIEW || n->op == GGML_OP_PERMUTE || n->op == GGML_OP_TRANSPOSE ||
+                !ggml_cl_tensors_overlap(n, src)) {
+                continue;
+            }
+            safe = k >= r && (reads_all_first || ggml_cl_tensors_alias(n, src));
+        }
+        if (!safe) {
+            continue;
+        }
+        backend_ctx->clamp_folds.push_back({ clamp, ggml_get_op_params_f32(clamp, 0), ggml_get_op_params_f32(clamp, 1), false });
+        skip_node[i] = 1;
+    }
 }
 
 // Detect the MoE combine epilogue: router-weight MUL ([n_embd,k,nt] * [1,k,nt]) followed
@@ -1611,6 +1714,10 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
     if (!backend_ctx->disable_fusion && backend_ctx->fuse_gdn_state) {
         ggml_opencl_mark_gdn_state_fusions(backend_ctx, cgraph, skip_node);
     }
+    backend_ctx->clamp_folds.clear();
+    if (!backend_ctx->disable_fusion && backend_ctx->fuse_clamp) {
+        ggml_opencl_mark_clamp_folds(backend_ctx, cgraph, skip_node);
+    }
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
@@ -1758,6 +1865,14 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
         }
         GGML_ASSERT(ok);
     }
+
+    // a folded CLAMP whose reader took another path would have left that reader with unclamped input
+    for (const ggml_cl_clamp_fold & f : backend_ctx->clamp_folds) {
+        if (!f.used) {
+            GGML_ABORT("%s: CLAMP %s was folded into a reader that did not apply it", __func__, f.clamp->name);
+        }
+    }
+    backend_ctx->clamp_folds.clear();
 
     return GGML_STATUS_SUCCESS;
 }

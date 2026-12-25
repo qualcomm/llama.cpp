@@ -18,6 +18,14 @@
 #define REQD_SUBGROUP_SIZE_128 __attribute__((qcom_reqd_sub_group_size("full")))
 #endif
 
+// The input clamped the way kernel_clamp does it (a CLAMP folded into the norm); -inf/+inf changes nothing.
+inline float4 rms_clamp4(float4 x, float lo, float hi) {
+    return select(select(x, (float4)hi, isgreater(x, (float4)hi)), (float4)lo, isless(x, (float4)lo));
+}
+inline float rms_clamp1(float x, float lo, float hi) {
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+
 #if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 1
 //------------------------------------------------------------------------------
 // rms_norm
@@ -41,7 +49,9 @@ kernel void kernel_rms_norm(
         ulong nb02,
         ulong nb03,
         float eps,
-        local float * sum // Note, the size depends on number of subgroups
+        local float * sum, // Note, the size depends on number of subgroups
+        float clamp_lo,
+        float clamp_hi
 ) {
     src0 = (global void*)((global char*)src0 + offset0);
     dst = (global float*)((global char*)dst + offsetd);
@@ -57,7 +67,8 @@ kernel void kernel_rms_norm(
 
     // parallel sum
     for (int i00 = get_local_id(0); i00 < ne00/4; i00 += get_local_size(0)) {
-        sumf += x[i00] * x[i00];
+        const float4 v = rms_clamp4(x[i00], clamp_lo, clamp_hi);
+        sumf += v * v;
     }
     all_sum = sumf.s0 + sumf.s1 + sumf.s2 + sumf.s3;
     all_sum = sub_group_reduce_add(all_sum);
@@ -74,7 +85,8 @@ kernel void kernel_rms_norm(
     }
     if (get_local_id(0) == 0) {
         for (int i = 4 * (ne00 / 4); i < ne00; i++) {
-            sum[0] += x_scalar[i] * x_scalar[i];
+            const float v = rms_clamp1(x_scalar[i], clamp_lo, clamp_hi);
+            sum[0] += v * v;
         }
         sum[0] /= ne00;
     }
@@ -87,11 +99,11 @@ kernel void kernel_rms_norm(
     global float4 * y = (global float4 *) (dst + i03*ne02*ne01*ne00 + i02*ne01*ne00 + i01*ne00);
     global float * y_scalar = (global float *) y;
     for (int i00 = get_local_id(0); i00 < ne00/4; i00 += get_local_size(0)) {
-        y[i00] = x[i00] * scale;
+        y[i00] = rms_clamp4(x[i00], clamp_lo, clamp_hi) * scale;
     }
     if (get_local_id(0) == 0) {
         for (int i00 = 4 * (ne00 / 4); i00 < ne00; i00++) {
-            y_scalar[i00] = x_scalar[i00] * scale;
+            y_scalar[i00] = rms_clamp1(x_scalar[i00], clamp_lo, clamp_hi) * scale;
         }
     }
 }
@@ -131,7 +143,9 @@ kernel void kernel_rms_norm_mul(
         ulong nb2,
         ulong nb3,
         float eps,
-        local float * sum
+        local float * sum,
+        float clamp_lo,
+        float clamp_hi
 ) {
     src0 = src0 + offset0;
     src1 = src1 + offset1;
@@ -157,7 +171,8 @@ kernel void kernel_rms_norm_mul(
 
     // parallel sum
     for (int i00 = get_local_id(0); i00 < ne00/4; i00 += get_local_size(0)) {
-        sumf += dot(x[i00], x[i00]);
+        const float4 v = rms_clamp4(x[i00], clamp_lo, clamp_hi);
+        sumf += dot(v, v);
     }
     sumf = sub_group_reduce_add(sumf);
 
@@ -188,7 +203,7 @@ kernel void kernel_rms_norm_mul(
 
     global float4 * y = (global float4 *) (dst + i03*nb3 + i02*nb2 + i01*nb1);
     for (int i00 = get_local_id(0); i00 < ne00/4; i00 += get_local_size(0)) {
-        y[i00] = (x[i00] * scale) * f[i00%(ne10/4)];
+        y[i00] = (rms_clamp4(x[i00], clamp_lo, clamp_hi) * scale) * f[i00%(ne10/4)];
     }
 }
 #endif
@@ -235,7 +250,9 @@ kernel void kernel_rms_norm_mul_add(
         ulong nb2,
         ulong nb3,
         float eps,
-        local float * sum
+        local float * sum,
+        float clamp_lo,
+        float clamp_hi
 ) {
     src0 = src0 + offset0;
     src1 = src1 + offset1;
@@ -257,7 +274,8 @@ kernel void kernel_rms_norm_mul_add(
     float sumf = 0;
 
     for (int i00 = get_local_id(0); i00 < ne00/4; i00 += get_local_size(0)) {
-        sumf += dot(x[i00], x[i00]);
+        const float4 v = rms_clamp4(x[i00], clamp_lo, clamp_hi);
+        sumf += dot(v, v);
     }
     sumf = sub_group_reduce_add(sumf);
 
@@ -277,7 +295,7 @@ kernel void kernel_rms_norm_mul_add(
 
     global float4 * y = (global float4 *) (dst + i03*nb3 + i02*nb2 + i01*nb1);
     for (int i00 = get_local_id(0); i00 < ne00/4; i00 += get_local_size(0)) {
-        y[i00] = (x[i00] * scale) * f[i00%(ne10/4)] + g[i00%(ne20/4)];
+        y[i00] = (rms_clamp4(x[i00], clamp_lo, clamp_hi) * scale) * f[i00%(ne10/4)] + g[i00%(ne20/4)];
     }
 }
 #endif

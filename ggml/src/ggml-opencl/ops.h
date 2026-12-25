@@ -810,6 +810,7 @@ struct ggml_opencl_mul_mat_kernels {
     cl_kernel kernel_gemm_noshuffle_q6_k_q8_1_dp4a;
     cl_kernel kernel_gemm_noshuffle_q6_k_q8_1_dp4a_act_vload4;
     cl_kernel kernel_quant_a_q8_1;
+    cl_kernel kernel_quant_a_q8_1_clamp = nullptr;
     cl_kernel kernel_quant_b_q8_1_dp4a_a7 = nullptr;
     ggml_cl_a7_dp4a_gemm a7_dp4a_q4_0;
     ggml_cl_a7_dp4a_gemm a7_dp4a_q4_K;
@@ -1130,6 +1131,9 @@ void ggml_cl_mul_mat_q5_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
 void ggml_cl_mul_mat_q5_1_f32_adreno(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_mul_mat_iq4_nl_f32_adreno(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+// whether ggml_cl_mul_mat runs this MUL_MAT as a q8_0 int8 GEMM whose activation goes through
+// kernel_quant_a_q8_1, which can then apply a CLAMP folded into src1
+bool ggml_cl_mul_mat_q8_0_quantizes_src1(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * dst);
 void ggml_cl_mul_mat_q4_K_f32_adreno(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_mul_mat_q5_K_f32_adreno(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);

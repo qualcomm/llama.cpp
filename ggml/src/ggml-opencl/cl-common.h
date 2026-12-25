@@ -210,7 +210,26 @@ struct ggml_cl_image2d {
     }
 };
 
+// A CLAMP whose only reader applies the bounds itself (Gemma 4's clippable linears): the reader loads
+// the clamp's source and the CLAMP node is skipped. Marked per graph by ggml_opencl_mark_clamp_folds.
+struct ggml_cl_clamp_fold {
+    const ggml_tensor * clamp;
+    float lo;
+    float hi;
+    bool  used;
+};
+
+// Where an op reads t from: t itself, or the source of the folded CLAMP that t is (or is a view of),
+// with that clamp's bounds; -inf/+inf otherwise.
+struct ggml_cl_src_read {
+    cl_mem   mem;
+    cl_ulong offset;
+    float    lo;
+    float    hi;
+};
+
 struct ggml_backend_opencl_context;
+ggml_cl_src_read ggml_cl_read_src(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t);
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 void ggml_cl_adreno_xmem_attn_release_scratch(ggml_backend_opencl_context * backend_ctx);
 #endif
@@ -510,6 +529,8 @@ struct ggml_backend_opencl_context {
     bool fuse_rms_add = true;                    // opt-out GGML_OPENCL_FUSE_RMS_ADD=0 (fused rms_norm*w + residual)
     bool fuse_gdn_cache = true;                  // opt-out GGML_OPENCL_FUSE_GDN_CACHE=0 (gated_delta_net writes its snapshots into the cache)
     bool fuse_gdn_state = true;                  // opt-out GGML_OPENCL_FUSE_GDN_STATE=0 (gated_delta_net reads its input state from the cache)
+    bool fuse_clamp = true;                      // opt-out GGML_OPENCL_FUSE_CLAMP=0 (a CLAMP applied by the op that reads it)
+    std::vector<ggml_cl_clamp_fold> clamp_folds; // this graph's folded CLAMPs
     bool f16_mrow = true;                        // opt-out GGML_OPENCL_F16_MROW=0 (multi-row-per-WG f16 decode GEMV for attn proj + lm_head)
     int  f16_mrow_rpt = 1;                       // GGML_OPENCL_F16_MROW_RPT={1,2,4,8,16} rows-per-subgroup register blocking
 

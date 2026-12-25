@@ -40,17 +40,16 @@ void ggml_opencl_op_rms_norm_mul_add_fused(ggml_backend_t backend, ggml_tensor *
     GGML_ASSERT(src2 && src2->extra);
     GGML_ASSERT(dst  && dst->extra);
 
-    ggml_tensor_extra_cl * extra0 = (ggml_tensor_extra_cl *)src0->extra;
     ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *)src1->extra;
     ggml_tensor_extra_cl * extra2 = (ggml_tensor_extra_cl *)src2->extra;
     ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *)dst->extra;
 
-    cl_ulong offset0 = extra0->offset + src0->view_offs;
     cl_ulong offset1 = extra1->offset + src1->view_offs;
     cl_ulong offset2 = extra2->offset + src2->view_offs;
     cl_ulong offsetd = extrad->offset + dst->view_offs;
 
     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
+    const ggml_cl_src_read x = ggml_cl_read_src(backend_ctx, src0);
 
     float eps;
     memcpy(&eps, rms_norm_tensor->op_params, sizeof(float));
@@ -81,8 +80,8 @@ void ggml_opencl_op_rms_norm_mul_add_fused(ggml_backend_t backend, ggml_tensor *
     size_t global_work_size[] = {(size_t)ne01*nth, (size_t)ne02, (size_t)ne03};
     size_t local_work_size[]  = {(size_t)nth, 1, 1};
 
-    CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0->data_device));
-    CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &offset0));
+    CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &x.mem));
+    CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &x.offset));
     CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),   &extra1->data_device));
     CL_CHECK(clSetKernelArg(kernel,  3, sizeof(cl_ulong), &offset1));
     CL_CHECK(clSetKernelArg(kernel,  4, sizeof(cl_mem),   &extra2->data_device));
@@ -115,6 +114,8 @@ void ggml_opencl_op_rms_norm_mul_add_fused(ggml_backend_t backend, ggml_tensor *
     CL_CHECK(clSetKernelArg(kernel, 31, sizeof(cl_ulong), &nb3));
     CL_CHECK(clSetKernelArg(kernel, 32, sizeof(float),    &eps));
     CL_CHECK(clSetKernelArg(kernel, 33, sizeof(float)*sgs, NULL));
+    CL_CHECK(clSetKernelArg(kernel, 34, sizeof(float),    &x.lo));
+    CL_CHECK(clSetKernelArg(kernel, 35, sizeof(float),    &x.hi));
 
     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
 }
@@ -132,10 +133,9 @@ void ggml_cl_rms_norm(ggml_backend_t backend, const ggml_tensor * src0, const gg
     //ggml_backend_opencl_device_context * dev_ctx =
     //    (ggml_backend_opencl_device_context *)backend->device->context;
 
-    ggml_tensor_extra_cl * extra0 = (ggml_tensor_extra_cl *)src0->extra;
     ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *)dst->extra;
 
-    cl_ulong offset0 = extra0->offset + src0->view_offs;
+    const ggml_cl_src_read x = ggml_cl_read_src(backend_ctx, src0);
     cl_ulong offsetd = extrad->offset + dst->view_offs;
 
     float eps;
@@ -176,8 +176,8 @@ void ggml_cl_rms_norm(ggml_backend_t backend, const ggml_tensor * src0, const gg
         GGML_ASSERT(false && "Unsupported GPU");
     }
 
-    CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),    &extra0->data_device));
-    CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong),  &offset0));
+    CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),    &x.mem));
+    CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong),  &x.offset));
     CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),    &extrad->data_device));
     CL_CHECK(clSetKernelArg(kernel,  3, sizeof(cl_ulong),  &offsetd));
     CL_CHECK(clSetKernelArg(kernel,  4, sizeof(int),       &ne00));
@@ -190,6 +190,8 @@ void ggml_cl_rms_norm(ggml_backend_t backend, const ggml_tensor * src0, const gg
     CL_CHECK(clSetKernelArg(kernel, 11, sizeof(float),     &eps));
     // This is local memory - the size depends on subgroup size.
     CL_CHECK(clSetKernelArg(kernel, 12, sizeof(float)*nth/sgs,  NULL));
+    CL_CHECK(clSetKernelArg(kernel, 13, sizeof(float),     &x.lo));
+    CL_CHECK(clSetKernelArg(kernel, 14, sizeof(float),     &x.hi));
 
     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
 }
@@ -312,15 +314,14 @@ void ggml_opencl_op_rms_norm_fused(ggml_backend_t backend, ggml_tensor * rms_nor
     GGML_ASSERT(dst);
     GGML_ASSERT(dst->extra);
 
-    ggml_tensor_extra_cl * extra0 = (ggml_tensor_extra_cl *)src0->extra;
     ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *)src1->extra;
     ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *)dst->extra;
 
-    cl_ulong offset0 = extra0->offset + src0->view_offs;
     cl_ulong offset1 = extra1->offset + src1->view_offs;
     cl_ulong offsetd = extrad->offset + dst->view_offs;
 
     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
+    const ggml_cl_src_read x = ggml_cl_read_src(backend_ctx, src0);
 
     float eps;
     memcpy(&eps, rms_norm_tensor->op_params, sizeof(float));
@@ -371,8 +372,8 @@ void ggml_opencl_op_rms_norm_fused(ggml_backend_t backend, ggml_tensor * rms_nor
     size_t global_work_size[] = {(size_t)ne01*nth, (size_t)ne02, (size_t)ne03};
     size_t local_work_size[] = {(size_t)nth, 1, 1};
 
-    CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),        &extra0->data_device));
-    CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong),      &offset0));
+    CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),        &x.mem));
+    CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong),      &x.offset));
     CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),        &extra1->data_device));
     CL_CHECK(clSetKernelArg(kernel,  3, sizeof(cl_ulong),      &offset1));
     CL_CHECK(clSetKernelArg(kernel,  4, sizeof(cl_mem),        &extrad->data_device));
@@ -396,6 +397,8 @@ void ggml_opencl_op_rms_norm_fused(ggml_backend_t backend, ggml_tensor * rms_nor
     CL_CHECK(clSetKernelArg(kernel, 22, sizeof(cl_ulong),      &nb3));
     CL_CHECK(clSetKernelArg(kernel, 23, sizeof(float),         &eps));
     CL_CHECK(clSetKernelArg(kernel, 24, sizeof(float)*sgs,     NULL));
+    CL_CHECK(clSetKernelArg(kernel, 25, sizeof(float),         &x.lo));
+    CL_CHECK(clSetKernelArg(kernel, 26, sizeof(float),         &x.hi));
 
     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
 }
