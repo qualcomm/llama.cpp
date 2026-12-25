@@ -23,12 +23,16 @@ void ggml_cl_load_kernels_upscale(ggml_backend_opencl_context * backend_ctx) {
                 GGML_LOG_WARN("ggml_opencl: kernel_upscale_bilinear not found in upscale.cl. Bilinear upscale will not be available. Error: %d\n", err_bilinear);
                 backend_ctx->upscale.kernel_upscale_bilinear = nullptr;
             }
+            CL_CHECK((backend_ctx->upscale.kernel_upscale_bicubic = clCreateKernel(prog, "kernel_upscale_bicubic", &err), err));
+            CL_CHECK((backend_ctx->upscale.kernel_upscale_bilinear_aa = clCreateKernel(prog, "kernel_upscale_bilinear_aa", &err), err));
             CL_CHECK(clReleaseProgram(prog));
             GGML_LOG_CONT(".");
         } else {
             GGML_LOG_WARN("ggml_opencl: upscale kernel source not found or empty. Upscale operations will not be available.\n");
             backend_ctx->upscale.kernel_upscale = nullptr;
             backend_ctx->upscale.kernel_upscale_bilinear = nullptr;
+            backend_ctx->upscale.kernel_upscale_bicubic = nullptr;
+            backend_ctx->upscale.kernel_upscale_bilinear_aa = nullptr;
         }
     }
 }
@@ -54,9 +58,16 @@ void ggml_cl_upscale(ggml_backend_t backend, const ggml_tensor * src0, ggml_tens
             return;
         }
     } else if (mode == GGML_SCALE_MODE_BILINEAR) {
-        kernel = backend_ctx->upscale.kernel_upscale_bilinear;
+        kernel = (mode_flags & GGML_SCALE_FLAG_ANTIALIAS) ? backend_ctx->upscale.kernel_upscale_bilinear_aa
+                                                           : backend_ctx->upscale.kernel_upscale_bilinear;
         if (kernel == nullptr) {
             GGML_LOG_WARN("%s: bilinear upscale kernel not available, skipping OpenCL execution.\n", __func__);
+            return;
+        }
+    } else if (mode == GGML_SCALE_MODE_BICUBIC) {
+        kernel = backend_ctx->upscale.kernel_upscale_bicubic;
+        if (kernel == nullptr) {
+            GGML_LOG_WARN("%s: bicubic upscale kernel not available, skipping OpenCL execution.\n", __func__);
             return;
         }
     } else {
@@ -110,7 +121,8 @@ void ggml_cl_upscale(ggml_backend_t backend, const ggml_tensor * src0, ggml_tens
         CL_CHECK(clSetKernelArg(kernel, 13, sizeof(float),    &sf1));
         CL_CHECK(clSetKernelArg(kernel, 14, sizeof(float),    &sf2));
         CL_CHECK(clSetKernelArg(kernel, 15, sizeof(float),    &sf3));
-    } else if (mode == GGML_SCALE_MODE_BILINEAR) {
+    } else {
+        // bilinear, bilinear with antialias and bicubic take the same arguments
         if (mode_flags & GGML_SCALE_FLAG_ALIGN_CORNERS) {
             sf0 = ne0 > 1 && ne00 > 1 ? (float)(ne0 - 1) / (ne00 - 1) : sf0;
             sf1 = ne1 > 1 && ne01 > 1 ? (float)(ne1 - 1) / (ne01 - 1) : sf1;

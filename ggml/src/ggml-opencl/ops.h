@@ -409,6 +409,8 @@ struct ggml_opencl_softplus_kernels {
 struct ggml_opencl_upscale_kernels {
     cl_kernel kernel_upscale;
     cl_kernel kernel_upscale_bilinear;
+    cl_kernel kernel_upscale_bicubic;
+    cl_kernel kernel_upscale_bilinear_aa;
 };
 
 struct ggml_opencl_concat_kernels {
