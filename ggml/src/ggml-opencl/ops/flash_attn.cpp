@@ -635,6 +635,12 @@ static void ggml_opencl_ensure_fa_pre_kernels(ggml_backend_opencl_context * back
     clReleaseProgram(prog_pre_f16);
 }
 
+// The f32_f16 program is too large for the Adreno compiler at these head sizes:
+// the decode and the prefill kernels are built as separate programs.
+static bool ggml_opencl_fa_decode_only_dk(int dk) {
+    return dk >= 320;
+}
+
 bool ggml_opencl_ensure_fa_f32_f16_vec_512(ggml_backend_opencl_context * backend_ctx) {
     const std::pair<int, int> key = {512, 512};
     auto & fa = backend_ctx->fa;
@@ -818,17 +824,16 @@ static void ggml_opencl_ensure_fa_f32_f16_mq_decode(ggml_backend_opencl_context 
 }
 
 // DK=512 prefill BM-tile
-static bool ggml_opencl_ensure_fa_f32_f16_prefill_512(ggml_backend_opencl_context * backend_ctx, bool split) {
-    const int dk = 512;
-    const int dv = 512;
+static bool ggml_opencl_ensure_fa_f32_f16_prefill_512(ggml_backend_opencl_context * backend_ctx, int dk, int dv, bool split) {
     const std::pair<int, int> dk_dv = {dk, dv};
     auto & target = split ? backend_ctx->fa.f32_f16_split : backend_ctx->fa.f32_f16;
     if (target.count(dk_dv) > 0) {
         return true;
     }
 
-    static bool failed[2] = { false, false };
-    if (failed[split ? 1 : 0]) {
+    static std::set<std::pair<int, int>> failed_dims[2];
+    auto & failed = failed_dims[split ? 1 : 0];
+    if (failed.count(dk_dv) > 0) {
         return false;
     }
 
@@ -840,11 +845,11 @@ static bool ggml_opencl_ensure_fa_f32_f16_prefill_512(ggml_backend_opencl_contex
         }
     }
     if (cfg == nullptr) {
-        failed[split ? 1 : 0] = true;
+        failed.insert(dk_dv);
         return false;
     }
     if (split && cfg->n_split <= 1) {
-        failed[1] = true;
+        failed.insert(dk_dv);
         return false;
     }
 
@@ -855,7 +860,7 @@ static bool ggml_opencl_ensure_fa_f32_f16_prefill_512(ggml_backend_opencl_contex
         /*fatal=*/false, split ? "fa f32_f16 prefill512 split" : "fa f32_f16 prefill512",
         backend_ctx->queue);
     if (!prog) {
-        failed[split ? 1 : 0] = true;
+        failed.insert(dk_dv);
         return false;
     }
 
@@ -863,7 +868,7 @@ static bool ggml_opencl_ensure_fa_f32_f16_prefill_512(ggml_backend_opencl_contex
     cl_kernel k = clCreateKernel(prog, "flash_attn_f32_f16", &err);
     if (err != CL_SUCCESS) {
         clReleaseProgram(prog);
-        failed[split ? 1 : 0] = true;
+        failed.insert(dk_dv);
         return false;
     }
     target[dk_dv] = k;
@@ -931,7 +936,7 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
             // The DK=512 decode-only program does not create the f32_f16
             // prefill kernel; check the q1 kernel instead so that repeated
             // calls return a consistent result.
-            const bool decode_only = (dk == 512);
+            const bool decode_only = ggml_opencl_fa_decode_only_dk(dk);
             if (decode_only ? (backend_ctx->fa.f32_f16_q1.count(dk_dv) > 0)
                             : (backend_ctx->fa.f32_f16.count(dk_dv)    > 0)) {
                 return true;
@@ -1005,7 +1010,7 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
     std::string opts = ggml_opencl_fa_compile_opts(backend_ctx, cfg, variant);
 
     // bypass kernels for DK=512
-    const bool fa_decode_only = (variant == FA_VARIANT_F32_F16 && dk == 512);
+    const bool fa_decode_only = (variant == FA_VARIANT_F32_F16 && ggml_opencl_fa_decode_only_dk(dk));
     if (fa_decode_only) {
         opts += " -D FA_DECODE_ONLY -D FA_DECODE_MINIMAL";
     }
@@ -3743,7 +3748,7 @@ bool ggml_opencl_supports_fa_prefill_512(ggml_backend_opencl_context * backend_c
 #endif
     ggml_opencl_ensure_fa_pre_kernels(backend_ctx, 512, 512);
     return ggml_cl_flash_attn_can_decompose(backend_ctx, dst, config) ||
-           ggml_opencl_ensure_fa_f32_f16_prefill_512(backend_ctx, /*split=*/false);
+           ggml_opencl_ensure_fa_f32_f16_prefill_512(backend_ctx, 512, 512, /*split=*/false);
 }
 
 static bool ggml_cl_flash_attn_decompose_dispatch(
@@ -4491,7 +4496,7 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
     }
 
     // Compile DK512 decode separately from the prefill programs.
-    const bool fa_decode_only_512 = (d_head_q == 512);
+    const bool fa_decode_only_512 = ggml_opencl_fa_decode_only_dk(d_head_q);
 
     // per-variant compile for this (dk, dv); the first call is usually the warmup
     ggml_opencl_ensure_fa_pre_kernels(backend_ctx, d_head_q, d_head_v);
@@ -4527,7 +4532,7 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
     // otherwise compile the fused prefill in the middle of a request.
     if (is_mixed) {
         if (fa_decode_only_512) {
-            if (d_head_v == 512) {
+            if (d_head_q == 512 && d_head_v == 512) {
                 const bool vec_512_ok = ggml_opencl_ensure_fa_f32_f16_vec_512(backend_ctx);
                 if (n_q == 1) {
                     GGML_ASSERT(vec_512_ok);
@@ -4535,8 +4540,8 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
             }
             ggml_opencl_ensure_fa_variant(backend_ctx, d_head_q, d_head_v, FA_VARIANT_F32_F16);
             // DK=512: the BM-tile prefill kernels are specifically compiled from FA_PREFILL_ONLY
-            ggml_opencl_ensure_fa_f32_f16_prefill_512(backend_ctx, /*split=*/false);
-            ggml_opencl_ensure_fa_f32_f16_prefill_512(backend_ctx, /*split=*/true);
+            ggml_opencl_ensure_fa_f32_f16_prefill_512(backend_ctx, d_head_q, d_head_v, /*split=*/false);
+            ggml_opencl_ensure_fa_f32_f16_prefill_512(backend_ctx, d_head_q, d_head_v, /*split=*/true);
         } else {
             ggml_opencl_ensure_fa_variant(backend_ctx, d_head_q, d_head_v, FA_VARIANT_F32_F16);
             ggml_opencl_ensure_fa_variant(backend_ctx, d_head_q, d_head_v, FA_VARIANT_F32_F16_SPLIT);

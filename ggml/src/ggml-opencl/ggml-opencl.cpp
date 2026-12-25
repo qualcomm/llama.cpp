@@ -2379,7 +2379,8 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                 { 64,  72}, { 72,  64}, { 72,  72}, { 96,  64},
                 {112, 112}, {128, 128}, {128,  96}, {192, 128},
                 {192, 192}, {256, 256},
-                {512, 512},
+                {320, 256},
+                {512, 512}, {576, 512},
             };
 
             bool dims_supported = false;
@@ -2422,6 +2423,10 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                 return false;
             }
 
+            // f32 Q with f16 K/V only
+            if ((dk == 320 || dk == 576) && (backend_ctx->gpu_family == INTEL || !is_f32_f16)) {
+                return false;
+            }
             if (dk == 512) {
                 if (backend_ctx->gpu_family == INTEL) {
                     return false;
