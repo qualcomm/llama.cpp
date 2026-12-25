@@ -18,6 +18,14 @@
 #define REQD_SUBGROUP_SIZE_128 __attribute__((qcom_reqd_sub_group_size("full")))
 #endif
 
+// a CLAMP folded into the fused rms_norm + rope kernels (kernel_clamp's formula; +-inf = none)
+inline float rope_clamp1(float x, float lo, float hi) {
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+inline float4 rope_clamp4(float4 x, float lo, float hi) {
+    return select(select(x, (float4)hi, isgreater(x, (float4)hi)), (float4)lo, isless(x, (float4)lo));
+}
+
 //------------------------------------------------------------------------------
 // kernel_rope
 //------------------------------------------------------------------------------
@@ -823,7 +831,9 @@ kernel void kernel_rope_neox_f32_rms(
         float attn_factor,
         float beta_fast,
         float beta_slow,
-        local float * sum
+        local float * sum,
+        float clamp_lo,
+        float clamp_hi
 ) {
     src0 = (global void*)((global char*)src0 + offset0);
     src1 = (global int*)((global char*)src1 + offset1);
@@ -842,7 +852,8 @@ kernel void kernel_rope_neox_f32_rms(
     global float4 * x4 = (global float4 *)((global char *) src0 + i3*nb03 + i2*nb02 + i1*nb01);
     float sumf = 0.0f;
     for (int i00 = get_local_id(0); i00 < ne00/4; i00 += get_local_size(0)) {
-        sumf += dot(x4[i00], x4[i00]);
+        const float4 v = rope_clamp4(x4[i00], clamp_lo, clamp_hi);
+        sumf += dot(v, v);
     }
     sumf = sub_group_reduce_add(sumf);
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -875,8 +886,8 @@ kernel void kernel_rope_neox_f32_rms(
             global float * src      = (global float *)((global char *) src0 + i3*nb03 + i2*nb02 + i1*nb01 + ic*nb00);
             global float * dst_data = (global float *)((global char *)  dst + i3*nb3  + i2*nb2  + i1*nb1  + ic*nb0);
 
-            const float x0 = src[0]        * scale * src3[ic % ne_w0];
-            const float x1 = src[n_dims/2] * scale * src3[(ic + n_dims/2) % ne_w0];
+            const float x0 = rope_clamp1(src[0], clamp_lo, clamp_hi) * scale * src3[ic % ne_w0];
+            const float x1 = rope_clamp1(src[n_dims/2], clamp_lo, clamp_hi) * scale * src3[(ic + n_dims/2) % ne_w0];
 
             dst_data[0]        = x0*cos_sin_theta.s0 - x1*cos_sin_theta.s1;
             dst_data[n_dims/2] = x0*cos_sin_theta.s1 + x1*cos_sin_theta.s0;
@@ -884,8 +895,8 @@ kernel void kernel_rope_neox_f32_rms(
             global float * const src = (global float *)((global char *) src0 + i3*nb03 + i2*nb02 + i1*nb01 + i0*nb00);
             global float * dst_data  = (global float *)((global char *)  dst + i3*nb3  + i2*nb2  + i1*nb1  + i0*nb0);
 
-            dst_data[0] = src[0] * scale * src3[i0 % ne_w0];
-            dst_data[1] = src[1] * scale * src3[(i0 + 1) % ne_w0];
+            dst_data[0] = rope_clamp1(src[0], clamp_lo, clamp_hi) * scale * src3[i0 % ne_w0];
+            dst_data[1] = rope_clamp1(src[1], clamp_lo, clamp_hi) * scale * src3[(i0 + 1) % ne_w0];
         }
     }
 }
@@ -933,7 +944,9 @@ kernel void kernel_rope_norm_f32_rms(
         float attn_factor,
         float beta_fast,
         float beta_slow,
-        local float * sum
+        local float * sum,
+        float clamp_lo,
+        float clamp_hi
 ) {
     src0 = (global void*)((global char*)src0 + offset0);
     src1 = (global int*)((global char*)src1 + offset1);
@@ -951,7 +964,8 @@ kernel void kernel_rope_norm_f32_rms(
     global float4 * x4 = (global float4 *)((global char *) src0 + i3*nb03 + i2*nb02 + i1*nb01);
     float sumf = 0.0f;
     for (int i00 = get_local_id(0); i00 < ne00/4; i00 += get_local_size(0)) {
-        sumf += dot(x4[i00], x4[i00]);
+        const float4 v = rope_clamp4(x4[i00], clamp_lo, clamp_hi);
+        sumf += dot(v, v);
     }
     sumf = sub_group_reduce_add(sumf);
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -984,8 +998,8 @@ kernel void kernel_rope_norm_f32_rms(
             global float * src       = (global float *)((global char *) src0 + i3*nb03 + i2*nb02 + i1*nb01 + i0*nb00);
             global float * dst_data  = (global float *)((global char *)  dst + i3*nb3  + i2*nb2  + i1*nb1  + i0*nb0);
 
-            float x0 = src[0] * scale * src3[i0 % ne_w0];
-            float x1 = src[1] * scale * src3[(i0 + 1) % ne_w0];
+            float x0 = rope_clamp1(src[0], clamp_lo, clamp_hi) * scale * src3[i0 % ne_w0];
+            float x1 = rope_clamp1(src[1], clamp_lo, clamp_hi) * scale * src3[(i0 + 1) % ne_w0];
 
             dst_data[0] = x0*cos_sin_theta.s0 - x1*cos_sin_theta.s1;
             dst_data[1] = x0*cos_sin_theta.s1 + x1*cos_sin_theta.s0;
@@ -993,8 +1007,8 @@ kernel void kernel_rope_norm_f32_rms(
             global float * src      = (global float *)((global char *) src0 + i3*nb03 + i2*nb02 + i1*nb01 + i0*nb00);
             global float * dst_data = (global float *)((global char *)  dst + i3*nb3  + i2*nb2  + i1*nb1  + i0*nb0);
 
-            dst_data[0] = src[0] * scale * src3[i0 % ne_w0];
-            dst_data[1] = src[1] * scale * src3[(i0 + 1) % ne_w0];
+            dst_data[0] = rope_clamp1(src[0], clamp_lo, clamp_hi) * scale * src3[i0 % ne_w0];
+            dst_data[1] = rope_clamp1(src[1], clamp_lo, clamp_hi) * scale * src3[(i0 + 1) % ne_w0];
         }
     }
 }

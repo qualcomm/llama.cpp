@@ -241,13 +241,13 @@ void ggml_cl_rope_rms_fused(ggml_backend_t backend, ggml_tensor * rms_norm_tenso
 
     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
 
-    ggml_tensor_extra_cl * extra0 = (ggml_tensor_extra_cl *)src0->extra;
     ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *)pos->extra;
     ggml_tensor_extra_cl * extra3 = (ggml_tensor_extra_cl *)w->extra;
     ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *)dst->extra;
     ggml_tensor_extra_cl * extra2 = freq ? (ggml_tensor_extra_cl *)freq->extra : nullptr;
 
-    cl_ulong offset0 = extra0->offset + src0->view_offs;
+    const ggml_cl_src_read x = ggml_cl_read_src(backend_ctx, src0);
+    cl_ulong offset0 = x.offset;
     cl_ulong offset1 = extra1->offset + pos->view_offs;
     cl_ulong offset3 = extra3->offset + w->view_offs;
     cl_ulong offsetd = extrad->offset + dst->view_offs;
@@ -289,11 +289,11 @@ void ggml_cl_rope_rms_fused(ggml_backend_t backend, ggml_tensor * rms_norm_tenso
 
     const int nth = MIN(64, ne00);
 
-    CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0->data_device));
+    CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &x.mem));
     CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &offset0));
     CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),   &extra1->data_device));
     CL_CHECK(clSetKernelArg(kernel,  3, sizeof(cl_ulong), &offset1));
-    CL_CHECK(clSetKernelArg(kernel,  4, sizeof(cl_mem),   extra2 ? &extra2->data_device : &extra0->data_device));
+    CL_CHECK(clSetKernelArg(kernel,  4, sizeof(cl_mem),   extra2 ? &extra2->data_device : &x.mem));
     CL_CHECK(clSetKernelArg(kernel,  5, sizeof(cl_ulong), &offset2));
     CL_CHECK(clSetKernelArg(kernel,  6, sizeof(cl_mem),   &extra3->data_device));
     CL_CHECK(clSetKernelArg(kernel,  7, sizeof(cl_ulong), &offset3));
@@ -327,6 +327,8 @@ void ggml_cl_rope_rms_fused(ggml_backend_t backend, ggml_tensor * rms_norm_tenso
     CL_CHECK(clSetKernelArg(kernel, 35, sizeof(float),    &beta_fast));
     CL_CHECK(clSetKernelArg(kernel, 36, sizeof(float),    &beta_slow));
     CL_CHECK(clSetKernelArg(kernel, 37, sizeof(float)*sgs, NULL));
+    CL_CHECK(clSetKernelArg(kernel, 38, sizeof(float),    &x.lo));
+    CL_CHECK(clSetKernelArg(kernel, 39, sizeof(float),    &x.hi));
 
     size_t global_work_size[] = {(size_t)ne01*nth, (size_t)ne02, (size_t)ne03};
     size_t local_work_size[]  = {(size_t)nth, 1, 1};
