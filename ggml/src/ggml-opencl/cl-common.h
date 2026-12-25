@@ -572,6 +572,7 @@ struct ggml_backend_opencl_context {
     bool fuse_gdn_state = true;                  // opt-out GGML_OPENCL_FUSE_GDN_STATE=0 (gated_delta_net reads its input state from the cache)
     bool fuse_rms_add_scale = true;              // opt-out GGML_OPENCL_FUSE_RMS_ADD_SCALE=0 ((rms_norm*w + residual) * scalar)
     bool fuse_rms_rope = true;                   // opt-out GGML_OPENCL_FUSE_RMS_ROPE=0 (rope(rms_norm(x)*w))
+    bool fuse_rope_2d = true;                    // opt-out GGML_OPENCL_FUSE_ROPE_2D=0 (rope(rope(rms_norm(x)*w)) on disjoint dims)
     bool f16_mrow = true;                        // opt-out GGML_OPENCL_F16_MROW=0 (multi-row-per-WG f16 decode GEMV for attn proj + lm_head)
     int  f16_mrow_rpt = 1;                       // GGML_OPENCL_F16_MROW_RPT={1,2,4,8,16} rows-per-subgroup register blocking
 

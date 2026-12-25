@@ -1043,6 +1043,9 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     if (const char * env = getenv("GGML_OPENCL_FUSE_RMS_ROPE")) {
         backend_ctx->fuse_rms_rope = atoi(env) != 0;
     }
+    if (const char * env = getenv("GGML_OPENCL_FUSE_ROPE_2D")) {
+        backend_ctx->fuse_rope_2d = atoi(env) != 0;
+    }
     if (const char * env = getenv("GGML_OPENCL_F16_MROW")) {
         backend_ctx->f16_mrow = atoi(env) != 0;
     }
@@ -1479,6 +1482,64 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
             !ggml_is_contiguous_rows(b)) {
             return false;
         }
+    } else if (ops.size() == 4 && ops.begin()[0] == GGML_OP_RMS_NORM && ops.begin()[1] == GGML_OP_MUL &&
+               ops.begin()[2] == GGML_OP_ROPE && ops.begin()[3] == GGML_OP_ROPE) {
+        // rope_b(rope_a(rms_norm(x) * w)) with the two neox ropes on disjoint dim
+        // ranges: the q/k norm and 2D rope of the gemma-4 vision encoder.
+        const ggml_tensor * rms_norm = cgraph->nodes[node_idx];
+        const ggml_tensor * mul      = cgraph->nodes[node_idx+1];
+        const ggml_tensor * ra       = cgraph->nodes[node_idx+2];
+        const ggml_tensor * rb       = cgraph->nodes[node_idx+3];
+        const ggml_tensor * x        = rms_norm->src[0];
+        const ggml_tensor * w        = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
+
+        if (rms_norm->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 ||
+            mul->type != GGML_TYPE_F32 || ra->type != GGML_TYPE_F32 || rb->type != GGML_TYPE_F32) {
+            return false;
+        }
+        if ((mul->src[0] != rms_norm && mul->src[1] != rms_norm) || ra->src[0] != mul || rb->src[0] != ra) {
+            return false;
+        }
+        if (!ggml_are_same_shape(x, rb) || !ggml_are_same_shape(mul, x)) {
+            return false;
+        }
+        // a 64-wide WG per token, one lane per pair; rows read as float4
+        if (x->ne[0] % 4 != 0 || x->ne[0] < 64 || x->ne[0] > 128) {
+            return false;
+        }
+        if (x->nb[0] != sizeof(float) || rb->nb[0] != sizeof(float) || !ggml_is_contiguous_rows(x) ||
+            !ggml_is_contiguous(w) || ggml_nrows(w) != 1) {
+            return false;
+        }
+        // no frequency factors; both plain neox with the same parameters except the offset
+        if (ra->src[2] != nullptr || rb->src[2] != nullptr) {
+            return false;
+        }
+        const int32_t * pa = (const int32_t *) ra->op_params;
+        const int32_t * pb = (const int32_t *) rb->op_params;
+        if (pa[2] != GGML_ROPE_TYPE_NEOX || pb[2] != GGML_ROPE_TYPE_NEOX) {
+            return false;
+        }
+        for (int k = 1; k <= 10; k++) {
+            if (k != 2 && k != 3 && pa[k] != pb[k]) {
+                return false;
+            }
+        }
+        if (!ggml_rope_get_truncate(ra) || !ggml_rope_get_truncate(rb)) {
+            return false;
+        }
+        const int n_dims = pa[1];
+        const int oa = pa[15];
+        const int ob = pb[15];
+        if (n_dims <= 0 || n_dims % 2 != 0 || oa % 2 != 0 || ob % 2 != 0 ||
+            oa < 0 || ob < 0 || oa + n_dims > x->ne[0] || ob + n_dims > x->ne[0] ||
+            (oa < ob + n_dims && ob < oa + n_dims)) {
+            return false;
+        }
+        if (ra->src[1]->type != GGML_TYPE_I32 || rb->src[1]->type != GGML_TYPE_I32 ||
+            ra->src[1]->ne[0] != x->ne[2] || rb->src[1]->ne[0] != x->ne[2]) {
+            return false;
+        }
     } else if (ops.size() == 3 && ops.begin()[0] == GGML_OP_RMS_NORM && ops.begin()[1] == GGML_OP_MUL && ops.begin()[2] == GGML_OP_ROPE) {
         // rope(rms_norm(x) * w), fused. The per-head Q/K norm + learned-weight
         // multiply (Gemma/Qwen q_norm/k_norm) folded into the rope kernel.
@@ -1812,6 +1873,12 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
         }
         // rope(rms_norm(x)*w): the per-head Q/K norm of Gemma/Qwen folded into the
         // rope kernel. Checked before the 2-op rms_norm+mul fuse.
+        if (!backend_ctx->disable_fusion && backend_ctx->fuse_rms_rope && backend_ctx->fuse_rope_2d &&
+            ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_ROPE })) {
+            ggml_cl_rope_rms_2d_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2], cgraph->nodes[i+3]);
+            i += 3;
+            continue;
+        }
         if (!backend_ctx->disable_fusion && backend_ctx->fuse_rms_rope &&
             ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE })) {
             ggml_cl_rope_rms_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);

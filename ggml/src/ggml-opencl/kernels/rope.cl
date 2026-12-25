@@ -998,3 +998,106 @@ kernel void kernel_rope_norm_f32_rms(
         }
     }
 }
+
+//------------------------------------------------------------------------------
+// rms_norm + mul(weight) + two neox ropes on disjoint dim ranges, fused: the q/k norm
+// and the 2D rope of the gemma-4 vision encoder (x positions on [offs_a, offs_a + n_dims),
+// y positions on [offs_b, offs_b + n_dims)). One WG per (head, token) row. f32 only.
+//------------------------------------------------------------------------------
+#ifdef INTEL_GPU
+REQD_SUBGROUP_SIZE_32
+#elif defined (ADRENO_GPU)
+REQD_SUBGROUP_SIZE_64
+#endif
+kernel void kernel_rope_neox_f32_rms_2d(
+        global void * src0,
+        ulong offset0,
+        global int * pos_a,
+        ulong offset_pa,
+        global int * pos_b,
+        ulong offset_pb,
+        global float * src3,
+        ulong offset3,
+        int ne_w0,
+        float eps,
+        global float * dst,
+        ulong offsetd,
+        int ne00,
+        int ne01,
+        ulong nb01,
+        ulong nb02,
+        ulong nb03,
+        ulong nb1,
+        ulong nb2,
+        ulong nb3,
+        int n_dims,
+        int offs_a,
+        int offs_b,
+        int n_ctx_orig,
+        float freq_base,
+        float freq_scale,
+        float ext_factor,
+        float attn_factor,
+        float beta_fast,
+        float beta_slow,
+        local float * sum
+) {
+    src0  = (global void*)((global char*)src0 + offset0);
+    pos_a = (global int*)((global char*)pos_a + offset_pa);
+    pos_b = (global int*)((global char*)pos_b + offset_pb);
+    src3  = (global float*)((global char*)src3 + offset3);
+    dst   = (global float*)((global char*)dst + offsetd);
+
+    // one WG per token: the angles depend on the token and the dim only, so each lane
+    // computes the cos/sin of its pair once and reuses them for every head (ne00 <= 2*WG)
+    const int i3  = get_group_id(2);
+    const int i2  = get_group_id(1);
+    const int i0  = 2*get_local_id(0);
+    const bool act  = i0 < ne00;
+    const bool in_a = act && i0 >= offs_a && i0 < offs_a + n_dims;
+    const bool in_b = act && i0 >= offs_b && i0 < offs_b + n_dims;
+    const bool rot  = in_a || in_b;
+    const int  iw   = i0 - (in_a ? offs_a : offs_b);
+    const int  ic   = rot ? (in_a ? offs_a : offs_b) + iw/2 : i0;
+    const int  jc   = rot ? ic + n_dims/2 : i0 + 1;
+
+    float2 cs = (float2)(1.0f, 0.0f);
+    if (rot) {
+        const float2 corr_dims = rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow);
+        const float theta = (float)(in_a ? pos_a[i2] : pos_b[i2]) * pow(freq_base, -(float)iw/n_dims);
+        cs = rope_yarn(theta, freq_scale, corr_dims, iw, ext_factor, attn_factor);
+    }
+    const float w0 = act ? src3[ic % ne_w0] : 0.0f;
+    const float w1 = act ? src3[jc % ne_w0] : 0.0f;
+    const uint nsg = get_num_sub_groups();
+
+    for (int i1 = 0; i1 < ne01; i1++) {
+        global float * x = (global float *)((global char *) src0 + i3*nb03 + i2*nb02 + i1*nb01);
+        global float * y = (global float *)((global char *)  dst + i3*nb3  + i2*nb2  + i1*nb1);
+
+        global float4 * x4 = (global float4 *) x;
+        float sumf = 0.0f;
+        for (int i00 = get_local_id(0); i00 < ne00/4; i00 += get_local_size(0)) {
+            const float4 v = x4[i00];
+            sumf += dot(v, v);
+        }
+        sumf = sub_group_reduce_add(sumf);
+        if (nsg > 1) {
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (get_sub_group_local_id() == 0) {
+                sum[get_sub_group_id()] = sumf;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            sumf = get_sub_group_local_id() < nsg ? sum[get_sub_group_local_id()] : 0.0f;
+            sumf = sub_group_reduce_add(sumf);
+        }
+        const float scale = 1.0f/sqrt(sumf / ne00 + eps);
+
+        if (act) {
+            const float x0 = x[ic] * scale * w0;
+            const float x1 = x[jc] * scale * w1;
+            y[ic] = x0*cs.s0 - x1*cs.s1;
+            y[jc] = x0*cs.s1 + x1*cs.s0;
+        }
+    }
+}
