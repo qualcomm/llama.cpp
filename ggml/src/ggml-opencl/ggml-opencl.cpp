@@ -7805,6 +7805,8 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                    ggml_get_op_params_i32(op, 1) > 0 && ggml_get_op_params_i32(op, 2) > 0 &&
                    (mode == GGML_OP_POOL_AVG || mode == GGML_OP_POOL_MAX);
         }
+        case GGML_OP_ROLL:
+            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op);
         case GGML_OP_POOL_2D: {
             const int32_t mode = ggml_get_op_params_i32(op, 0);
             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
@@ -9208,6 +9210,12 @@ bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor
                 return false;
             }
             func = ggml_cl_pool_2d;
+            break;
+        case GGML_OP_ROLL:
+            if (!any_on_device) {
+                return false;
+            }
+            func = ggml_cl_roll;
             break;
         case GGML_OP_ARGMAX:
             if (!any_on_device) {

@@ -971,6 +971,7 @@ struct ggml_backend_opencl_context {
     cl_kernel kernel_pool_2d_f32 = nullptr;
     cl_kernel kernel_pool_2d_max_128_f32 = nullptr;
     cl_kernel kernel_sum_f32 = nullptr;
+    cl_kernel kernel_roll_f32 = nullptr;
     ggml_opencl_argmax_kernels argmax = {};
     ggml_opencl_top_k_kernels top_k = {};
     ggml_opencl_top_k_mask_kernels top_k_mask = {};

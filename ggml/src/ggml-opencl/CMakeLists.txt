@@ -78,6 +78,7 @@ ggml_add_backend_library(${TARGET_NAME}
                          ops/col2im_1d.cpp
                          ops/pool_1d.cpp
                          ops/pool_2d.cpp
+                         ops/roll.cpp
                          ops/argmax.cpp
                          ops/lightning_indexer.cpp
                          ops/top_k.cpp
@@ -292,6 +293,7 @@ set(GGML_OPENCL_KERNELS
     col2im_1d
     pool_1d
     pool_2d
+    roll
     mean
     mul_mv_f16_f16
     mul_mv_f16_f32_1row
