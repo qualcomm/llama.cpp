@@ -23,6 +23,8 @@ void ggml_cl_load_kernels_argsort(ggml_backend_opencl_context *backend_ctx) {
             build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
 
         CL_CHECK((backend_ctx->argsort.kernel_argsort_f32_i32 = clCreateKernel(prog, "kernel_argsort_f32_i32", &err), err));
+        CL_CHECK((backend_ctx->argsort.kernel_argsort_f32_i32_step = clCreateKernel(prog, "kernel_argsort_f32_i32_step", &err), err));
+        CL_CHECK((backend_ctx->argsort.kernel_argsort_f32_i32_blk = clCreateKernel(prog, "kernel_argsort_f32_i32_blk", &err), err));
         CL_CHECK(clReleaseProgram(prog));
         backend_ctx->kernels_loaded_argsort = true;
     }
@@ -59,6 +61,42 @@ void ggml_cl_argsort(ggml_backend_t backend, const ggml_tensor * src0, const ggm
     int order = (enum ggml_sort_order) dst->op_params[0];
 
     cl_kernel kernel = backend_ctx->argsort.kernel_argsort_f32_i32;
+
+    if (ne00_padded > (int) backend_ctx->get_kernel_workgroup_size(kernel)) {
+        // the row does not fit a workgroup: sort blocks of nth, then merge
+        cl_kernel k_step = backend_ctx->argsort.kernel_argsort_f32_i32_step;
+        cl_kernel k_blk  = backend_ctx->argsort.kernel_argsort_f32_i32_blk;
+
+        int nth = 1024;
+        while (nth > (int) backend_ctx->get_kernel_workgroup_size(k_blk)) {
+            nth /= 2;
+        }
+
+        for (cl_kernel k : { k_step, k_blk }) {
+            CL_CHECK(clSetKernelArg(k, 0, sizeof(cl_mem),   &extra0->data_device));
+            CL_CHECK(clSetKernelArg(k, 1, sizeof(cl_ulong), &offset0));
+            CL_CHECK(clSetKernelArg(k, 2, sizeof(cl_mem),   &extrad->data_device));
+            CL_CHECK(clSetKernelArg(k, 3, sizeof(cl_ulong), &offsetd));
+            CL_CHECK(clSetKernelArg(k, 4, sizeof(int),      &ne00));
+            CL_CHECK(clSetKernelArg(k, 5, sizeof(int),      &order));
+        }
+
+        size_t global_work_size[] = {(size_t)CEIL_DIV(ne00, nth)*nth, (size_t)nrows, 1};
+        size_t local_work_size[] = {(size_t)nth, 1, 1};
+
+        for (int k = nth; k <= ne00_padded; k *= 2) {
+            for (int j = k/2; j >= nth; j /= 2) {
+                CL_CHECK(clSetKernelArg(k_step, 6, sizeof(int), &k));
+                CL_CHECK(clSetKernelArg(k_step, 7, sizeof(int), &j));
+                backend_ctx->enqueue_ndrange_kernel(k_step, 3, global_work_size, local_work_size, dst);
+            }
+            const int k_lo = k == nth ? 2 : k;
+            CL_CHECK(clSetKernelArg(k_blk, 6, sizeof(int), &k_lo));
+            CL_CHECK(clSetKernelArg(k_blk, 7, sizeof(int), &k));
+            backend_ctx->enqueue_ndrange_kernel(k_blk, 3, global_work_size, local_work_size, dst);
+        }
+        return;
+    }
 
     CL_CHECK(clSetKernelArg(kernel,   0, sizeof(cl_mem),            &extra0->data_device));
     CL_CHECK(clSetKernelArg(kernel,   1, sizeof(cl_ulong),          &offset0));

@@ -2303,15 +2303,7 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
         case GGML_OP_ARGSORT: {
             ggml_cl_load_kernels_argsort(backend_ctx);
 
-            cl_kernel kernel = backend_ctx->argsort.kernel_argsort_f32_i32;
-            int max_workgroup_size = backend_ctx->get_kernel_workgroup_size(kernel);
-
-            int cols = 1;
-            while (cols < op->ne[0]) {
-                cols *= 2;
-            }
-
-            return cols <= max_workgroup_size && op->src[0]->type == GGML_TYPE_F32;
+            return op->src[0]->type == GGML_TYPE_F32;
         }
         case GGML_OP_SUM_ROWS:
             return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]);

@@ -254,6 +254,8 @@ struct ggml_opencl_lightning_indexer_kernels {
 
 struct ggml_opencl_argsort_kernels {
     cl_kernel kernel_argsort_f32_i32;
+    cl_kernel kernel_argsort_f32_i32_step;
+    cl_kernel kernel_argsort_f32_i32_blk;
 };
 
 struct ggml_opencl_sum_rows_kernels {
