@@ -1419,6 +1419,7 @@ void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst);
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 // returns false when it declines the op
 bool ggml_cl_flash_attn_gmem(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst);
+bool ggml_cl_fa_gmem_supports(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * dst);
 #endif
 
 // adreno mul_mat

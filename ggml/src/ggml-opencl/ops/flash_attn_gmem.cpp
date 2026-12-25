@@ -35,7 +35,7 @@ static size_t ggml_cl_fa_gmem_slot_words(int dk, int dv) {
 }
 
 // What does not change between the calls of a layer: device, types, head sizes and parameters.
-static bool ggml_cl_fa_gmem_supports(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * dst) {
+bool ggml_cl_fa_gmem_supports(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * dst) {
     // off by default, GGML_OPENCL_FA_GMEM=1 turns it on
     static const bool enabled = [] {
         const char * e = getenv("GGML_OPENCL_FA_GMEM");

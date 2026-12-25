@@ -84,6 +84,8 @@ void ggml_cl_load_kernels_flash_attn(ggml_backend_opencl_context * backend_ctx) 
         CL_CHECK((backend_ctx->fa.kernel_repack_k_for_wmm = clCreateKernel(prog, "kernel_repack_k_for_wmm", &err), err));
         CL_CHECK((backend_ctx->fa.kernel_repack_v_for_wmm = clCreateKernel(prog, "kernel_repack_v_for_wmm", &err), err));
         CL_CHECK((backend_ctx->fa.kernel_repack_mask_for_wmm = clCreateKernel(prog, "kernel_repack_mask_for_wmm", &err), err));
+        CL_CHECK((backend_ctx->fa.kernel_repack_k_for_wmm_f32 = clCreateKernel(prog, "kernel_repack_k_for_wmm_f32", &err), err));
+        CL_CHECK((backend_ctx->fa.kernel_repack_v_for_wmm_f32 = clCreateKernel(prog, "kernel_repack_v_for_wmm_f32", &err), err));
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -3425,6 +3427,17 @@ static cl_mem ggml_cl_fa_sub_buffer(cl_mem buf, cl_buffer_region region, cl_int 
     return clCreateSubBuffer(buf, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &region, err);
 }
 
+// the folded cast that K or V is (or is a view of), nullptr when there is none
+static ggml_cl_fa_cast_fold * ggml_cl_fa_cast_find(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t) {
+    const ggml_tensor * base = t->view_src != nullptr ? t->view_src : t;
+    for (ggml_cl_fa_cast_fold & f : backend_ctx->fa_cast_folds) {
+        if (f.cpy == base) {
+            return &f;
+        }
+    }
+    return nullptr;
+}
+
 static void ggml_cl_flash_attn_prefill_bin(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst) {
     const ggml_tensor * v = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
@@ -3547,13 +3560,33 @@ static void ggml_cl_flash_attn_prefill_bin(ggml_backend_t backend, const ggml_te
     mem_matrixQ = ggml_cl_fa_sub_buffer(extra_q->data_device, region, &err);
     CL_CHECK(err);
 
+    // a folded f32 -> f16 cast of K or V: repack from its f32 source, the same layout at twice the strides
+    ggml_cl_fa_cast_fold * cast_k = ggml_cl_fa_cast_find(backend_ctx, k);
+    ggml_cl_fa_cast_fold * cast_v = ggml_cl_fa_cast_find(backend_ctx, v);
+    const bool k_f32 = cast_k != nullptr && !cast_k->cast;
+    const bool v_f32 = cast_v != nullptr && !cast_v->cast;
+    if (k_f32) {
+        const ggml_tensor * s = cast_k->cpy->src[0];
+        const ggml_tensor_extra_cl * es = (const ggml_tensor_extra_cl *) s->extra;
+        k_data_device = es->data_device;
+        offset_k      = es->offset + s->view_offs + (k == cast_k->cpy ? 0 : 2 * k->view_offs);
+        cast_k->done  = true;
+    }
+    if (v_f32) {
+        const ggml_tensor * s = cast_v->cpy->src[0];
+        const ggml_tensor_extra_cl * es = (const ggml_tensor_extra_cl *) s->extra;
+        v_data_device = es->data_device;
+        offset_v      = es->offset + s->view_offs + (v == cast_v->cpy ? 0 : 2 * v->view_offs);
+        cast_v->done  = true;
+    }
+
     region.origin = offset_k;
-    region.size = is_q8_0 ? (size_t) k_nb3 * (size_t) k->ne[3] : ggml_nbytes(k);
+    region.size = is_q8_0 ? (size_t) k_nb3 * (size_t) k->ne[3] : ggml_nbytes(k) * (k_f32 ? 2 : 1);
     mem_matrixK = ggml_cl_fa_sub_buffer(k_data_device, region, &err);
     CL_CHECK(err);
 
     region.origin = offset_v;
-    region.size = is_q8_0 ? (size_t) v_nb3 * (size_t) v->ne[3] : ggml_nbytes(v);
+    region.size = is_q8_0 ? (size_t) v_nb3 * (size_t) v->ne[3] : ggml_nbytes(v) * (v_f32 ? 2 : 1);
     mem_matrixV = ggml_cl_fa_sub_buffer(v_data_device, region, &err);
     CL_CHECK(err);
 
@@ -3677,16 +3710,20 @@ static void ggml_cl_flash_attn_prefill_bin(ggml_backend_t backend, const ggml_te
     CL_CHECK(err);
 
     {
-        cl_kernel repack_k = backend_ctx->fa.kernel_repack_k_for_wmm;
+        cl_kernel repack_k = k_f32 ? backend_ctx->fa.kernel_repack_k_for_wmm_f32 : backend_ctx->fa.kernel_repack_k_for_wmm;
+        const cl_ulong rk_nb1 = k_f32 ? 2 * k_nb1 : k_nb1;
+        const cl_ulong rk_nb2 = k_f32 ? 2 * k_nb2 : k_nb2;
+        const cl_ulong rk_nb3 = k_f32 ? 2 * k_nb3 : k_nb3;
         CL_CHECK(clSetKernelArg(repack_k, 0, sizeof(cl_mem),   &mem_matrixK));
-        CL_CHECK(clSetKernelArg(repack_k, 1, sizeof(cl_ulong), &k_nb1));
-        CL_CHECK(clSetKernelArg(repack_k, 2, sizeof(cl_ulong), &k_nb2));
-        CL_CHECK(clSetKernelArg(repack_k, 3, sizeof(cl_ulong), &k_nb3));
+        CL_CHECK(clSetKernelArg(repack_k, 1, sizeof(cl_ulong), &rk_nb1));
+        CL_CHECK(clSetKernelArg(repack_k, 2, sizeof(cl_ulong), &rk_nb2));
+        CL_CHECK(clSetKernelArg(repack_k, 3, sizeof(cl_ulong), &rk_nb3));
         CL_CHECK(clSetKernelArg(repack_k, 4, sizeof(int),      &n_head_kv));
         CL_CHECK(clSetKernelArg(repack_k, 5, sizeof(int),      &n_kv));
         CL_CHECK(clSetKernelArg(repack_k, 6, sizeof(cl_mem),   &img_k_wmm));
 
-        size_t repack_k_gws[3] = {(size_t)d_head_q, n_kv_row4, (size_t)n_batch * (size_t)n_head_kv};
+        // the f32 kernel takes 4 values of 4 rows per work-item
+        size_t repack_k_gws[3] = {(size_t)(k_f32 ? d_head_q / 4 : d_head_q), n_kv_row4, (size_t)n_batch * (size_t)n_head_kv};
         backend_ctx->enqueue_ndrange_kernel(repack_k, 3, repack_k_gws, NULL, dst);
     }
 
@@ -3701,11 +3738,14 @@ static void ggml_cl_flash_attn_prefill_bin(ggml_backend_t backend, const ggml_te
     CL_CHECK(err);
 
     {
-        cl_kernel repack_v = backend_ctx->fa.kernel_repack_v_for_wmm;
+        cl_kernel repack_v = v_f32 ? backend_ctx->fa.kernel_repack_v_for_wmm_f32 : backend_ctx->fa.kernel_repack_v_for_wmm;
+        const cl_ulong rv_nb1 = v_f32 ? 2 * v_nb1 : v_nb1;
+        const cl_ulong rv_nb2 = v_f32 ? 2 * v_nb2 : v_nb2;
+        const cl_ulong rv_nb3 = v_f32 ? 2 * v_nb3 : v_nb3;
         CL_CHECK(clSetKernelArg(repack_v, 0, sizeof(cl_mem),   &mem_matrixV));
-        CL_CHECK(clSetKernelArg(repack_v, 1, sizeof(cl_ulong), &v_nb1));
-        CL_CHECK(clSetKernelArg(repack_v, 2, sizeof(cl_ulong), &v_nb2));
-        CL_CHECK(clSetKernelArg(repack_v, 3, sizeof(cl_ulong), &v_nb3));
+        CL_CHECK(clSetKernelArg(repack_v, 1, sizeof(cl_ulong), &rv_nb1));
+        CL_CHECK(clSetKernelArg(repack_v, 2, sizeof(cl_ulong), &rv_nb2));
+        CL_CHECK(clSetKernelArg(repack_v, 3, sizeof(cl_ulong), &rv_nb3));
         CL_CHECK(clSetKernelArg(repack_v, 4, sizeof(int),      &n_head_kv));
         CL_CHECK(clSetKernelArg(repack_v, 5, sizeof(cl_mem),   &img_v_wmm));
 
@@ -5667,10 +5707,57 @@ bool ggml_opencl_supports_fa_prefill_512(ggml_backend_opencl_context * backend_c
     return ggml_opencl_ensure_fa_f32_f16_prefill_512(backend_ctx, /*split=*/false);
 }
 
+// True when ggml_cl_flash_attn sends this node to the library (WMM) prefill: no earlier path takes
+// it. Without a mask the sparse paths decline.
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+static bool ggml_cl_flash_attn_is_wmm_prefill(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst) {
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+    const ggml_tensor * v = dst->src[2];
+    if (q->ne[1] <= 1 || dst->src[3] != nullptr ||
+        ggml_cl_adreno_xmem_attn_can_use(backend_ctx, q, k, dst) || ggml_cl_fa_gmem_supports(backend_ctx, dst) ||
+        ggml_cl_fa_coopmat_can_use(backend_ctx, dst) || ggml_cl_fa_decompose_q4_ok(backend_ctx, dst)) {
+        return false;
+    }
+    // the unfused prefill is asked first, after its kernels are built
+    ggml_opencl_ensure_fa_pre_kernels(backend_ctx, q->ne[0], v->ne[0]);
+    if (ggml_cl_flash_attn_decompose(backend, backend_ctx, q, k, v, dst->src[3], dst->src[4], dst, /*check_only=*/true)) {
+        return false;
+    }
+    return use_fa_bin_kernels_prefill(backend_ctx, q, k, v, dst->src[4]);
+}
+
+// runs the folded casts of K and V that were not read from their sources
+static void ggml_cl_fa_cast_run(ggml_backend_t backend, const ggml_tensor * k, const ggml_tensor * v) {
+    ggml_backend_opencl_context * ctx = (ggml_backend_opencl_context *) backend->context;
+    const ggml_tensor * base_k = k->view_src != nullptr ? k->view_src : k;
+    const ggml_tensor * base_v = v->view_src != nullptr ? v->view_src : v;
+    // in graph order: the list has the last node first
+    for (auto it = ctx->fa_cast_folds.rbegin(); it != ctx->fa_cast_folds.rend(); ++it) {
+        if ((it->cpy == base_k || it->cpy == base_v) && !it->done) {
+            ggml_cl_cpy(backend, it->cpy->src[0], it->cpy->src[1], const_cast<ggml_tensor *>(it->cpy));
+            it->cast = true;
+            it->done = true;
+        }
+    }
+}
+#endif
+
 void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst) {
     const ggml_tensor * v = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
+
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+    {
+        // folded K / V casts: only the library prefill reads the f32 sources, any other path gets the casts first
+        ggml_backend_opencl_context * ctx = (ggml_backend_opencl_context *) backend->context;
+        if (!ctx->fa_cast_folds.empty() &&
+            (ggml_cl_fa_cast_find(ctx, k) != nullptr || ggml_cl_fa_cast_find(ctx, v) != nullptr) &&
+            !ggml_cl_flash_attn_is_wmm_prefill(backend, q, k, dst)) {
+            ggml_cl_fa_cast_run(backend, k, v);
+        }
+    }
+#endif
 
     if (ggml_cl_flash_attn_sparse(backend, q, k, dst)) {
         return;
@@ -5755,6 +5842,10 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
         // We support the prefill path of flash attn with a specialized d_head = 64/128/256
         ggml_cl_flash_attn_prefill_bin(backend, q, k, dst);
         return;
+    }
+    // the kernels below read K and V as stored
+    if (!backend_ctx->fa_cast_folds.empty()) {
+        ggml_cl_fa_cast_run(backend, k, v);
     }
 #endif
     // q8_0 KV at DK=512 prefill has only the decomposed path and the WMM path above; supports_op
