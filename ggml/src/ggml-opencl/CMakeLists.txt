@@ -77,6 +77,7 @@ ggml_add_backend_library(${TARGET_NAME}
                          ops/im2col_3d.cpp
                          ops/col2im_1d.cpp
                          ops/pool_1d.cpp
+                         ops/conv_transpose_1d.cpp
                          ops/pool_2d.cpp
                          ops/roll.cpp
                          ops/argmax.cpp
@@ -292,6 +293,7 @@ set(GGML_OPENCL_KERNELS
     im2col_3d_f16
     col2im_1d
     pool_1d
+    conv_transpose_1d
     pool_2d
     roll
     mean

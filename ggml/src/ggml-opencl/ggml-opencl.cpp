@@ -7808,6 +7808,9 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
         }
         case GGML_OP_ROLL:
             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op);
+        case GGML_OP_CONV_TRANSPOSE_1D:
+            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
         case GGML_OP_POOL_2D: {
             const int32_t mode = ggml_get_op_params_i32(op, 0);
             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
@@ -9200,6 +9203,12 @@ bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor
                 return false;
             }
             func = ggml_cl_pool_1d;
+            break;
+        case GGML_OP_CONV_TRANSPOSE_1D:
+            if (!any_on_device) {
+                return false;
+            }
+            func = ggml_cl_conv_transpose_1d;
             break;
         case GGML_OP_POOL_2D:
             if (!any_on_device) {

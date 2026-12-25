@@ -968,6 +968,7 @@ struct ggml_backend_opencl_context {
     ggml_opencl_col2im_1d_kernels col2im_1d = {};
     cl_kernel kernel_pool_1d_f32 = nullptr;
     cl_kernel kernel_pool_1d_max_f32 = nullptr;
+    cl_kernel kernel_conv_transpose_1d_f32 = nullptr;
     cl_kernel kernel_pool_2d_f32 = nullptr;
     cl_kernel kernel_pool_2d_max_128_f32 = nullptr;
     cl_kernel kernel_sum_f32 = nullptr;
