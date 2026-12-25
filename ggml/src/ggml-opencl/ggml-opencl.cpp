@@ -1054,6 +1054,9 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     if (const char * env = getenv("GGML_OPENCL_FUSE_CLAMP")) {
         backend_ctx->fuse_clamp = atoi(env) != 0;
     }
+    if (const char * env = getenv("GGML_OPENCL_FUSE_FA_CAST")) {
+        backend_ctx->fuse_fa_cast = atoi(env) != 0;
+    }
     if (const char * env = getenv("GGML_OPENCL_FUSE_GLU_Q8_ACT")) {
         backend_ctx->fuse_glu_q8_act = atoi(env) != 0;
     }
@@ -1412,6 +1415,62 @@ static void ggml_opencl_mark_q8_act_reuse(ggml_backend_opencl_context * backend_
     }
 }
 #endif
+
+// An f32 -> f16 cast (ggml_cast) whose only reader is a FLASH_ATTN_EXT, as K or V, directly or
+// through one view: the node is skipped and the flash attention reads the f32 source (see
+// ggml_cl_fa_cast_fold).
+static void ggml_opencl_mark_fa_cast_folds(ggml_backend_opencl_context * backend_ctx, const struct ggml_cgraph * cgraph,
+                                           std::vector<char> & skip_node) {
+    // backwards: a later cast that is folded writes nothing, which matters to the checks of an earlier one
+    for (int i = cgraph->n_nodes - 1; i >= 0; --i) {
+        const ggml_tensor * cpy = cgraph->nodes[i];
+        if (cpy->op != GGML_OP_CPY || skip_node[i] || cpy->type != GGML_TYPE_F16 || cpy->src[1] != cpy ||
+            cpy->view_src != nullptr || (cpy->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+            (cpy->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+            continue;
+        }
+        const ggml_tensor * src = cpy->src[0];
+        // a cast lists itself as a source: one more use than its readers
+        if (src->type != GGML_TYPE_F32 || !ggml_is_contiguous(cpy) || !ggml_is_contiguous(src) ||
+            !ggml_are_same_shape(cpy, src) || !ggml_node_has_n_uses(cgraph, i, 2)) {
+            continue;
+        }
+        const ggml_tensor * read = cpy;
+        int r = ggml_opencl_next_reader(cgraph, i, cpy);
+        if (r >= 0 && (cgraph->nodes[r]->op == GGML_OP_PERMUTE || cgraph->nodes[r]->op == GGML_OP_VIEW ||
+                       cgraph->nodes[r]->op == GGML_OP_RESHAPE || cgraph->nodes[r]->op == GGML_OP_TRANSPOSE)) {
+            const ggml_tensor * view = cgraph->nodes[r];
+            if (view->view_src != cpy || (view->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, r) != 1) {
+                continue;
+            }
+            read = view;
+            r = ggml_opencl_next_reader(cgraph, r, view);
+        }
+        if (r < 0) {
+            continue;
+        }
+        const ggml_tensor * fa = cgraph->nodes[r];
+        if (fa->op != GGML_OP_FLASH_ATTN_EXT || (fa->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || fa->src[0] == read ||
+            fa->src[3] == read || fa->src[4] == read || ((fa->src[1] == read) == (fa->src[2] == read))) {
+            continue;
+        }
+        // the source now has to live until the flash attention, which reads it all before it writes
+        bool safe = true;
+        for (int k = i + 1; k < r && safe; ++k) {
+            const ggml_tensor * n = cgraph->nodes[k];
+            if (skip_node[k] || ggml_is_empty(n) || n->op == GGML_OP_NONE || n->op == GGML_OP_RESHAPE ||
+                n->op == GGML_OP_VIEW || n->op == GGML_OP_PERMUTE || n->op == GGML_OP_TRANSPOSE) {
+                continue;
+            }
+            safe = !ggml_cl_tensors_overlap(n, src);
+        }
+        if (!safe) {
+            continue;
+        }
+        backend_ctx->fa_cast_folds.push_back({ cpy, false, false });
+        skip_node[i] = 1;
+    }
+}
 
 // Detect the MoE combine epilogue: router-weight MUL ([n_embd,k,nt] * [1,k,nt]) followed
 // by k VIEWs of it and a (k-1)-long ADD reduction chain producing [n_embd, nt]. When it
@@ -1884,7 +1943,12 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
     backend_ctx->q8_act_live.mem = nullptr;
     backend_ctx->q8_act_reuse_ok = false;
     backend_ctx->glu_folds.clear();
+    backend_ctx->fa_cast_folds.clear();
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+    if (!backend_ctx->disable_fusion && backend_ctx->fuse_fa_cast &&
+        backend_ctx->fa.kernel_repack_k_for_wmm_f32 != nullptr && backend_ctx->fa.kernel_repack_v_for_wmm_f32 != nullptr) {
+        ggml_opencl_mark_fa_cast_folds(backend_ctx, cgraph, skip_node);
+    }
     if (!backend_ctx->disable_fusion && backend_ctx->fuse_glu_q8_act &&
         backend_ctx->mul_mat.kernel_quant_a_q8_1_geglu != nullptr) {
         ggml_opencl_mark_glu_folds(backend_ctx, cgraph, skip_node);
@@ -2066,6 +2130,12 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
         }
     }
     backend_ctx->glu_folds.clear();
+    for (const ggml_cl_fa_cast_fold & f : backend_ctx->fa_cast_folds) {
+        if (!f.done) {
+            GGML_ABORT("%s: cast %s was folded into a flash attention that did not read it", __func__, f.cpy->name);
+        }
+    }
+    backend_ctx->fa_cast_folds.clear();
     backend_ctx->q8_act_reuse.clear();
     backend_ctx->q8_act_live.mem = nullptr;
     backend_ctx->q8_act_reuse_ok = false;

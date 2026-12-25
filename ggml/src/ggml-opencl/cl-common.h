@@ -228,6 +228,15 @@ struct ggml_cl_src_read {
     float    hi;
 };
 
+// An f32 -> f16 cast (CPY) read only by a FLASH_ATTN_EXT as its K or V: the node is skipped. The
+// library prefill repacks K and V anyway and does it straight from the f32 source; any other
+// flash attention path runs the cast first. Marked per graph by ggml_opencl_mark_fa_cast_folds.
+struct ggml_cl_fa_cast_fold {
+    const ggml_tensor * cpy;  // the cast's f16 result
+    bool cast;                // the cast was run after all
+    bool done;                // repacked from the source, or cast
+};
+
 // A split GEGLU whose only reader is an int8 q8_0 GEMM: the GEMM's activation quantizer computes
 // gelu(g) * u while it loads and the GLU node is skipped. Marked per graph by ggml_opencl_mark_glu_folds.
 struct ggml_cl_glu_fold {
@@ -298,6 +307,8 @@ struct ggml_opencl_fa_kernels {
     cl_kernel kernel_repack_k_for_wmm    = nullptr;
     cl_kernel kernel_repack_v_for_wmm    = nullptr;
     cl_kernel kernel_repack_mask_for_wmm = nullptr;
+    cl_kernel kernel_repack_k_for_wmm_f32 = nullptr;
+    cl_kernel kernel_repack_v_for_wmm_f32 = nullptr;
 #endif
 
     // f16 Q / f16 KV
@@ -553,6 +564,8 @@ struct ggml_backend_opencl_context {
     bool fuse_gdn_state = true;                  // opt-out GGML_OPENCL_FUSE_GDN_STATE=0 (gated_delta_net reads its input state from the cache)
     bool fuse_clamp = true;                      // opt-out GGML_OPENCL_FUSE_CLAMP=0 (a CLAMP applied by the op that reads it)
     std::vector<ggml_cl_clamp_fold> clamp_folds; // this graph's folded CLAMPs
+    bool fuse_fa_cast = true;                    // opt-out GGML_OPENCL_FUSE_FA_CAST=0 (an f32 -> f16 cast of K / V read straight by the library flash attention prefill)
+    std::vector<ggml_cl_fa_cast_fold> fa_cast_folds; // this graph's folded K / V casts, last node first
     bool fuse_glu_q8_act = true;                 // opt-out GGML_OPENCL_FUSE_GLU_Q8_ACT=0 (a split GEGLU computed by the activation quantizer of the int8 q8_0 GEMM that reads it)
     std::vector<ggml_cl_glu_fold> glu_folds;     // this graph's folded GEGLUs
     bool share_q8_act = true;                    // opt-out GGML_OPENCL_SHARE_Q8_ACT=0 (one activation quantization for the int8 q8_0 GEMMs that read the same input)
