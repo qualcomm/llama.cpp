@@ -228,6 +228,13 @@ struct ggml_cl_src_read {
     float    hi;
 };
 
+// A split GEGLU whose only reader is an int8 q8_0 GEMM: the GEMM's activation quantizer computes
+// gelu(g) * u while it loads and the GLU node is skipped. Marked per graph by ggml_opencl_mark_glu_folds.
+struct ggml_cl_glu_fold {
+    const ggml_tensor * glu;
+    bool  used;
+};
+
 // The q8_1 activation the last int8 q8_0 GEMM left in prealloc_moe_qa / prealloc_moe_da: what it
 // was quantized from. A following GEMM that reads the same activation with the same bounds (the
 // Q/K/V or gate/up projections of one layer) reuses it instead of quantizing again.
@@ -243,6 +250,8 @@ struct ggml_cl_q8_act_live {
 
 struct ggml_backend_opencl_context;
 ggml_cl_src_read ggml_cl_read_src(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t);
+// the folded GEGLU that t is, or is the folded CLAMP of; nullptr when there is none
+const ggml_tensor * ggml_cl_read_glu(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t);
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 void ggml_cl_adreno_xmem_attn_release_scratch(ggml_backend_opencl_context * backend_ctx);
 #endif
@@ -544,6 +553,8 @@ struct ggml_backend_opencl_context {
     bool fuse_gdn_state = true;                  // opt-out GGML_OPENCL_FUSE_GDN_STATE=0 (gated_delta_net reads its input state from the cache)
     bool fuse_clamp = true;                      // opt-out GGML_OPENCL_FUSE_CLAMP=0 (a CLAMP applied by the op that reads it)
     std::vector<ggml_cl_clamp_fold> clamp_folds; // this graph's folded CLAMPs
+    bool fuse_glu_q8_act = true;                 // opt-out GGML_OPENCL_FUSE_GLU_Q8_ACT=0 (a split GEGLU computed by the activation quantizer of the int8 q8_0 GEMM that reads it)
+    std::vector<ggml_cl_glu_fold> glu_folds;     // this graph's folded GEGLUs
     bool share_q8_act = true;                    // opt-out GGML_OPENCL_SHARE_Q8_ACT=0 (one activation quantization for the int8 q8_0 GEMMs that read the same input)
     std::vector<const ggml_tensor *> q8_act_reuse; // this graph's MUL_MATs that may reuse the previous one's quantized activation
     ggml_cl_q8_act_live q8_act_live;             // what prealloc_moe_qa / da hold, mem == nullptr when unknown

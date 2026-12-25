@@ -381,6 +381,27 @@ ggml_cl_src_read ggml_cl_read_src(ggml_backend_opencl_context * backend_ctx, con
     return { e->data_device, e->offset + t->view_offs, -INFINITY, INFINITY };
 }
 
+const ggml_tensor * ggml_cl_read_glu(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t) {
+    if (backend_ctx->glu_folds.empty()) {
+        return nullptr;
+    }
+    if (t->op == GGML_OP_CLAMP) {
+        for (const ggml_cl_clamp_fold & f : backend_ctx->clamp_folds) {
+            if (f.clamp == t) {
+                t = t->src[0];
+                break;
+            }
+        }
+    }
+    for (ggml_cl_glu_fold & f : backend_ctx->glu_folds) {
+        if (f.glu == t) {
+            f.used = true;
+            return t;
+        }
+    }
+    return nullptr;
+}
+
 bool use_adreno_kernels(const ggml_backend_opencl_context *backend_ctx, const ggml_tensor *tensor) {
     int64_t threshold_ne0 = 512;
     int64_t threshold_ne1 = 512;

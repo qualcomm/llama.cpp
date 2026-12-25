@@ -1054,6 +1054,9 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     if (const char * env = getenv("GGML_OPENCL_FUSE_CLAMP")) {
         backend_ctx->fuse_clamp = atoi(env) != 0;
     }
+    if (const char * env = getenv("GGML_OPENCL_FUSE_GLU_Q8_ACT")) {
+        backend_ctx->fuse_glu_q8_act = atoi(env) != 0;
+    }
     if (const char * env = getenv("GGML_OPENCL_SHARE_Q8_ACT")) {
         backend_ctx->share_q8_act = atoi(env) != 0;
     }
@@ -1255,6 +1258,87 @@ static void ggml_opencl_mark_clamp_folds(ggml_backend_opencl_context * backend_c
 }
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+// A split GEGLU read only by an int8 q8_0 GEMM (the FFN down projection, directly or through its
+// folded input CLAMP) is computed by that GEMM's activation quantizer: the f32 product is never
+// stored. Runs after ggml_opencl_mark_clamp_folds.
+static void ggml_opencl_mark_glu_folds(ggml_backend_opencl_context * backend_ctx, const struct ggml_cgraph * cgraph,
+                                       std::vector<char> & skip_node) {
+    auto folded_clamp = [&](const ggml_tensor * t) {
+        for (const ggml_cl_clamp_fold & f : backend_ctx->clamp_folds) {
+            if (f.clamp == t) {
+                return true;
+            }
+        }
+        return false;
+    };
+    for (int i = 1; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * glu = cgraph->nodes[i];
+        if (glu->op != GGML_OP_GLU || skip_node[i] || ggml_get_glu_op(glu) != GGML_GLU_OP_GEGLU ||
+            glu->type != GGML_TYPE_F32 || glu->src[1] == nullptr || glu->src[0] == glu->src[1] ||
+            (glu->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (glu->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+            !ggml_is_contiguous(glu) || glu->ne[2] != 1 || glu->ne[3] != 1 || glu->ne[0] % 32 != 0 ||
+            !ggml_node_has_n_uses(cgraph, i, 1)) {
+            continue;
+        }
+        // a fused dispatch that starts at a MUL_MAT right before the GLU would compute it there
+        if (cgraph->nodes[i - 1]->op == GGML_OP_MUL_MAT || cgraph->nodes[i - 1]->op == GGML_OP_MUL_MAT_ID) {
+            continue;
+        }
+        // both operands laid out as the product is: the quantizer walks all three as [N, K] blocks
+        bool ok = true;
+        const ggml_tensor * opnd[2];
+        for (int s = 0; s < 2; ++s) {
+            const ggml_tensor * t = glu->src[s];
+            if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !ggml_are_same_shape(t, glu)) {
+                ok = false;
+            }
+            // read through a folded CLAMP as ggml_cl_read_src does
+            opnd[s] = (t->op == GGML_OP_CLAMP && folded_clamp(t)) ? t->src[0] : t;
+            if (t->op != GGML_OP_CLAMP && t->view_src != nullptr) {
+                ok = false;
+            }
+        }
+        if (!ok) {
+            continue;
+        }
+        // the reader: the GEMM, or the folded CLAMP in front of it
+        int r = ggml_opencl_next_reader(cgraph, i, glu);
+        const ggml_tensor * read = glu;
+        if (r >= 0 && cgraph->nodes[r]->op == GGML_OP_CLAMP) {
+            if (!skip_node[r] || !folded_clamp(cgraph->nodes[r])) {
+                continue;
+            }
+            read = cgraph->nodes[r];
+            r = ggml_opencl_next_reader(cgraph, r, read);
+        }
+        if (r < 0) {
+            continue;
+        }
+        const ggml_tensor * mm = cgraph->nodes[r];
+        if (mm->op != GGML_OP_MUL_MAT || skip_node[r] || (mm->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+            mm->src[1] != read || mm->src[0] == read || ggml_cl_mul_mat_q8_0_int8_path(backend_ctx, mm) == 0) {
+            continue;
+        }
+        // the operands now have to live until the GEMM: nothing before it may write over them
+        // (the GEMM itself reads them all before it writes)
+        for (int k = i + 1; k < r && ok; ++k) {
+            const ggml_tensor * n = cgraph->nodes[k];
+            if (skip_node[k] || ggml_is_empty(n) || n->op == GGML_OP_NONE || n->op == GGML_OP_RESHAPE ||
+                n->op == GGML_OP_VIEW || n->op == GGML_OP_PERMUTE || n->op == GGML_OP_TRANSPOSE) {
+                continue;
+            }
+            if (ggml_cl_tensors_overlap(n, opnd[0]) || ggml_cl_tensors_overlap(n, opnd[1])) {
+                ok = false;
+            }
+        }
+        if (!ok) {
+            continue;
+        }
+        backend_ctx->glu_folds.push_back({ glu, false });
+        skip_node[i] = 1;
+    }
+}
+
 // The int8 q8_0 GEMMs quantize their activation first. Projections that read one input with the
 // same bounds (Q/K/V, gate/up) would quantize it once each: mark every such MUL_MAT after the
 // first, it reuses the quantized activation the previous one left in the scratch buffers.
@@ -1799,7 +1883,12 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
     backend_ctx->q8_act_reuse.clear();
     backend_ctx->q8_act_live.mem = nullptr;
     backend_ctx->q8_act_reuse_ok = false;
+    backend_ctx->glu_folds.clear();
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+    if (!backend_ctx->disable_fusion && backend_ctx->fuse_glu_q8_act &&
+        backend_ctx->mul_mat.kernel_quant_a_q8_1_geglu != nullptr) {
+        ggml_opencl_mark_glu_folds(backend_ctx, cgraph, skip_node);
+    }
     if (!backend_ctx->disable_fusion && backend_ctx->share_q8_act) {
         ggml_opencl_mark_q8_act_reuse(backend_ctx, cgraph, skip_node);
     }
@@ -1971,6 +2060,12 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
         }
     }
     backend_ctx->clamp_folds.clear();
+    for (const ggml_cl_glu_fold & f : backend_ctx->glu_folds) {
+        if (!f.used) {
+            GGML_ABORT("%s: GLU %s was folded into a GEMM that did not compute it", __func__, f.glu->name);
+        }
+    }
+    backend_ctx->glu_folds.clear();
     backend_ctx->q8_act_reuse.clear();
     backend_ctx->q8_act_live.mem = nullptr;
     backend_ctx->q8_act_reuse_ok = false;

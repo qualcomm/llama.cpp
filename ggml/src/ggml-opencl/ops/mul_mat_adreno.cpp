@@ -2568,6 +2568,7 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
         cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
         CL_CHECK((backend_ctx->mul_mat.kernel_quant_a_q8_1 = clCreateKernel(prog, "kernel_quant_a_q8_1", &err), err));
         CL_CHECK((backend_ctx->mul_mat.kernel_quant_a_q8_1_clamp = clCreateKernel(prog, "kernel_quant_a_q8_1_clamp", &err), err));
+        CL_CHECK((backend_ctx->mul_mat.kernel_quant_a_q8_1_geglu = clCreateKernel(prog, "kernel_quant_a_q8_1_geglu", &err), err));
         if (use_adreno_bin_kernels(backend_ctx)) {
             CL_CHECK((backend_ctx->mul_mat.kernel_quant_b_q8_1_dp4a_a7 = clCreateKernel(prog, "kernel_quant_b_q8_1_dp4a_a7", &err), err));
             ggml_cl_a7_dp4a_gemm & g_q4_0 = backend_ctx->mul_mat.a7_dp4a_q4_0;
@@ -7039,6 +7040,57 @@ static bool ggml_cl_q8_act_reuse(ggml_backend_opencl_context * backend_ctx, cons
     return same;
 }
 
+// Quantizes the [N, K] f32 activation of an int8 q8_0 GEMM into prealloc_moe_qa / da / sa (already
+// allocated): src1 through act (a folded CLAMP applied), or gelu(g) * u when src1 is a folded GEGLU.
+// Skipped when the buffers already hold it.
+static void ggml_cl_q8_act_quantize(ggml_backend_t backend, const ggml_tensor * src1, const ggml_cl_src_read & act, cl_mem a_sub,
+                                    size_t n_blocks, int n, int k, int path, const ggml_tensor * dst) {
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+    const ggml_tensor * glu = ggml_cl_read_glu(backend_ctx, src1);
+    const cl_int tb = (cl_int) n_blocks;
+    cl_kernel qk;
+    if (glu != nullptr) {
+        const ggml_cl_src_read r0 = ggml_cl_read_src(backend_ctx, glu->src[0]);
+        const ggml_cl_src_read r1 = ggml_cl_read_src(backend_ctx, glu->src[1]);
+        qk = backend_ctx->mul_mat.kernel_quant_a_q8_1_geglu;
+        CL_CHECK(clSetKernelArg(qk,  0, sizeof(cl_mem),   &r0.mem));
+        CL_CHECK(clSetKernelArg(qk,  1, sizeof(cl_ulong), &r0.offset));
+        CL_CHECK(clSetKernelArg(qk,  2, sizeof(cl_mem),   &r1.mem));
+        CL_CHECK(clSetKernelArg(qk,  3, sizeof(cl_ulong), &r1.offset));
+        CL_CHECK(clSetKernelArg(qk,  4, sizeof(cl_mem),   &backend_ctx->prealloc_moe_qa.buffer));
+        CL_CHECK(clSetKernelArg(qk,  5, sizeof(cl_mem),   &backend_ctx->prealloc_moe_da.buffer));
+        CL_CHECK(clSetKernelArg(qk,  6, sizeof(cl_mem),   &backend_ctx->prealloc_moe_sa.buffer));
+        CL_CHECK(clSetKernelArg(qk,  7, sizeof(cl_int),   &tb));
+        CL_CHECK(clSetKernelArg(qk,  8, sizeof(float),    &r0.lo));
+        CL_CHECK(clSetKernelArg(qk,  9, sizeof(float),    &r0.hi));
+        CL_CHECK(clSetKernelArg(qk, 10, sizeof(float),    &r1.lo));
+        CL_CHECK(clSetKernelArg(qk, 11, sizeof(float),    &r1.hi));
+        CL_CHECK(clSetKernelArg(qk, 12, sizeof(float),    &act.lo));
+        CL_CHECK(clSetKernelArg(qk, 13, sizeof(float),    &act.hi));
+    } else {
+        const bool clamped = act.lo != -INFINITY || act.hi != INFINITY;
+        qk = clamped ? backend_ctx->mul_mat.kernel_quant_a_q8_1_clamp : backend_ctx->mul_mat.kernel_quant_a_q8_1;
+        CL_CHECK(clSetKernelArg(qk, 0, sizeof(cl_mem), &a_sub));
+        CL_CHECK(clSetKernelArg(qk, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
+        CL_CHECK(clSetKernelArg(qk, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
+        CL_CHECK(clSetKernelArg(qk, 3, sizeof(cl_mem), &backend_ctx->prealloc_moe_sa.buffer));
+        CL_CHECK(clSetKernelArg(qk, 4, sizeof(cl_int), &tb));
+        if (clamped) {
+            CL_CHECK(clSetKernelArg(qk, 5, sizeof(float), &act.lo));
+            CL_CHECK(clSetKernelArg(qk, 6, sizeof(float), &act.hi));
+        }
+    }
+    size_t q_local[1]  = { 64 };
+    size_t q_global[1] = { (size_t)(((n_blocks + 63) / 64) * 64) };
+    if (glu != nullptr) {
+        // 8 work-items per block
+        q_global[0] = (size_t)(((n_blocks + 7) / 8) * 64);
+    }
+    if (!ggml_cl_q8_act_reuse(backend_ctx, act, n, k, path)) {
+        backend_ctx->enqueue_ndrange_kernel(qk, 1, q_global, q_local, dst);
+    }
+}
+
 int ggml_cl_mul_mat_q8_0_int8_path(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -7271,23 +7323,7 @@ void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             backend_ctx->prealloc_moe_da.allocate(context, n_blocks_pad * sizeof(cl_half));
             backend_ctx->prealloc_moe_sa.allocate(context, n_blocks_pad * sizeof(cl_half));
 
-            cl_int tb = (cl_int)n_blocks;
-            const bool clamped = act.lo != -INFINITY || act.hi != INFINITY;
-            cl_kernel qk = clamped ? backend_ctx->mul_mat.kernel_quant_a_q8_1_clamp : backend_ctx->mul_mat.kernel_quant_a_q8_1;
-            CL_CHECK(clSetKernelArg(qk, 0, sizeof(cl_mem), &a_sub));
-            CL_CHECK(clSetKernelArg(qk, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
-            CL_CHECK(clSetKernelArg(qk, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
-            CL_CHECK(clSetKernelArg(qk, 3, sizeof(cl_mem), &backend_ctx->prealloc_moe_sa.buffer));
-            CL_CHECK(clSetKernelArg(qk, 4, sizeof(cl_int), &tb));
-            if (clamped) {
-                CL_CHECK(clSetKernelArg(qk, 5, sizeof(float), &act.lo));
-                CL_CHECK(clSetKernelArg(qk, 6, sizeof(float), &act.hi));
-            }
-            size_t q_local[1]  = { 64 };
-            size_t q_global[1] = { (size_t)(((n_blocks + 63) / 64) * 64) };
-            if (!ggml_cl_q8_act_reuse(backend_ctx, act, N, K, int8_path)) {
-                backend_ctx->enqueue_ndrange_kernel(qk, 1, q_global, q_local, dst);
-            }
+            ggml_cl_q8_act_quantize(backend, src1, act, a_sub, n_blocks, N, K, int8_path, dst);
 
             cl_mem q_img = nullptr;
             img_fmt = { CL_R, CL_UNSIGNED_INT32 };
@@ -7351,23 +7387,7 @@ void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             backend_ctx->prealloc_moe_da.allocate(context, n_blocks * sizeof(cl_half));
             backend_ctx->prealloc_moe_sa.allocate(context, n_blocks * sizeof(cl_half));
 
-            cl_int tb = (cl_int)n_blocks;
-            const bool clamped = act.lo != -INFINITY || act.hi != INFINITY;
-            cl_kernel qk = clamped ? backend_ctx->mul_mat.kernel_quant_a_q8_1_clamp : backend_ctx->mul_mat.kernel_quant_a_q8_1;
-            CL_CHECK(clSetKernelArg(qk, 0, sizeof(cl_mem), &a_sub));
-            CL_CHECK(clSetKernelArg(qk, 1, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
-            CL_CHECK(clSetKernelArg(qk, 2, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
-            CL_CHECK(clSetKernelArg(qk, 3, sizeof(cl_mem), &backend_ctx->prealloc_moe_sa.buffer));
-            CL_CHECK(clSetKernelArg(qk, 4, sizeof(cl_int), &tb));
-            if (clamped) {
-                CL_CHECK(clSetKernelArg(qk, 5, sizeof(float), &act.lo));
-                CL_CHECK(clSetKernelArg(qk, 6, sizeof(float), &act.hi));
-            }
-            size_t q_local[1]  = { 64 };
-            size_t q_global[1] = { (size_t)(((n_blocks + 63) / 64) * 64) };
-            if (!ggml_cl_q8_act_reuse(backend_ctx, act, N, K, int8_path)) {
-                backend_ctx->enqueue_ndrange_kernel(qk, 1, q_global, q_local, dst);
-            }
+            ggml_cl_q8_act_quantize(backend, src1, act, a_sub, n_blocks, N, K, int8_path, dst);
 
             // optional weight texture, the same CL_R/UINT32 view, width M*K/4
             cl_mem q8_q_img = nullptr;
