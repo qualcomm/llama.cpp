@@ -544,6 +544,19 @@ struct ggml_cl_src_read {
     float    hi;
 };
 
+// The q8_1 activation the last int8 q8_0 GEMM left in prealloc_moe_qa / prealloc_moe_da: what it
+// was quantized from. A following GEMM that reads the same activation with the same bounds (the
+// Q/K/V or gate/up projections of one layer) reuses it instead of quantizing again.
+struct ggml_cl_q8_act_live {
+    cl_mem   mem    = nullptr;
+    cl_ulong offset = 0;
+    float    lo     = 0.0f;
+    float    hi     = 0.0f;
+    int      n      = 0;
+    int      k      = 0;
+    int      path   = 0;
+};
+
 struct ggml_backend_opencl_context;
 
 struct ggml_backend_opencl_context;
@@ -1080,6 +1093,11 @@ struct ggml_backend_opencl_context {
     bool fuse_gdn_state = true;      // opt-out GGML_OPENCL_FUSE_GDN_STATE=0 (read the input state from the cache)
     bool fuse_clamp = true;                      // opt-out GGML_OPENCL_FUSE_CLAMP=0 (a CLAMP applied by the op that reads it)
     std::vector<ggml_cl_clamp_fold> clamp_folds; // this graph's folded CLAMPs
+    bool share_q8_act = true;                    // opt-out GGML_OPENCL_SHARE_Q8_ACT=0 (one activation quantization for the int8 q8_0 GEMMs that read the same input)
+    std::vector<const ggml_tensor *> q8_act_reuse; // this graph's MUL_MATs that may reuse the previous one's quantized activation
+    ggml_cl_q8_act_live q8_act_live;             // what prealloc_moe_qa / da hold, mem == nullptr when unknown
+    bool q8_act_reuse_ok = false;                // the MUL_MAT being dispatched is in q8_act_reuse
+    bool q8_act_quantized = false;               // the last MUL_MAT / MUL_MAT_ID dispatch went through the q8_1 quantizer
     bool fuse_cpy_slots = true;      // opt-out GGML_OPENCL_FUSE_CPY_SLOTS=0 (offset-stepped cpy run in one launch)
     bool fuse_mm_gelu = false;       // opt-IN GGML_OPENCL_FUSE_MM_GELU=1 (not byte-identical: scalar vs vector tanh)
     bool fuse_mm_glu = true;         // opt-out GGML_OPENCL_FUSE_MM_GLU=0 (byte-identical gate+up GEMV + GLU, q4_K FFN)
