@@ -137,6 +137,60 @@ struct test_rope_set_rows : public test_case {
 };
 
 // GGML_OP_RMS_NORM with optional GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW and GGML_OP_SET_ROWS
+// rms_norm -> mul -> two neox ropes on disjoint dim ranges (2D rope, gemma-4 vision)
+struct test_rms_norm_mul_rope_2d : public test_case {
+    const std::array<int64_t, 4> ne;
+    const int n_dims;
+    const int offs_a;
+    const int offs_b;
+    const float freq_base;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM_MUL_ROPE_2D";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR5(ne, n_dims, offs_a, offs_b, freq_base);
+    }
+
+    test_rms_norm_mul_rope_2d(std::array<int64_t, 4> ne, int n_dims, int offs_a, int offs_b, float freq_base = 100.0f)
+        : ne(ne), n_dims(n_dims), offs_a(offs_a), offs_b(offs_b), freq_base(freq_base) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        ggml_tensor * pos_a = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, ne[2]);
+        ggml_tensor * pos_b = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, ne[2]);
+
+        a = ggml_rms_norm(ctx, a, 1e-6f);
+        a = ggml_mul(ctx, a, w);
+        a = ggml_rope_ext(ctx, a, pos_a, nullptr, n_dims, GGML_ROPE_TYPE_NEOX, 0, freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+        a = ggml_rope_set_offset(a, offs_a);
+        a = ggml_rope_ext(ctx, a, pos_b, nullptr, n_dims, GGML_ROPE_TYPE_NEOX, 0, freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+        a = ggml_rope_set_offset(a, offs_b);
+
+        ggml_set_name(a, "out");
+        return a;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (size_t i = 0; i < data.size(); i++) {
+                    data[i] = rand() % 64;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 struct test_rms_norm_mul_rope : public test_case {
     const std::array<int64_t, 4> ne;
     const float eps;
@@ -4480,6 +4534,13 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         }
     }
     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, {4, 1, 65536, 1}, 1e-6f, false, false));
+
+    test_cases.emplace_back(new test_rms_norm_mul_rope_2d({ 64, 12, 37, 1}, 32,  0, 32));
+    test_cases.emplace_back(new test_rms_norm_mul_rope_2d({ 64,  3,  5, 2}, 32, 32,  0));
+    test_cases.emplace_back(new test_rms_norm_mul_rope_2d({128,  4,  9, 1}, 64,  0, 64, 10000.0f));
+    test_cases.emplace_back(new test_rms_norm_mul_rope_2d({128,  2,  5, 1}, 32,  0, 64));
+    test_cases.emplace_back(new test_rms_norm_mul_rope_2d({ 64,  2,  5, 1}, 32,  0, 16)); // overlapping, not fused
+    test_cases.emplace_back(new test_rms_norm_mul_rope_2d({ 32,  2,  5, 1}, 16,  0, 16)); // row too short to fuse
 
     for (uint32_t n : {1, 127, 129, 511, 513, 2816, 4096, 16385}) {
         test_cases.emplace_back(new test_rms_norm_mul_rope({n, 3, 2, 1}, 1e-6f, false, false, true, GGML_ROPE_TYPE_NORMAL, true, false));
