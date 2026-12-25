@@ -1134,6 +1134,8 @@ void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
 // whether ggml_cl_mul_mat runs this MUL_MAT as a q8_0 int8 GEMM whose activation goes through
 // kernel_quant_a_q8_1, which can then apply a CLAMP folded into src1
 bool ggml_cl_mul_mat_q8_0_quantizes_src1(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * dst);
+// the int8 GEMM path of that MUL_MAT (1 = library, 2 = dense), 0 when it does not quantize src1
+int ggml_cl_mul_mat_q8_0_int8_path(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * dst);
 void ggml_cl_mul_mat_q4_K_f32_adreno(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_mul_mat_q5_K_f32_adreno(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);

@@ -1054,6 +1054,9 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     if (const char * env = getenv("GGML_OPENCL_FUSE_CLAMP")) {
         backend_ctx->fuse_clamp = atoi(env) != 0;
     }
+    if (const char * env = getenv("GGML_OPENCL_SHARE_Q8_ACT")) {
+        backend_ctx->share_q8_act = atoi(env) != 0;
+    }
     if (const char * env = getenv("GGML_OPENCL_FUSE_GDN_CACHE")) {
         backend_ctx->fuse_gdn_cache = atoi(env) != 0;
     }
@@ -1250,6 +1253,81 @@ static void ggml_opencl_mark_clamp_folds(ggml_backend_opencl_context * backend_c
         skip_node[i] = 1;
     }
 }
+
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+// The int8 q8_0 GEMMs quantize their activation first. Projections that read one input with the
+// same bounds (Q/K/V, gate/up) would quantize it once each: mark every such MUL_MAT after the
+// first, it reuses the quantized activation the previous one left in the scratch buffers.
+static void ggml_opencl_mark_q8_act_reuse(ggml_backend_opencl_context * backend_ctx, const struct ggml_cgraph * cgraph,
+                                          const std::vector<char> & skip_node) {
+    // the tensor a MUL_MAT's activation is read from and its bounds, as ggml_cl_read_src resolves it
+    auto resolve = [&](const ggml_tensor * t, float & lo, float & hi) -> const ggml_tensor * {
+        lo = -INFINITY;
+        hi = INFINITY;
+        if (t->op == GGML_OP_CLAMP) {
+            for (const ggml_cl_clamp_fold & f : backend_ctx->clamp_folds) {
+                if (f.clamp == t) {
+                    lo = f.lo;
+                    hi = f.hi;
+                    return t->src[0];
+                }
+            }
+        } else if (t->view_src != nullptr && t->view_src->op == GGML_OP_CLAMP) {
+            for (const ggml_cl_clamp_fold & f : backend_ctx->clamp_folds) {
+                if (f.clamp == t->view_src) {
+                    return nullptr; // a view of a folded CLAMP: not shared
+                }
+            }
+        }
+        return t;
+    };
+
+    int                 prev      = -1;
+    int                 prev_path = 0;
+    const ggml_tensor * prev_x    = nullptr;
+    float               prev_lo   = 0.0f;
+    float               prev_hi   = 0.0f;
+    for (int j = 0; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * mm = cgraph->nodes[j];
+        if (mm->op != GGML_OP_MUL_MAT || skip_node[j] || (mm->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+        const int path = ggml_cl_mul_mat_q8_0_int8_path(backend_ctx, mm);
+        if (path == 0) {
+            prev = -1;
+            continue;
+        }
+        float lo, hi;
+        const ggml_tensor * x = resolve(mm->src[1], lo, hi);
+        bool reuse = prev >= 0 && x != nullptr && path == prev_path && x == prev_x && lo == prev_lo && hi == prev_hi;
+        // between the two GEMMs nothing may use the scratch buffers (only the GEMMs do) or write the input
+        for (int k = prev; reuse && k < j; ++k) {
+            const ggml_tensor * n = cgraph->nodes[k];
+            if (k > prev) {
+                if (skip_node[k] || ggml_is_empty(n) || n->op == GGML_OP_NONE || n->op == GGML_OP_RESHAPE ||
+                    n->op == GGML_OP_VIEW || n->op == GGML_OP_PERMUTE || n->op == GGML_OP_TRANSPOSE) {
+                    continue;
+                }
+                if (n->op != GGML_OP_CLAMP && n->op != GGML_OP_RMS_NORM && n->op != GGML_OP_MUL && n->op != GGML_OP_ADD &&
+                    n->op != GGML_OP_ROPE && n->op != GGML_OP_SCALE && n->op != GGML_OP_CPY && n->op != GGML_OP_CONT) {
+                    reuse = false;
+                }
+            }
+            if (ggml_cl_tensors_overlap(n, x)) {
+                reuse = false;
+            }
+        }
+        if (reuse) {
+            backend_ctx->q8_act_reuse.push_back(mm);
+        }
+        prev      = j;
+        prev_path = path;
+        prev_x    = x;
+        prev_lo   = lo;
+        prev_hi   = hi;
+    }
+}
+#endif
 
 // Detect the MoE combine epilogue: router-weight MUL ([n_embd,k,nt] * [1,k,nt]) followed
 // by k VIEWs of it and a (k-1)-long ADD reduction chain producing [n_embd, nt]. When it
@@ -1718,6 +1796,14 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
     if (!backend_ctx->disable_fusion && backend_ctx->fuse_clamp) {
         ggml_opencl_mark_clamp_folds(backend_ctx, cgraph, skip_node);
     }
+    backend_ctx->q8_act_reuse.clear();
+    backend_ctx->q8_act_live.mem = nullptr;
+    backend_ctx->q8_act_reuse_ok = false;
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+    if (!backend_ctx->disable_fusion && backend_ctx->share_q8_act) {
+        ggml_opencl_mark_q8_act_reuse(backend_ctx, cgraph, skip_node);
+    }
+#endif
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
@@ -1737,6 +1823,18 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
 
         if (skip_node[i]) {
             continue;
+        }
+
+        if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
+            // the scratch buffers hold a known activation only while every GEMM since went through the quantizer
+            backend_ctx->q8_act_reuse_ok = std::find(backend_ctx->q8_act_reuse.begin(), backend_ctx->q8_act_reuse.end(), node) !=
+                                           backend_ctx->q8_act_reuse.end();
+            if (!backend_ctx->q8_act_quantized || !backend_ctx->q8_act_reuse_ok) {
+                backend_ctx->q8_act_live.mem = nullptr;
+            }
+            backend_ctx->q8_act_quantized = false;
+        } else {
+            backend_ctx->q8_act_reuse_ok = false;
         }
 
         if (!backend_ctx->disable_fusion && node->op == GGML_OP_MUL_MAT &&
@@ -1873,6 +1971,9 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
         }
     }
     backend_ctx->clamp_folds.clear();
+    backend_ctx->q8_act_reuse.clear();
+    backend_ctx->q8_act_live.mem = nullptr;
+    backend_ctx->q8_act_reuse_ok = false;
 
     return GGML_STATUS_SUCCESS;
 }

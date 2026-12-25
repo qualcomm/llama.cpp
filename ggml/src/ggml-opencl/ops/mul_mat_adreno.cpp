@@ -7025,6 +7025,21 @@ static int ggml_cl_q8_0_int8_gemm_path(const ggml_backend_opencl_context * backe
 }
 
 bool ggml_cl_mul_mat_q8_0_quantizes_src1(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * dst) {
+    return ggml_cl_mul_mat_q8_0_int8_path(backend_ctx, dst) != 0;
+}
+
+// True when prealloc_moe_qa / da already hold this activation and the graph pass marked the
+// MUL_MAT as a reuser; records what the buffers hold after this GEMM either way.
+static bool ggml_cl_q8_act_reuse(ggml_backend_opencl_context * backend_ctx, const ggml_cl_src_read & act, int n, int k, int path) {
+    ggml_cl_q8_act_live & l = backend_ctx->q8_act_live;
+    const bool same = backend_ctx->q8_act_reuse_ok && l.mem != nullptr && l.mem == act.mem && l.offset == act.offset &&
+                      l.lo == act.lo && l.hi == act.hi && l.n == n && l.k == k && l.path == path;
+    l.mem = act.mem; l.offset = act.offset; l.lo = act.lo; l.hi = act.hi; l.n = n; l.k = k; l.path = path;
+    backend_ctx->q8_act_quantized = true;
+    return same;
+}
+
+int ggml_cl_mul_mat_q8_0_int8_path(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
     // the route ggml_cl_mul_mat takes to ggml_cl_mul_mat_q8_0_f32_adreno without copying src1
@@ -7033,9 +7048,9 @@ bool ggml_cl_mul_mat_q8_0_quantizes_src1(const ggml_backend_opencl_context * bac
         src0->ne[2] != 1 || src0->ne[3] != 1 || !ggml_is_contiguous(src1) || src1->ne[2] != 1 ||
         src1->ne[3] != 1 || src0->ne[1] == 0 || src1->ne[1] == 0 ||
         !use_adreno_kernels(backend_ctx, src0) || !enable_adreno_trans_weight(backend_ctx, src0)) {
-        return false;
+        return 0;
     }
-    return ggml_cl_q8_0_int8_gemm_path(backend_ctx, (int)src0->ne[1], (int)src1->ne[1], (int)src0->ne[0]) != 0;
+    return ggml_cl_q8_0_int8_gemm_path(backend_ctx, (int)src0->ne[1], (int)src1->ne[1], (int)src0->ne[0]);
 }
 
 void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -7270,7 +7285,9 @@ void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             }
             size_t q_local[1]  = { 64 };
             size_t q_global[1] = { (size_t)(((n_blocks + 63) / 64) * 64) };
-            backend_ctx->enqueue_ndrange_kernel(qk, 1, q_global, q_local, dst);
+            if (!ggml_cl_q8_act_reuse(backend_ctx, act, N, K, int8_path)) {
+                backend_ctx->enqueue_ndrange_kernel(qk, 1, q_global, q_local, dst);
+            }
 
             cl_mem q_img = nullptr;
             img_fmt = { CL_R, CL_UNSIGNED_INT32 };
@@ -7348,7 +7365,9 @@ void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             }
             size_t q_local[1]  = { 64 };
             size_t q_global[1] = { (size_t)(((n_blocks + 63) / 64) * 64) };
-            backend_ctx->enqueue_ndrange_kernel(qk, 1, q_global, q_local, dst);
+            if (!ggml_cl_q8_act_reuse(backend_ctx, act, N, K, int8_path)) {
+                backend_ctx->enqueue_ndrange_kernel(qk, 1, q_global, q_local, dst);
+            }
 
             // optional weight texture, the same CL_R/UINT32 view, width M*K/4
             cl_mem q8_q_img = nullptr;
