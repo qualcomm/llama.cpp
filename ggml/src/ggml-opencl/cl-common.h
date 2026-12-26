@@ -977,6 +977,7 @@ struct ggml_backend_opencl_context {
     bool has_subgroup_shuffle = false;       // cl_khr_subgroup_shuffle or cl_qcom_subgroup_shuffle
     bool has_qcom_subgroup_shuffle = false;  // specifically cl_qcom_subgroup_shuffle
     bool has_integer_dot_product = false;    // cl_khr_integer_dot_product (dp4a); kernels #ifdef on the same name
+    bool use_q40_gemv_dp4a    = false;       // Adreno 650 with cl_qcom_dot_product8
     int  qcom_int_dot = -1;                  // -1 unknown, 0 no, 1 yes; BUILD-probed, see ggml_cl_qcom_int_dot_ok
     cl_uint compute_units = 0;               // CL_DEVICE_MAX_COMPUTE_UNITS (scale axis for tuning formulas)
     int gen_level = GEN_LEVEL_NONE;          // ordered capability level (see adreno_gen_level); set at init,
