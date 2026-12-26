@@ -746,6 +746,75 @@ struct test_add_rms_norm_mul : public test_case {
     }
 };
 
+// [GGML_OP_ADD (bias row)] + GGML_OP_ADD + GGML_OP_NORM + GGML_OP_MUL + GGML_OP_ADD (fused operation)
+struct test_add_norm_mul_add : public test_case {
+    const std::array<int64_t, 4> ne;
+    const float                  eps;
+    const bool                   bias;  // a bias row is added to the block result before the residual add
+    const bool                   swap;  // the residual add reads the block result second
+    const int                    reuse; // 1: the biased block result has a second reader, 2: w and e are not one row
+
+    ggml_tensor * sum    = nullptr;
+    ggml_tensor * normed = nullptr;
+    ggml_tensor * out    = nullptr;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ADD_NORM_MUL_ADD";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { sum, normed, out }; }
+
+    std::string vars() override { return VARS_TO_STR5(ne, eps, bias, swap, reuse); }
+
+    test_add_norm_mul_add(std::array<int64_t, 4> ne = { 1024, 150, 1, 1 }, float eps = 1e-6f, bool bias = true,
+                          bool swap = false, int reuse = 0) :
+        ne(ne),
+        eps(eps),
+        bias(bias),
+        swap(swap),
+        reuse(reuse) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_tensor * b = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_tensor * c = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        ggml_tensor * w = reuse == 2 ? ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data()) : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        ggml_tensor * e = reuse == 2 ? ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data()) : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        ggml_set_name(a, "a");
+        ggml_set_name(b, "b");
+        ggml_set_name(c, "c");
+        ggml_set_name(w, "w");
+        ggml_set_name(e, "e");
+
+        // the residual stream and a block result computed from it
+        ggml_tensor * x = ggml_scale(ctx, a, 0.5f);
+        ggml_tensor * y = ggml_mul(ctx, x, b);
+        ggml_tensor * t = bias ? ggml_add(ctx, y, c) : y;
+
+        sum = swap ? ggml_add(ctx, x, t) : ggml_add(ctx, t, x);
+        ggml_set_name(sum, "sum");
+        normed = ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, sum, eps), w), e);
+        ggml_set_name(normed, "normed");
+
+        // the residual stream is read again
+        out = ggml_add(ctx, normed, sum);
+        if (reuse == 1) {
+            out = ggml_add(ctx, out, t);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -10.f, 10.f);
+        }
+    }
+};
+
 // GGML_OP_UNARY(RELU) + GGML_OP_SQR (fused operation)
 struct test_relu_sqr : public test_case {
     const ggml_type type;
@@ -4586,6 +4655,19 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             test_cases.emplace_back(new test_add_rms_norm_mul({ n, rows, 1, 1 }, 1e-6f));
         }
         test_cases.emplace_back(new test_add_rms_norm_mul({ n, 2, 3, 1 }, 1e-6f));
+    }
+    // the adds in front of a LayerNorm: widths around the workgroup sizes, a width that is not a multiple of 4
+    for (std::array<int64_t, 4> ne : std::initializer_list<std::array<int64_t, 4>>{
+             { 1024, 150, 1, 1 }, { 1152, 9, 2, 1 }, { 4096, 37, 1, 1 }, { 8192, 3, 1, 1 }, { 64, 5, 4, 3 }, { 32, 3, 1, 1 }, { 1026, 7, 1, 1 } }) {
+        for (bool bias : { false, true }) {
+            for (bool swap : { false, true }) {
+                test_cases.emplace_back(new test_add_norm_mul_add(ne, 1e-6f, bias, swap));
+            }
+        }
+    }
+    for (bool swap : { false, true }) {
+        test_cases.emplace_back(new test_add_norm_mul_add({ 1024, 37, 1, 1 }, 1e-5f, true, swap, 1));
+        test_cases.emplace_back(new test_add_norm_mul_add({ 1024, 37, 1, 1 }, 1e-5f, true, swap, 2));
     }
     for (uint32_t n : {64, 1025}) {
         test_cases.emplace_back(new test_add_add(GGML_TYPE_F32, GGML_TYPE_F32, { n, 5, 4, 3 }, false, false));
