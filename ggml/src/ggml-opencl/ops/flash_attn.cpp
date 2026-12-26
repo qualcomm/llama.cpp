@@ -4199,7 +4199,7 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     auto * ed = (ggml_tensor_extra_cl *) dst->extra;
     const ggml_tensor * sinks = dst->src[4];
     auto * es = sinks ? (ggml_tensor_extra_cl *) sinks->extra : nullptr;
-    // no mask: every row reads one zero row (stride 0), kept across calls
+    // no mask: every row reads one zero row (stride 0), kept across calls; the FA_OPT_MASK build does not read it
     cl_mem   buf_m;
     cl_ulong offm, nbm1;
     if (em) {
