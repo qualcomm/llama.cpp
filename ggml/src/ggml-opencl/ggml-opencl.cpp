@@ -2060,7 +2060,8 @@ static void ggml_opencl_mark_glu_folds(ggml_backend_opencl_context * backend_ctx
         }
         const ggml_tensor * mm = cgraph->nodes[r];
         if (mm->op != GGML_OP_MUL_MAT || skip_node[r] || (mm->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
-            mm->src[1] != read || mm->src[0] == read || ggml_cl_mul_mat_q8_0_int8_path(backend_ctx, mm) == 0 ||
+            mm->src[1] != read || mm->src[0] == read ||
+            (ggml_cl_mul_mat_q8_0_int8_path(backend_ctx, mm) != 1 && ggml_cl_mul_mat_q8_0_int8_path(backend_ctx, mm) != 2) ||
             ggml_opencl_clamp_reader_fused(backend_ctx, cgraph, r)) {
             continue;
         }
