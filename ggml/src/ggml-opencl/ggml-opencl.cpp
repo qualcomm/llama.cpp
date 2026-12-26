@@ -7392,6 +7392,8 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
     // a routing tensor of an earlier graph may share an address with one of this graph
     backend_ctx->moe_reorder_ids = nullptr;
 
+    ggml_cl_flush_writes(backend_ctx);
+
     // One-shot decode-graph dump to discover fusable op adjacencies.
     // GGML_OPENCL_DUMP_GRAPH=1 prints, for each compute node: index, op, name,
     // dims, and the op of each src (producer). Used to find fusion targets.
@@ -8935,6 +8937,8 @@ static void ggml_backend_opencl_buffer_clear(ggml_backend_buffer_t buffer, uint8
 
     cl_command_queue queue = backend_ctx->queue;
 
+    ggml_cl_flush_writes(backend_ctx);
+
     ggml_backend_opencl_buffer_context * ctx = (ggml_backend_opencl_buffer_context *) buffer->context;
     for (cl_mem buf : ctx->buffer) {
         CL_CHECK(clEnqueueFillBuffer(queue, buf, &value, sizeof(value), 0, buffer->size, 0, NULL, NULL));
@@ -8943,6 +8947,9 @@ static void ggml_backend_opencl_buffer_clear(ggml_backend_buffer_t buffer, uint8
 }
 
 static void ggml_backend_opencl_buffer_reset(ggml_backend_buffer_t buffer) {
+    ggml_backend_opencl_device_context * dev_ctx = (ggml_backend_opencl_device_context *) buffer->buft->device->context;
+    ggml_cl_flush_writes(dev_ctx->backend_ctx);
+
     ggml_backend_opencl_buffer_context * ctx = (ggml_backend_opencl_buffer_context *) buffer->context;
     ctx->reset();
 }

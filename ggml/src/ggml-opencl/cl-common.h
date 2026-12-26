@@ -1213,6 +1213,18 @@ struct ggml_backend_opencl_context {
 
     // prealloc buffer for transposing activations
     ggml_cl_buffer prealloc_act_trans;
+    // host reads and writes of small tensors go through these, see ggml_cl_use_staging()
+    ggml_cl_buffer staging_read;
+    ggml_cl_buffer staging_write;
+    // small writes wait here and go out together, see ggml_cl_flush_writes()
+    struct queued_write {
+        cl_mem dst;
+        size_t dst_offset;
+        size_t src_offset;
+        size_t size;
+    };
+    std::vector<queued_write> queued_writes;
+    std::vector<uint8_t>      queued_data;
     ggml_cl_buffer prealloc_splitk_partial;  // [ksplit * M] partials for split-K GEMV
     ggml_cl_buffer prealloc_q2a_q;   // int8 activations of the q2_0 mc GEMV [N * K]
     ggml_cl_buffer prealloc_q2a_d;   // their (scale, scale * sum) per 64 [N * K/64] float2
@@ -3459,6 +3471,8 @@ cl_mem ggml_cl_img_pool_get_or_create(
         cl_mem data_device, cl_ulong offset0, size_t required_bytes,
         cl_channel_type channel_data_type);
 
+bool ggml_cl_use_staging(const ggml_backend_opencl_device_context * dev_ctx, ggml_backend_buffer_t buffer, size_t size);
+void ggml_cl_flush_writes(ggml_backend_opencl_context * backend_ctx);
 void ggml_backend_opencl_buffer_set_tensor(
         ggml_backend_buffer_t buffer, ggml_tensor * tensor,
         const void * data, size_t offset, size_t size);
