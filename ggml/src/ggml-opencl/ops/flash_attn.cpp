@@ -2521,6 +2521,25 @@ static ggml_cl_fa_cast_fold * ggml_cl_fa_cast_find(ggml_backend_opencl_context *
     return nullptr;
 }
 
+// The f32 source of a folded cast as t (the cast, or a view of it) reads it: byte strides and
+// span. A contiguous source has the layout of t at twice the strides; a strided one is read as
+// the cast itself or through a PERMUTE of it.
+static void ggml_cl_fa_cast_src_layout(const ggml_cl_fa_cast_fold * f, const ggml_tensor * t, cl_ulong * nb, size_t * nbytes) {
+    const ggml_tensor * s = f->cpy->src[0];
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        nb[i] = 2 * t->nb[i];
+    }
+    *nbytes = 2 * ggml_nbytes(t);
+    if (!ggml_is_contiguous(s)) {
+        const int32_t   id[GGML_MAX_DIMS] = { 0, 1, 2, 3 };
+        const int32_t * ax = t == f->cpy ? id : (const int32_t *) t->op_params;
+        for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+            nb[ax[i]] = s->nb[i];
+        }
+        *nbytes = ggml_nbytes(s);
+    }
+}
+
 static void ggml_cl_flash_attn_prefill_bin(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst) {
     const ggml_tensor * v = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
@@ -2643,7 +2662,11 @@ static void ggml_cl_flash_attn_prefill_bin(ggml_backend_t backend, const ggml_te
     mem_matrixQ = clCreateSubBuffer(extra_q->data_device, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
     CL_CHECK(err);
 
-    // a folded f32 -> f16 cast of K or V: repack from its f32 source, the same layout at twice the strides
+    // a folded f32 -> f16 cast of K or V: repack from its f32 source
+    cl_ulong rk_nb[GGML_MAX_DIMS] = { 0, k_nb1, k_nb2, k_nb3 };
+    cl_ulong rv_nb[GGML_MAX_DIMS] = { 0, v_nb1, v_nb2, v_nb3 };
+    size_t   k_nbytes = ggml_nbytes(k);
+    size_t   v_nbytes = ggml_nbytes(v);
     ggml_cl_fa_cast_fold * cast_k = ggml_cl_fa_cast_find(backend_ctx, k);
     ggml_cl_fa_cast_fold * cast_v = ggml_cl_fa_cast_find(backend_ctx, v);
     const bool k_f32 = cast_k != nullptr && !cast_k->cast;
@@ -2654,6 +2677,7 @@ static void ggml_cl_flash_attn_prefill_bin(ggml_backend_t backend, const ggml_te
         k_data_device = es->data_device;
         offset_k      = es->offset + s->view_offs + (k == cast_k->cpy ? 0 : 2 * k->view_offs);
         cast_k->done  = true;
+        ggml_cl_fa_cast_src_layout(cast_k, k, rk_nb, &k_nbytes);
     }
     if (v_f32) {
         const ggml_tensor * s = cast_v->cpy->src[0];
@@ -2661,15 +2685,16 @@ static void ggml_cl_flash_attn_prefill_bin(ggml_backend_t backend, const ggml_te
         v_data_device = es->data_device;
         offset_v      = es->offset + s->view_offs + (v == cast_v->cpy ? 0 : 2 * v->view_offs);
         cast_v->done  = true;
+        ggml_cl_fa_cast_src_layout(cast_v, v, rv_nb, &v_nbytes);
     }
 
     region.origin = offset_k;
-    region.size = is_q8_0 ? (size_t) k_nb3 * (size_t) k->ne[3] : ggml_nbytes(k) * (k_f32 ? 2 : 1);
+    region.size = is_q8_0 ? (size_t) k_nb3 * (size_t) k->ne[3] : k_nbytes;
     mem_matrixK = clCreateSubBuffer(k_data_device, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
     CL_CHECK(err);
 
     region.origin = offset_v;
-    region.size = is_q8_0 ? (size_t) v_nb3 * (size_t) v->ne[3] : ggml_nbytes(v) * (v_f32 ? 2 : 1);
+    region.size = is_q8_0 ? (size_t) v_nb3 * (size_t) v->ne[3] : v_nbytes;
     mem_matrixV = clCreateSubBuffer(v_data_device, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
     CL_CHECK(err);
 
@@ -2796,13 +2821,10 @@ static void ggml_cl_flash_attn_prefill_bin(ggml_backend_t backend, const ggml_te
 
     {
         cl_kernel repack_k = k_f32 ? backend_ctx->fa.kernel_repack_k_for_wmm_f32 : backend_ctx->fa.kernel_repack_k_for_wmm;
-        const cl_ulong rk_nb1 = k_f32 ? 2 * k_nb1 : k_nb1;
-        const cl_ulong rk_nb2 = k_f32 ? 2 * k_nb2 : k_nb2;
-        const cl_ulong rk_nb3 = k_f32 ? 2 * k_nb3 : k_nb3;
         CL_CHECK(clSetKernelArg(repack_k, 0, sizeof(cl_mem),   &mem_matrixK));
-        CL_CHECK(clSetKernelArg(repack_k, 1, sizeof(cl_ulong), &rk_nb1));
-        CL_CHECK(clSetKernelArg(repack_k, 2, sizeof(cl_ulong), &rk_nb2));
-        CL_CHECK(clSetKernelArg(repack_k, 3, sizeof(cl_ulong), &rk_nb3));
+        CL_CHECK(clSetKernelArg(repack_k, 1, sizeof(cl_ulong), &rk_nb[1]));
+        CL_CHECK(clSetKernelArg(repack_k, 2, sizeof(cl_ulong), &rk_nb[2]));
+        CL_CHECK(clSetKernelArg(repack_k, 3, sizeof(cl_ulong), &rk_nb[3]));
         CL_CHECK(clSetKernelArg(repack_k, 4, sizeof(int),      &n_head_kv));
         CL_CHECK(clSetKernelArg(repack_k, 5, sizeof(int),      &n_kv));
         CL_CHECK(clSetKernelArg(repack_k, 6, sizeof(cl_mem),   &img_k_wmm));
@@ -2824,13 +2846,10 @@ static void ggml_cl_flash_attn_prefill_bin(ggml_backend_t backend, const ggml_te
 
     {
         cl_kernel repack_v = v_f32 ? backend_ctx->fa.kernel_repack_v_for_wmm_f32 : backend_ctx->fa.kernel_repack_v_for_wmm;
-        const cl_ulong rv_nb1 = v_f32 ? 2 * v_nb1 : v_nb1;
-        const cl_ulong rv_nb2 = v_f32 ? 2 * v_nb2 : v_nb2;
-        const cl_ulong rv_nb3 = v_f32 ? 2 * v_nb3 : v_nb3;
         CL_CHECK(clSetKernelArg(repack_v, 0, sizeof(cl_mem),   &mem_matrixV));
-        CL_CHECK(clSetKernelArg(repack_v, 1, sizeof(cl_ulong), &rv_nb1));
-        CL_CHECK(clSetKernelArg(repack_v, 2, sizeof(cl_ulong), &rv_nb2));
-        CL_CHECK(clSetKernelArg(repack_v, 3, sizeof(cl_ulong), &rv_nb3));
+        CL_CHECK(clSetKernelArg(repack_v, 1, sizeof(cl_ulong), &rv_nb[1]));
+        CL_CHECK(clSetKernelArg(repack_v, 2, sizeof(cl_ulong), &rv_nb[2]));
+        CL_CHECK(clSetKernelArg(repack_v, 3, sizeof(cl_ulong), &rv_nb[3]));
         CL_CHECK(clSetKernelArg(repack_v, 4, sizeof(int),      &n_head_kv));
         CL_CHECK(clSetKernelArg(repack_v, 5, sizeof(cl_mem),   &img_v_wmm));
 

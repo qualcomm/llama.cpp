@@ -1481,7 +1481,8 @@ static void ggml_opencl_mark_q8_act_reuse(ggml_backend_opencl_context * backend_
 
 // An f32 -> f16 cast (ggml_cast) whose only reader is a FLASH_ATTN_EXT, as K or V, directly or
 // through one view: the node is skipped and the flash attention reads the f32 source (see
-// ggml_cl_fa_cast_fold).
+// ggml_cl_fa_cast_fold). The source may be a view with strided rows (K or V taken out of one qkv
+// result) when the attention reads the cast itself or a PERMUTE of it.
 static void ggml_opencl_mark_fa_cast_folds(ggml_backend_opencl_context * backend_ctx, const struct ggml_cgraph * cgraph,
                                            std::vector<char> & skip_node) {
     // backwards: a later cast that is folded writes nothing, which matters to the checks of an earlier one
@@ -1494,8 +1495,15 @@ static void ggml_opencl_mark_fa_cast_folds(ggml_backend_opencl_context * backend
         }
         const ggml_tensor * src = cpy->src[0];
         // a cast lists itself as a source: one more use than its readers
-        if (src->type != GGML_TYPE_F32 || !ggml_is_contiguous(cpy) || !ggml_is_contiguous(src) ||
+        if (src->type != GGML_TYPE_F32 || !ggml_is_contiguous(cpy) ||
             !ggml_are_same_shape(cpy, src) || !ggml_node_has_n_uses(cgraph, i, 2)) {
+            continue;
+        }
+        // the repack kernels load float4s at 16-byte steps and read through a sub-buffer of the source
+        const bool strided = !ggml_is_contiguous(src);
+        if (strided && (src->extra == nullptr || src->nb[0] != sizeof(float) || src->nb[1] != src->nb[0] * (size_t) src->ne[0] ||
+                        src->nb[1] % 16 != 0 || src->nb[2] % 16 != 0 || src->nb[3] % 16 != 0 ||
+                        (((const ggml_tensor_extra_cl *) src->extra)->offset + src->view_offs) % backend_ctx->alignment != 0)) {
             continue;
         }
         const ggml_tensor * read = cpy;
@@ -1504,6 +1512,9 @@ static void ggml_opencl_mark_fa_cast_folds(ggml_backend_opencl_context * backend
                        cgraph->nodes[r]->op == GGML_OP_RESHAPE || cgraph->nodes[r]->op == GGML_OP_TRANSPOSE)) {
             const ggml_tensor * view = cgraph->nodes[r];
             if (view->view_src != cpy || (view->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, r) != 1) {
+                continue;
+            }
+            if (strided && view->op != GGML_OP_PERMUTE) {
                 continue;
             }
             read = view;
