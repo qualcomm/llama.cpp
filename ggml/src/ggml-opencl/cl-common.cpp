@@ -910,6 +910,12 @@ std::string ggml_opencl_make_compile_opts(const ggml_backend_opencl_context * ba
     if (backend_ctx->adreno_use_large_buffer) {
         compile_opts += " -qcom-enable-large-buffer ";
     }
+    // Adreno compilers before E031.38 take get_group_id() as 16 bits in 64-bit address math
+    if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO &&
+        backend_ctx->adreno_cl_compiler_version.type == E031 &&
+        !backend_ctx->adreno_cl_compiler_version.newer_than_or_same(E031, 38, 0, 0)) {
+        compile_opts += " -Dget_group_id(d)=(get_group_id(d)+get_global_offset(d))";
+    }
 
     return compile_opts;
 }
