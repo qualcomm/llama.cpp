@@ -402,7 +402,9 @@ static std::string ggml_opencl_fa_compile_opts(
     // kernel (q1_vec_mq_split_c8) in the plain F32_F16 program. Without it the
     // c8 kernel is compiled out (HAS_SUBGROUP_SHUFFLE guard) and dispatch
     // falls back to the baseline mq_split.
-    if ((is_split || variant == FA_VARIANT_F32_F16) && backend_ctx->has_subgroup_shuffle) {
+    // the compilers that need one program per kernel also get the partial shuffle reductions wrong
+    if ((is_split || variant == FA_VARIANT_F32_F16) && backend_ctx->has_subgroup_shuffle &&
+        !backend_ctx->split_kernel_programs) {
         opts += backend_ctx->has_qcom_subgroup_shuffle
             ? " -D cl_qcom_subgroup_shuffle=1"
             : " -D cl_khr_subgroup_shuffle=1";
@@ -533,6 +535,25 @@ static void ggml_opencl_fa_cache_unused_program(ggml_backend_opencl_context * ba
     if (!any_kept && any_stable_reject) {
         cl_program_cache_wg_reject_save(backend_ctx->get_program_cache(), src, opts, "", 0);
     }
+}
+
+// Kernel `idx` of the f32_f16 source, from its own program where a program may hold only one
+// kernel (see cl_create_kernel_for).
+static cl_kernel ggml_opencl_fa_create_kernel(ggml_backend_opencl_context * backend_ctx, cl_program prog,
+                                              const std::string & src, const std::string & opts, int idx,
+                                              const char * name, cl_int * err) {
+    if (!backend_ctx->split_kernel_programs) {
+        return clCreateKernel(prog, name, err);
+    }
+    cl_program p = build_program_from_source_cached_ex(backend_ctx, src.c_str(),
+        opts + " -D GGML_CL_ONLY=" + std::to_string(idx), /*fatal=*/false, name, backend_ctx->queue);
+    if (!p) {
+        *err = CL_BUILD_PROGRAM_FAILURE;
+        return nullptr;
+    }
+    cl_kernel k = clCreateKernel(p, name, err);
+    CL_CHECK(clReleaseProgram(p));
+    return k;
 }
 
 // Log private memory for an FA kernel. Enable via `GGML_OPENCL_FA_LOG_SPILL=1`.
@@ -1046,7 +1067,10 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
         case FA_VARIANT_Q4_0_SPLIT:      tag = "fa q4_0 split";      break;
         default: break;
     }
-    const std::string opts_main = (variant == FA_VARIANT_F32_F16_SPLIT) ? opts : (opts + opts_cl_c_gqa4);
+    // with one kernel per program the main f32_f16 program holds the tile kernel
+    const bool fa_split_programs = backend_ctx->split_kernel_programs && variant == FA_VARIANT_F32_F16;
+    const std::string opts_main = (variant == FA_VARIANT_F32_F16_SPLIT) ? opts :
+        (opts + opts_cl_c_gqa4 + (fa_split_programs ? " -D GGML_CL_ONLY=1" : ""));
     cl_program prog = build_program_from_source_cached_ex(backend_ctx, src.c_str(), opts_main,
         /*fatal=*/false, tag, backend_ctx->queue);
     if (!prog) {
@@ -1082,16 +1106,16 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
                 backend_ctx->fa.f32_f16[{dk, dv}] = k;
                 ggml_opencl_log_fa_kernel_spill(backend_ctx, k, "flash_attn_f32_f16", dk, dv);
             }
-            CL_CHECK((kq1 = clCreateKernel(prog, "flash_attn_f32_f16_q1", &err), err));
+            CL_CHECK((kq1 = ggml_opencl_fa_create_kernel(backend_ctx, prog, src, opts, 2, "flash_attn_f32_f16_q1", &err), err));
             backend_ctx->fa.f32_f16_q1[{dk, dv}] = kq1;
             ggml_opencl_log_fa_kernel_spill(backend_ctx, kq1, "flash_attn_f32_f16_q1", dk, dv);
-            cl_kernel k_split = clCreateKernel(prog, "flash_attn_f32_f16_q1_split", &err);
+            cl_kernel k_split = ggml_opencl_fa_create_kernel(backend_ctx, prog, src, opts, 4, "flash_attn_f32_f16_q1_split", &err);
             if (err == CL_SUCCESS) {
                 backend_ctx->fa.f32_f16_q1_split[{dk, dv}] = k_split;
                 ggml_opencl_log_fa_kernel_spill(backend_ctx, k_split, "flash_attn_f32_f16_q1_split", dk, dv);
             }
             // q1_vec decode kernel (DV-split + subgroup reduce)
-            cl_kernel k_q1_vec = clCreateKernel(prog, "flash_attn_f32_f16_q1_vec", &err);
+            cl_kernel k_q1_vec = ggml_opencl_fa_create_kernel(backend_ctx, prog, src, opts, 3, "flash_attn_f32_f16_q1_vec", &err);
             if (err == CL_SUCCESS) {
                 if (ggml_opencl_fa_kernel_fits_wg(backend_ctx, k_q1_vec, 256,
                                                   "flash_attn_f32_f16_q1_vec", dk, dv,
@@ -1151,10 +1175,14 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
                 }
             }
             if (!backend_ctx->fa.f32_merge.count(dk_dv)) {
-                cl_kernel k_merge = clCreateKernel(prog, "flash_attn_f32_merge", &err);
+                cl_kernel k_merge = ggml_opencl_fa_create_kernel(backend_ctx, prog, src, opts, 5, "flash_attn_f32_merge", &err);
                 if (err == CL_SUCCESS) {
                     backend_ctx->fa.f32_merge[dk_dv] = k_merge;
                 }
+            }
+            // the MQ and local-tile programs are not split per kernel
+            if (fa_split_programs) {
+                break;
             }
             // local-tile decode variant
             if (dk == 128 && dv == 128) {
@@ -1424,6 +1452,12 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
         case FA_VARIANT_F32_F16_SPLIT: {
             cl_kernel k;
             CL_CHECK((k = clCreateKernel(prog, "flash_attn_f32_f16", &err), err));
+            // without the shuffle reductions the split tile may not fit its work-group
+            if (!ggml_opencl_fa_kernel_fits_wg(backend_ctx, k, cfg->bm * cfg->n_split,
+                                               "flash_attn_f32_f16 split", dk, dv)) {
+                clReleaseKernel(k);
+                break;
+            }
             backend_ctx->fa.f32_f16_split[{dk, dv}]               = k;
             backend_ctx->fa.f32_f16_split_wg_size[{dk, dv}]       = cfg->bm * cfg->n_split;
             backend_ctx->fa.f32_f16_split_nkv_threshold[{dk, dv}] = cfg->nkv_split_threshold;
@@ -4515,6 +4549,7 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
                                 (d_head_q == 512 && (mq_gqa == 2 || mq_gqa == 16)) ||
                                 (d_head_q == 128 && mq_gqa == 16 && backend_ctx->has_subgroup_shuffle));
     const bool mq_decode_kernel = backend_ctx->gpu_family == ADRENO && is_mixed &&
+                                  !backend_ctx->split_kernel_programs &&
                                   d_head_q == d_head_v && n_head_kv > 0 && n_head % n_head_kv == 0 &&
                                   ((((d_head_q == 64 && mq_gqa == 8) || (d_head_q == 128 && (mq_gqa == 3 || mq_gqa == 4))) &&
                                     ggml_opencl_fa_use_c8(backend_ctx)) ||
