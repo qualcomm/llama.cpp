@@ -2,14 +2,22 @@
 
 // Pack B f32 [N][K] into f16 64x16 tiles (column-major, ld 16) at (tn * (K/16) + ks) * 1024.
 // Columns >= N are zero. A workgroup (64, 4) packs 64 columns x 64 k.
+// -DPACK_CLAMP: kernel_pack_b_f16_coopmat_clamp, B clamped to [lo, hi] (a CLAMP folded into the GEMM that reads it).
 #define PACK_LDS (64 + 8)
 
+#ifdef PACK_CLAMP
+kernel void kernel_pack_b_f16_coopmat_clamp(
+#else
 kernel void kernel_pack_b_f16_coopmat(
+#endif
         global const char * src1,
         ulong               offset1,
         global half       * dst,
         int                 K,
         int                 N
+#ifdef PACK_CLAMP
+        , float lo, float hi
+#endif
 ) {
     local half tile[64 * PACK_LDS];
 
@@ -28,6 +36,9 @@ kernel void kernel_pack_b_f16_coopmat(
         float4 v = (float4)(0.0f);
         if (n < N && k0 + c < K) {
             v = vload4(0, src + (ulong)n * K + k0 + c);
+#ifdef PACK_CLAMP
+            v = clamp(v, lo, hi);
+#endif
         }
         vstore_half4(v, 0, tile + r * PACK_LDS + c);
     }

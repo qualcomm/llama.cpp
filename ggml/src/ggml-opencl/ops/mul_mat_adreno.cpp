@@ -436,6 +436,11 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
         }
         CL_CHECK((backend_ctx->mul_mat.kernel_pack_b_f16_coopmat = clCreateKernel(prog, "kernel_pack_b_f16_coopmat", &err), err));
         CL_CHECK(clReleaseProgram(prog));
+        prog = build_program_from_source(backend_ctx, kernel_src.c_str(), opts + " -DPACK_CLAMP", false);
+        if (prog) {
+            CL_CHECK((backend_ctx->mul_mat.kernel_pack_b_f16_coopmat_clamp = clCreateKernel(prog, "kernel_pack_b_f16_coopmat_clamp", &err), err));
+            CL_CHECK(clReleaseProgram(prog));
+        }
         GGML_LOG_CONT(".");
     }
 
@@ -5210,30 +5215,53 @@ static bool ggml_cl_mul_mat_a7_dp4a(ggml_backend_opencl_context * backend_ctx, g
     return true;
 }
 
+static bool ggml_cl_q8_act_reuse(ggml_backend_opencl_context * backend_ctx, const ggml_cl_src_read & act, int n, int k, int path);
+
+// act_fold: read the activation through a folded CLAMP (the pack applies it) and keep the packed
+// activation for a following GEMM of the same input (q8_0 only, see ggml_cl_q8_0_int8_gemm_path)
 static bool ggml_cl_mul_mat_coopmat(ggml_backend_opencl_context * backend_ctx, cl_kernel kernel,
                                     std::initializer_list<cl_mem> weights,
-                                    const ggml_tensor * src1, ggml_tensor * dst, int K, int M, int N) {
+                                    const ggml_tensor * src1, ggml_tensor * dst, int K, int M, int N,
+                                    bool act_fold = false) {
     if (kernel == nullptr || M % 64 != 0 || N < 2) {
         return false;
     }
     ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *)src1->extra;
     ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *)dst->extra;
+    cl_mem   mem1    = extra1->data_device;
     cl_ulong offset1 = extra1->offset + src1->view_offs;
     cl_ulong offsetd = extrad->offset + dst->view_offs;
+    float    lo = -INFINITY, hi = INFINITY;
+    bool     packed = false;
+    if (act_fold) {
+        const ggml_cl_src_read act = ggml_cl_read_src(backend_ctx, src1);
+        mem1    = act.mem;
+        offset1 = act.offset;
+        lo      = act.lo;
+        hi      = act.hi;
+        packed  = ggml_cl_q8_act_reuse(backend_ctx, act, N, K, 3);
+    }
+    const bool clamped = lo != -INFINITY || hi != INFINITY;
 
     const int n_tiles = CEIL_DIV(N, 64);
 
     backend_ctx->prealloc_act_trans.allocate(backend_ctx->context, (size_t)n_tiles * 64 * K * sizeof(cl_half));
 
-    cl_kernel pk = backend_ctx->mul_mat.kernel_pack_b_f16_coopmat;
-    CL_CHECK(clSetKernelArg(pk, 0, sizeof(cl_mem),   &extra1->data_device));
-    CL_CHECK(clSetKernelArg(pk, 1, sizeof(cl_ulong), &offset1));
-    CL_CHECK(clSetKernelArg(pk, 2, sizeof(cl_mem),   &backend_ctx->prealloc_act_trans.buffer));
-    CL_CHECK(clSetKernelArg(pk, 3, sizeof(int),      &K));
-    CL_CHECK(clSetKernelArg(pk, 4, sizeof(int),      &N));
-    size_t p_local[2]  = { 64, 4 };
-    size_t p_global[2] = { (size_t)n_tiles * 64, (size_t)CEIL_DIV(K, 64) * 4 };
-    backend_ctx->enqueue_ndrange_kernel(pk, 2, p_global, p_local, dst);
+    if (!packed) {
+        cl_kernel pk = clamped ? backend_ctx->mul_mat.kernel_pack_b_f16_coopmat_clamp : backend_ctx->mul_mat.kernel_pack_b_f16_coopmat;
+        CL_CHECK(clSetKernelArg(pk, 0, sizeof(cl_mem),   &mem1));
+        CL_CHECK(clSetKernelArg(pk, 1, sizeof(cl_ulong), &offset1));
+        CL_CHECK(clSetKernelArg(pk, 2, sizeof(cl_mem),   &backend_ctx->prealloc_act_trans.buffer));
+        CL_CHECK(clSetKernelArg(pk, 3, sizeof(int),      &K));
+        CL_CHECK(clSetKernelArg(pk, 4, sizeof(int),      &N));
+        if (clamped) {
+            CL_CHECK(clSetKernelArg(pk, 5, sizeof(float), &lo));
+            CL_CHECK(clSetKernelArg(pk, 6, sizeof(float), &hi));
+        }
+        size_t p_local[2]  = { 64, 4 };
+        size_t p_global[2] = { (size_t)n_tiles * 64, (size_t)CEIL_DIV(K, 64) * 4 };
+        backend_ctx->enqueue_ndrange_kernel(pk, 2, p_global, p_local, dst);
+    }
 
     cl_uint ka = 0;
     for (cl_mem w : weights) {
@@ -6992,10 +7020,11 @@ void ggml_cl_mul_mat_iq4_nl_f32_adreno(ggml_backend_t backend, const ggml_tensor
 
 // The path ggml_cl_mul_mat_q8_0_f32_adreno takes for an M x K q8_0 weight and N activation columns:
 // 1 = the bin library int8 GEMM, 2 = the dense int8 GEMM (both quantize the activation with
-// kernel_quant_a_q8_1 first), 0 = any other (coopmat, GEMV, f16 GEMMs).
+// kernel_quant_a_q8_1 first), 3 = the coopmat GEMM (packs the activation to f16 with
+// kernel_pack_b_f16_coopmat first), 0 = any other (GEMV, f16 GEMMs).
 static int ggml_cl_q8_0_int8_gemm_path(const ggml_backend_opencl_context * backend_ctx, int M, int N, int K) {
     if (backend_ctx->mul_mat.kernel_gemm_noshuffle_q8_0_f32_coopmat != nullptr && M % 64 == 0 && N >= 2) {
-        return 0;
+        return backend_ctx->mul_mat.kernel_pack_b_f16_coopmat_clamp != nullptr ? 3 : 0;
     }
     static const char * q8_mc_env = getenv("GGML_OPENCL_Q8_0_MC");
     const bool q8_mc = q8_mc_env ? atoi(q8_mc_env) != 0 : backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E;
@@ -7154,7 +7183,8 @@ void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
     int K = ne00;
 
     if (ggml_cl_mul_mat_coopmat(backend_ctx, backend_ctx->mul_mat.kernel_gemm_noshuffle_q8_0_f32_coopmat,
-            { extra0_q8_0->q, extra0_q8_0->d }, src1, dst, K, M, N)) {
+            { extra0_q8_0->q, extra0_q8_0->d }, src1, dst, K, M, N,
+            ggml_cl_q8_0_int8_gemm_path(backend_ctx, M, N, K) == 3)) {
         return;
     }
 
