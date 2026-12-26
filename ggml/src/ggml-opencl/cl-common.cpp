@@ -1482,6 +1482,11 @@ bool use_flat_gemv_for_large_m_q6_K(const ggml_backend_opencl_context *backend_c
         return false;
     }
 
+    // A6X: the 8-output noshuffle GEMV takes the vocab-scale weight
+    if (backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_o8 != nullptr) {
+        return false;
+    }
+
     // The gemv_noshuffle slowdown tracks TOTAL weight size, not ne0 alone; ne0 >= 2048 is a
     // proxy for "large weight" that misses a narrow-hidden vocab-scale lm_head.
     // Add a direct size escape so such weights also take the flat path, without changing
