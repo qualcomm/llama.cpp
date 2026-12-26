@@ -138,6 +138,7 @@ struct ggml_opencl_glu_kernels {
 struct ggml_opencl_norm_kernels {
     cl_kernel kernel_norm;
     cl_kernel kernel_norm_mul_add;
+    cl_kernel kernel_add_norm_mul_add = nullptr;   // residual add (and its bias add) folded into the following norm * w + b
 };
 
 struct ggml_opencl_rms_norm_kernels {
@@ -1150,6 +1151,7 @@ void ggml_opencl_op_add_rms_norm_mul_fused(ggml_backend_t backend, ggml_tensor *
 bool ggml_opencl_can_fuse_add_rms_norm(const ggml_backend_opencl_context * backend_ctx, const struct ggml_cgraph * cgraph, int i);
 void ggml_opencl_op_rms_norm_mul_add_fused(ggml_backend_t backend, ggml_tensor * rms_norm_tensor, ggml_tensor * mul_tensor, ggml_tensor * add_tensor);
 void ggml_opencl_op_norm_fused(ggml_backend_t backend, ggml_tensor * norm_tensor, ggml_tensor * mul_tensor, ggml_tensor * add_tensor);
+void ggml_opencl_op_add_norm_fused(ggml_backend_t backend, ggml_tensor * bias, ggml_tensor * add, ggml_tensor * norm, ggml_tensor * mul, ggml_tensor * add2);
 void ggml_opencl_op_group_norm_fused(ggml_backend_t backend, ggml_tensor * gn_tensor, ggml_tensor * mul_tensor, ggml_tensor * add_tensor);
 void ggml_cl_moe_combine_fused(ggml_backend_t backend, const ggml_tensor * mul, const ggml_tensor * dst);
 void ggml_cl_moe_bias_glu_fused(ggml_backend_t backend, ggml_tensor * gate_mm, const ggml_tensor * gate_add,

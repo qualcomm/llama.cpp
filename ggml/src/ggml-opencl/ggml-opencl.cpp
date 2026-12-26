@@ -1048,6 +1048,9 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     if (const char * env = getenv("GGML_OPENCL_FUSE_MM_GLU")) {
         backend_ctx->fuse_mm_glu = atoi(env) != 0;
     }
+    if (const char * env = getenv("GGML_OPENCL_FUSE_ADD_NORM")) {
+        backend_ctx->fuse_add_norm = atoi(env) != 0;
+    }
     if (const char * env = getenv("GGML_OPENCL_FUSE_RMS_ADD")) {
         backend_ctx->fuse_rms_add = atoi(env) != 0;
     }
@@ -1598,6 +1601,65 @@ static int ggml_opencl_try_pl_gelu_mul(ggml_backend_t backend, const struct ggml
     return ggml_cl_mul_mv_f16_pl(backend, w, x, mul, gate) ? idx[2] : -1;
 }
 
+// ADD -> NORM(that add) -> MUL(norm, w) -> ADD(mul, e), with a bias ADD in front when with_bias:
+// the residual add may have other readers (it is still written), the bias add only the residual
+// add. Operands contiguous f32 of one shape, the bias, w and e one row of ne00.
+static bool ggml_opencl_can_fuse_add_norm(const ggml_backend_opencl_context * backend_ctx, const struct ggml_cgraph * cgraph, int i, bool with_bias) {
+    const int j = with_bias ? i + 1 : i;
+    if (backend_ctx->norm.kernel_add_norm_mul_add == nullptr || j + 3 >= cgraph->n_nodes) {
+        return false;
+    }
+    const ggml_tensor * add  = cgraph->nodes[j];
+    const ggml_tensor * norm = cgraph->nodes[j + 1];
+    if (add->op != GGML_OP_ADD || norm->src[0] != add ||
+        !ggml_opencl_can_fuse(backend_ctx, cgraph, j + 1, { GGML_OP_NORM, GGML_OP_MUL, GGML_OP_ADD })) {
+        return false;
+    }
+    const ggml_tensor * mul  = cgraph->nodes[j + 2];
+    const ggml_tensor * add2 = cgraph->nodes[j + 3];
+    const ggml_tensor * a = add->src[0];
+    const ggml_tensor * b = add->src[1];
+    const ggml_tensor * c = nullptr;
+    const ggml_tensor * w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+    const ggml_tensor * e = add2->src[0] == mul ? add2->src[1] : add2->src[0];
+    if (with_bias) {
+        const ggml_tensor * bias = cgraph->nodes[i];
+        if (bias->op != GGML_OP_ADD || (a == bias) == (b == bias) || (bias->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+            !ggml_node_has_n_uses(cgraph, i, 1)) {
+            return false;
+        }
+        a = a == bias ? b : a;
+        b = bias->src[0];
+        c = bias->src[1];
+        if (c->type != GGML_TYPE_F32 || !ggml_is_contiguous(c) || c->ne[0] != add->ne[0] || ggml_nrows(c) != 1) {
+            return false;
+        }
+    }
+    if (add->type != GGML_TYPE_F32 || !ggml_is_contiguous(add) || !ggml_is_contiguous(add2) ||
+        ggml_nrows(w) != 1 || ggml_nrows(e) != 1) {
+        return false;
+    }
+    // the pool may place s or y over an operand that is dead by then: fine at the same address
+    // (a work-item reads its elements before it writes them), not when shifted
+    for (const ggml_tensor * x : { a, b }) {
+        if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || !ggml_are_same_shape(x, add)) {
+            return false;
+        }
+        for (const ggml_tensor * d : { add, add2 }) {
+            if (ggml_cl_tensors_overlap(d, x) && (d->extra == nullptr || x->extra == nullptr ||
+                ((const ggml_tensor_extra_cl *) d->extra)->offset + d->view_offs != ((const ggml_tensor_extra_cl *) x->extra)->offset + x->view_offs)) {
+                return false;
+            }
+        }
+    }
+    for (const ggml_tensor * x : { c, w, e }) {
+        if (x != nullptr && (ggml_cl_tensors_overlap(add, x) || ggml_cl_tensors_overlap(add2, x))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
     // a routing tensor of an earlier graph may share an address with one of this graph
@@ -1641,6 +1703,18 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
             }
         }
 
+        // [add (bias row)] + add (residual) + norm + mul + add: the adds in front of a LayerNorm.
+        // Opt out GGML_OPENCL_FUSE_ADD_NORM=0.
+        if (!backend_ctx->disable_fusion && backend_ctx->fuse_add_norm && node->op == GGML_OP_ADD) {
+            const int k = ggml_opencl_can_fuse_add_norm(backend_ctx, cgraph, i, true)  ? 1 :
+                          ggml_opencl_can_fuse_add_norm(backend_ctx, cgraph, i, false) ? 0 : -1;
+            if (k >= 0) {
+                ggml_opencl_op_add_norm_fused(backend, k ? node : nullptr, cgraph->nodes[i+k], cgraph->nodes[i+k+1],
+                                              cgraph->nodes[i+k+2], cgraph->nodes[i+k+3]);
+                i += k + 3;
+                continue;
+            }
+        }
         if (!backend_ctx->disable_fusion && ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_NORM, GGML_OP_MUL, GGML_OP_ADD })) {
             ggml_opencl_op_norm_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
             i += 2;
