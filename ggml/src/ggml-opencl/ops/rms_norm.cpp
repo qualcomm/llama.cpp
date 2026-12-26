@@ -72,9 +72,10 @@ void ggml_opencl_op_rms_norm_mul_add_fused(ggml_backend_t backend, ggml_tensor *
 
     cl_kernel kernel = backend_ctx->rms_norm.kernel_rms_norm_mul_add;
 
+    // one float4 per work-item, in full subgroups: a larger workgroup only adds idle items
     int nth = sgs;
     int max_workgroup_size = backend_ctx->get_kernel_workgroup_size(kernel);
-    while (nth < ne00 && nth < max_workgroup_size) nth *= 2;
+    while (nth + (int)sgs <= ne00/4 && nth + (int)sgs <= max_workgroup_size) nth += sgs;
     nth = MIN(nth, max_workgroup_size);
     nth = MIN(nth, ne00);
 
@@ -360,10 +361,11 @@ void ggml_opencl_op_rms_norm_fused(ggml_backend_t backend, ggml_tensor * rms_nor
 
     cl_kernel kernel = backend_ctx->rms_norm.kernel_rms_norm_mul;
 
+    // one float4 per work-item, in full subgroups: a larger workgroup only adds idle items
     int nth = sgs;
     int max_workgroup_size = backend_ctx->get_kernel_workgroup_size(kernel);
-    while (nth < ne00 && nth < max_workgroup_size) {
-        nth *= 2;
+    while (nth + (int)sgs <= ne00/4 && nth + (int)sgs <= max_workgroup_size) {
+        nth += sgs;
     }
     nth = MIN(nth, max_workgroup_size);
     nth = MIN(nth, ne00);
