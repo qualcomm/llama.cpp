@@ -166,6 +166,25 @@ void ggml_cl_upscale(ggml_backend_t backend, const ggml_tensor * src0, ggml_tens
     if (dst_total_elements == 0) {
         return;
     }
+
+    if (kernel == backend_ctx->upscale.kernel_upscale_bilinear) {
+        // dims 0 and 1, then dims 2 and 3
+        size_t lws0 = 64;
+        size_t global_work_size[] = { (size_t)ne0 * ne1, (size_t)ne2 * ne3, 1 };
+        size_t local_work_size[] = { lws0, 1, 1 };
+
+        if (nb02 < nb00) {
+            // src with dim 2 innermost: 16 values of dim 0, then dims 2 and 3
+            global_work_size[0] = (size_t)16 * ne2 * ne3;
+            global_work_size[1] = CEIL_DIV((size_t)ne0, 16);
+            global_work_size[2] = (size_t)ne1;
+        }
+        global_work_size[0] = CEIL_DIV(global_work_size[0], lws0) * lws0;
+
+        backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+        return;
+    }
+
     size_t global_work_size[] = { dst_total_elements, 1, 1 };
     size_t local_work_size_pref = 256;
     size_t local_work_size[] = { MIN(local_work_size_pref, dst_total_elements), 1, 1};
