@@ -92,6 +92,15 @@ inline float get_alibi_slope(
     return pow(base, exph);
 }
 
+// One kernel per program: 1 tile, 2 q1, 3 q1_vec, 4 q1_split, 5 merge
+#ifdef GGML_CL_ONLY
+#if GGML_CL_ONLY == 1
+#define FA_PREFILL_ONLY
+#else
+#define FA_DECODE_ONLY
+#endif
+#endif
+
 // Adreno compiler crashes when attempting to compile the entire program for DK=512,
 // FA_DECODE_ONLY allows bypass the encoding kernel.
 #if !defined(FA_DECODE_ONLY) && !defined(FA_MQ_ONLY)
@@ -662,7 +671,7 @@ __kernel void FA_TILE_NAME(
 
 // allow bypassing decode kernels to avoid compiler crash for DK=512 on Adreno GPUs
 #ifndef FA_PREFILL_ONLY
-#if !defined(FA_MQ_ONLY) && !defined(FA_VEC_ONLY)
+#if !defined(FA_MQ_ONLY) && !defined(FA_VEC_ONLY) && (!defined(GGML_CL_ONLY) || GGML_CL_ONLY == 2)
 REQD_FA_SG
 __kernel void flash_attn_f32_f16_q1(
     const global void * q_void, ulong q_offset,
@@ -826,7 +835,7 @@ __kernel void flash_attn_f32_f16_q1(
 #define Q1V_DV_PER_THREAD ((DV_VEC + Q1_WG_SIZE - 1) / Q1_WG_SIZE)
 
 // allow bypassing the kernel to avoid compiler crash for DK=512 on Adreno GPUs
-#if !defined(FA_DECODE_MINIMAL) && !defined(FA_MQ_ONLY)
+#if !defined(FA_DECODE_MINIMAL) && !defined(FA_MQ_ONLY) && (!defined(GGML_CL_ONLY) || GGML_CL_ONLY == 3)
 REQD_SUBGROUP_SIZE_64
 __kernel void flash_attn_f32_f16_q1_vec(
     const global void * q_void, ulong q_offset,
@@ -2571,7 +2580,7 @@ __kernel void flash_attn_f32_f16_q1_vec_mq_split_k_img(
 #endif  // !FA_DECODE_ONLY
 
 #ifndef FA_MQ_ONLY  // q1_split + merge excluded from the MQ-only (g8) program
-#ifndef FA_VEC_ONLY
+#if !defined(FA_VEC_ONLY) && (!defined(GGML_CL_ONLY) || GGML_CL_ONLY == 4)
 __kernel void flash_attn_f32_f16_q1_split(
     const global void * q_void, ulong q_offset,
     const global void * k_void, ulong k_offset,
@@ -2730,6 +2739,7 @@ __kernel void flash_attn_f32_f16_q1_split(
 
 #endif  // !FA_VEC_ONLY
 
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 5
 // FD Pass 2: merge per-split partials into final O
 // empty splits drop via exp(-INF)=0.
 __kernel void flash_attn_f32_merge(
@@ -2804,5 +2814,6 @@ __kernel void flash_attn_f32_merge(
     global O_DATA_TYPE4 * o_row = (global O_DATA_TYPE4 *) ((global char *) o_void + o_offset + o_row_offset);
     o_row[lane] = CONVERT_O_DATA4(o);
 }
+#endif  // GGML_CL_ONLY == 5
 #endif  // !FA_MQ_ONLY (q1_split + merge)
 #endif  // !FA_PREFILL_ONLY (decode kernels)

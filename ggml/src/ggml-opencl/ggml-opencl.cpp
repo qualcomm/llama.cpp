@@ -2375,12 +2375,6 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                 return false;
             }
 
-            // The flash_attn programs hold many kernels each and are not split the way the
-            // single-purpose programs are. Decline the op where a program may hold only one
-            // kernel; attention falls back to the unfused path, which is correct.
-            if (backend_ctx->split_kernel_programs) {
-                return false;
-            }
             const ggml_tensor * q = op->src[0];
             const ggml_tensor * k = op->src[1];
             const ggml_tensor * v = op->src[2];
@@ -2432,6 +2426,12 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             const bool kv_combo_ok = is_f32_f32 || is_f16_f16 || is_f32_f16 ||
                                          is_f32_q8_0 || is_f32_q4_0 || is_f32_asym;
             if (!kv_combo_ok) {
+                return false;
+            }
+
+            // Where a program may hold only one kernel, only the f32_f16 programs are split
+            // that way. The other types fall back to the unfused path, which is correct.
+            if (backend_ctx->split_kernel_programs && (!is_f32_f16 || dk == 512)) {
                 return false;
             }
 
