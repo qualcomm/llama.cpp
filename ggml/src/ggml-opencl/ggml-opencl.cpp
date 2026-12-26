@@ -897,6 +897,10 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     // while cl_khr_integer_dot_product uses signed * signed -- we stick with khr for now
     backend_ctx->has_integer_dot =
         strstr(ext_buffer.data(), "cl_khr_integer_dot_product") != NULL;
+    // no gain on the Adreno 619 and 642L
+    backend_ctx->use_q40_gemv_dp4a =
+        dev_ctx->device_version.find("Adreno(TM) 650") != std::string::npos &&
+        strstr(ext_buffer.data(), "cl_qcom_dot_product8") != NULL;
 
     backend_ctx->alignment       = dev_ctx->alignment;
     backend_ctx->global_mem_size = dev_ctx->global_mem_size;

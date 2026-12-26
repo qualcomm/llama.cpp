@@ -495,6 +495,7 @@ struct ggml_backend_opencl_context {
     bool split_kernel_programs = false;
     bool has_subgroup_shuffle = false;       // cl_khr_subgroup_shuffle or cl_qcom_subgroup_shuffle
     bool has_integer_dot      = false;       // cl_khr_integer_dot_product or cl_qcom_dot_product8
+    bool use_q40_gemv_dp4a    = false;       // Adreno 650 with cl_qcom_dot_product8
     // The dp4a MoE GEMM paths (and the load-time layouts they read) gate on the
     // capability, not the chip: any Adreno advertising integer dot product.
     bool adreno_dp4a_moe() const {

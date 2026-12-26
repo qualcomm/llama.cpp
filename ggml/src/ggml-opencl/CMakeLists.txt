@@ -473,6 +473,7 @@ set(GGML_OPENCL_KERNELS
     gemm_noshuffle_q1_0_f32
     gemv_noshuffle_q4_0_f32
     gemv_noshuffle_q4_0_f32_o8
+    gemv_noshuffle_q4_0_f32_o4_dp4a
     gemv_noshuffle_q4_0_f32_spec
     gemm_noshuffle_q4_0_f32
     gemv_noshuffle_q4_0_f32_32b_trans
