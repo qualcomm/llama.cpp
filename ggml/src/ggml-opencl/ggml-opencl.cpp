@@ -8673,11 +8673,6 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                 if (!((dk == 128 && dv == 128 && f16_kv) || sparse_ok || dec256_ok || dk512_ok)) {
                     return false;
                 }
-            } else if (backend_ctx->split_kernel_programs) {
-                // The flash_attn programs hold 7-11 kernels each and cannot be split the way the
-                // single-purpose programs are, so a compiler that can only hold one kernel per
-                // program cannot build them. Attention falls back to the unfused path.
-                return false;
             }
 
             const struct { int dk; int dv; } supported_dims[] = {
@@ -8741,6 +8736,13 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                 if (!a7x_q_prefill && !(is_f32_q4_0 && ggml_cl_fa_decompose_q4_ok(backend_ctx, op))) {
                     return false;
                 }
+            }
+
+            // Where a program may hold only one kernel, only the f32_f16 programs are split
+            // that way. The other types fall back to the unfused path, which is correct.
+            if (backend_ctx->split_kernel_programs && !adreno_art_compiler_quirks(backend_ctx) &&
+                (!is_f32_f16 || dk == 512)) {
+                return false;
             }
 
             if (dk == 512) {

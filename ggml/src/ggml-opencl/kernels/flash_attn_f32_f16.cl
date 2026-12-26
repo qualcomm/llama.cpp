@@ -167,6 +167,15 @@ inline half fa_load_v(const global half * v) {
     return (h & 0x7c00) == 0x7c00 ? (half) 0.0f : as_half(h);
 }
 
+// One kernel per program: 1 tile, 2 q1, 3 q1_vec, 4 q1_split, 5 merge
+#ifdef GGML_CL_ONLY
+#if GGML_CL_ONLY == 1
+#define FA_PREFILL_ONLY
+#else
+#define FA_DECODE_ONLY
+#endif
+#endif
+
 // FA_DECODE_ONLY: built for DK=512 (Gemma-4 global layers) where compiling the
 // full program OOMs the Adreno shader compiler (CL_OUT_OF_HOST_MEMORY). The
 // decode-only build keeps just q1 + q1_split + merge; the heavy BM-tile prefill
@@ -902,7 +911,7 @@ __kernel void FA_TILE_NAME(
 // its host-memory ceiling. Isolating q1_vec gives those layers the DV-split
 // decode kernel back: the fallback q1 holds o_acc[DV_VEC] = 2 KB of private
 // array per work item at DV=512 and spills it to DDR.
-#if !defined(FA_MQ_ONLY) && !defined(FA_VEC_ONLY)  // q1 excluded from the MQ-only (g8) and vec-only programs
+#if !defined(FA_MQ_ONLY) && !defined(FA_VEC_ONLY) && (!defined(GGML_CL_ONLY) || GGML_CL_ONLY == 2)  // q1 excluded from the MQ-only (g8) and vec-only programs
 REQD_FA_SG
 __kernel void flash_attn_f32_f16_q1(
     const global void * q_void, ulong q_offset,
@@ -1086,7 +1095,7 @@ __kernel void flash_attn_f32_f16_q1(
 // fragile under load), and on Adreno X1 REQD_SUBGROUP_SIZE_64 routes to a slow
 // fallback variant anyway. The minimal program keeps q1 + q1_split + merge, which is
 // correct for decode at any depth; dispatch falls back from q1_vec to q1 cleanly.
-#if !defined(FA_DECODE_MINIMAL) && !defined(FA_MQ_ONLY)
+#if !defined(FA_DECODE_MINIMAL) && !defined(FA_MQ_ONLY) && (!defined(GGML_CL_ONLY) || GGML_CL_ONLY == 3)
 REQD_SUBGROUP_SIZE_64
 __kernel void flash_attn_f32_f16_q1_vec(
     const global void * q_void, ulong q_offset,
@@ -3623,6 +3632,7 @@ __kernel void flash_attn_f32_f16_q1_vec_mq_split_k_img(
 
 #endif  // !FA_DECODE_ONLY (vec / MQ / local-tile decode variants)
 #if !defined(FA_MQ_ONLY) && !defined(FA_VEC_ONLY)  // q1_split + merge excluded from the MQ-only (g8) and vec-only programs
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 4
 REQD_FA_SG
 __kernel void flash_attn_f32_f16_q1_split(
     const global void * q_void, ulong q_offset,
@@ -3779,7 +3789,9 @@ __kernel void flash_attn_f32_f16_q1_split(
         }
     }
 }
+#endif  // GGML_CL_ONLY == 4
 
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 5
 // FD Pass 2: merge per-split partials into final O
 // empty splits drop via exp(-INF)=0.
 __kernel void flash_attn_f32_merge(
@@ -3854,5 +3866,6 @@ __kernel void flash_attn_f32_merge(
     global O_DATA_TYPE4 * o_row = (global O_DATA_TYPE4 *) ((global char *) o_void + o_offset + o_row_offset);
     o_row[lane] = CONVERT_O_DATA4(o);
 }
+#endif  // GGML_CL_ONLY == 5
 #endif  // !FA_MQ_ONLY (q1_split + merge)
 #endif  // !FA_PREFILL_ONLY (decode kernels)
