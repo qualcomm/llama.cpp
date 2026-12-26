@@ -4031,7 +4031,8 @@ static bool ggml_cl_flash_attn_sparse(ggml_backend_t backend, const ggml_tensor 
 
 // Fused coopmat flash attention (cl_qcom_kernel_cooperative_matrix, Adreno 850): DK = DV = 64, 128, 256 or 512
 // (96, DK/DV 96/64, 192/128, 320/256, 576/512; 80 and 112 with f16 K/V only), f32 Q, f16 / q8_0 / q4_0 K and V
-// (same type), f16 mask or none, logit softcap, ALiBi, KV length a multiple of 64.
+// (same type), f16 mask or none, logit softcap, ALiBi, KV length a multiple of 64 (any length from 64 at
+// head 64 with f16 K/V and 64 or more query rows: encoders).
 // Program index of a K/V head size pair; the order matches the builder in mul_mat_adreno.cpp.
 static int ggml_cl_fa_coopmat_hd_idx(int64_t dk, int64_t dv) {
     static const int hds[11][2] = { { 64, 64 }, { 128, 128 }, { 256, 256 }, { 512, 512 }, { 80, 80 }, { 96, 96 }, { 112, 112 },
@@ -4109,8 +4110,10 @@ bool ggml_cl_fa_coopmat_can_use(const ggml_backend_opencl_context * backend_ctx,
     // K/V rows are read 2 bytes at a time (f16 values, or q8_0 / q4_0 blocks)
     const size_t kv_ts = ggml_type_size(k->type);
     const int64_t n_head = q->ne[2], n_head_kv = k->ne[2];
+    // KV tail: only the f16 prefill build of head 64 masks it
+    const bool kv_tail = hi == 0 && ti == 0 && k->ne[1] > 64 && q->ne[1] >= 64;
     return k->ne[0] == q->ne[0] &&
-           k->ne[1] % 64 == 0 && v->ne[1] == k->ne[1] &&
+           (k->ne[1] % 64 == 0 || kv_tail) && v->ne[1] == k->ne[1] &&
            q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1 &&
            n_head_kv > 0 && n_head % n_head_kv == 0 && n_head / n_head_kv <= 64 && v->ne[2] == n_head_kv &&
            q->nb[0] == sizeof(float) && k->nb[0] == kv_ts && v->nb[0] == kv_ts &&
@@ -4172,7 +4175,7 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     if (n_waves < 48) {
         n_split = std::max(1, std::min(4, n_kv / 256));
     }
-    int kv_per_split = ((n_kv / 64 + n_split - 1) / n_split) * 64;
+    int kv_per_split = (((n_kv + 63) / 64 + n_split - 1) / n_split) * 64;
     // n_q * G <= 4 query rows per kv head (decode at GQA 1-4, spec verify of up to 4 tokens at GQA 1) on the vector
     // kernel, split to about 512 waves: Phi-3.5-mini tg32 @ d4096 on the 850 13.0 -> 19.2 t/s, Llama-3.2-3B
     // 23.7 -> 25.7. More rows would need a second wave per kv head re-reading the KV: the matrix unit kernel,
