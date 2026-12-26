@@ -4397,6 +4397,128 @@ struct test_cast_flash_attn : public test_case {
     }
 };
 
+// A plain FFN (Qwen3.5 / SigLIP style vision towers): up mat-mul, bias, GELU, down mat-mul.
+// A backend may compute the bias add and the GELU inside the down mat-mul.
+// - reuse 1: the biased result has a second reader; reuse 2: the GELU result has one
+struct test_ffn_gelu : public test_case {
+    const ggml_type type_a;
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+    const bool bias;
+    const int reuse;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "FFN_GELU";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR6(type_a, m, n, k, bias, reuse);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_ffn_gelu(ggml_type type_a, int64_t m, int64_t n, int64_t k, bool bias = true, int reuse = 0)
+        : type_a(type_a), m(m), n(n), k(k), bias(bias), reuse(reuse) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_tensor * up   = ggml_new_tensor_2d(ctx, type_a, k, m);
+        ggml_tensor * down = ggml_new_tensor_2d(ctx, type_a, m, k);
+
+        ggml_tensor * cur = ggml_mul_mat(ctx, up, x);
+        if (bias) {
+            ggml_tensor * b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, m);
+            cur = ggml_add(ctx, cur, b);
+        }
+        ggml_tensor * act = ggml_gelu(ctx, cur);
+        ggml_tensor * out = ggml_mul_mat(ctx, down, act);
+        if (reuse == 1) {
+            out = ggml_add(ctx, out, ggml_mul_mat(ctx, down, cur));
+        } else if (reuse == 2) {
+            out = ggml_add(ctx, out, ggml_mul_mat(ctx, down, ggml_scale(ctx, act, 0.5f)));
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// Q, K and V taken out of one qkv result as views with a row stride of three widths (Qwen3.5
+// vision tower), K and V cast to f16 for the attention. With k_cont K goes through an op first,
+// as it does through the RoPE. A backend may read the f32 views in the attention and skip the casts.
+struct test_qkv_flash_attn : public test_case {
+    const int64_t hs;
+    const int64_t nh;
+    const int64_t n;
+    const bool mask;
+    const bool k_cont;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "QKV_FLASH_ATTN";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR5(hs, nh, n, mask, k_cont);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_qkv_flash_attn(int64_t hs, int64_t nh, int64_t n, bool mask = false, bool k_cont = true)
+        : hs(hs), nh(nh), n(n), mask(mask), k_cont(k_cont) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_embd = hs * nh;
+        ggml_tensor * qkv = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3 * n_embd, n);
+        ggml_tensor * m = nullptr;
+        if (mask) {
+            m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n, n, 1, 1);
+            ggml_set_name(m, "mask");
+        }
+
+        qkv = ggml_scale(ctx, qkv, 0.5f);
+        const size_t nb1 = ggml_row_size(qkv->type, hs);
+        ggml_tensor * q = ggml_view_3d(ctx, qkv, hs, nh, n, nb1, qkv->nb[1], 0);
+        ggml_tensor * k = ggml_view_3d(ctx, qkv, hs, nh, n, nb1, qkv->nb[1], ggml_row_size(qkv->type, n_embd));
+        ggml_tensor * v = ggml_view_3d(ctx, qkv, hs, nh, n, nb1, qkv->nb[1], ggml_row_size(qkv->type, 2 * n_embd));
+
+        q = ggml_cont(ctx, q);
+        if (k_cont) {
+            k = ggml_cont(ctx, k);
+        }
+        k = ggml_cast(ctx, k, GGML_TYPE_F16);
+        v = ggml_cast(ctx, v, GGML_TYPE_F16);
+        q = ggml_permute(ctx, q, 0, 2, 1, 3);
+        k = ggml_permute(ctx, k, 0, 2, 1, 3);
+        v = ggml_permute(ctx, v, 0, 2, 1, 3);
+
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f / sqrtf((float) hs), 0.0f, 0.0f);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        out = ggml_reshape_2d(ctx, out, out->ne[0] * out->ne[1], out->ne[2] * out->ne[3]);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "mask") == 0) {
+                init_tensor_kq_mask(t);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 #ifdef _MSC_VER
 // Workaround long compile time with msvc
 #pragma optimize("", off)
@@ -5349,6 +5471,24 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_cast_flash_attn(64,  4,    1,  37));
     test_cases.emplace_back(new test_cast_flash_attn(64,  3,    9,   9));
     test_cases.emplace_back(new test_cast_flash_attn(128, 4,   70,  70));
+
+    // plain FFN: up, bias, GELU, down
+    for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_F16}) {
+        test_cases.emplace_back(new test_ffn_gelu(type, 4096, 150, 1024));
+        test_cases.emplace_back(new test_ffn_gelu(type, 4096,   5, 1024));
+        test_cases.emplace_back(new test_ffn_gelu(type, 1024,  37,  256));
+        test_cases.emplace_back(new test_ffn_gelu(type, 2048,  37,  512, false)); // no bias
+        test_cases.emplace_back(new test_ffn_gelu(type, 2048,  37,  512, true, 1));
+        test_cases.emplace_back(new test_ffn_gelu(type, 2048,  37,  512, true, 2));
+    }
+
+    // K / V as strided views of one qkv result, cast to f16 for the attention
+    test_cases.emplace_back(new test_qkv_flash_attn(64, 12, 150));
+    test_cases.emplace_back(new test_qkv_flash_attn(64, 12, 150, true));
+    test_cases.emplace_back(new test_qkv_flash_attn(64, 16, 256, false, false));
+    test_cases.emplace_back(new test_qkv_flash_attn(64,  1,  70));
+    test_cases.emplace_back(new test_qkv_flash_attn(64,  4,  37, false, false));
+    test_cases.emplace_back(new test_qkv_flash_attn(128, 4,  70));
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
