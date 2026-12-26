@@ -3,8 +3,6 @@
 
 void ggml_cl_load_kernels_div(ggml_backend_opencl_context * backend_ctx) {
     cl_int err;
-    const std::string opencl_c_std = "CL" + std::to_string(backend_ctx->opencl_c_version.major) +
-                                   "." + std::to_string(backend_ctx->opencl_c_version.minor);
 
     // div
     {
@@ -15,7 +13,7 @@ void ggml_cl_load_kernels_div(ggml_backend_opencl_context * backend_ctx) {
 #else
         const std::string kernel_src = read_file("div.cl");
 #endif
-        std::string compile_opts = std::string("-cl-std=") + opencl_c_std +
+        const std::string compile_opts = ggml_opencl_make_compile_opts(backend_ctx, /*fast_math=*/false) +
                                " -cl-mad-enable -cl-finite-math-only ";
 
         cl_program prog =
