@@ -3869,6 +3869,32 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
         GGML_LOG_CONT(".");
     }
 
+    // gemv_noshuffle_q6_k_f32_o8 - 8-output-per-WI variant for the lm_head on A6X
+    if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::A6X) {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "gemv_noshuffle_q6_k_f32_o8.cl.h"
+        };
+#else
+        const std::string kernel_src = read_file("gemv_noshuffle_q6_k_f32_o8.cl");
+#endif
+
+        std::string CL_gemv_compile_opts = std::string("-cl-std=") + opencl_c_std +
+                                       " -cl-mad-enable ";
+
+        cl_program prog =
+            build_program_from_source(backend_ctx, kernel_src.c_str(), CL_gemv_compile_opts);
+
+        CL_CHECK((backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_o8 = clCreateKernel(prog, "kernel_gemv_noshuffle_q6_K_f32_o8", &err), err));
+        CL_CHECK(clReleaseProgram(prog));
+        // runs 64x4 work-groups
+        if (backend_ctx->get_kernel_workgroup_size(backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_o8) < 256) {
+            CL_CHECK(clReleaseKernel(backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_o8));
+            backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_o8 = nullptr;
+        }
+        GGML_LOG_CONT(".");
+    }
+
     // gemv_noshuffle_q6_k_f32_tiled - tiled-wide canonical layout, default ON
     // (opt out: GGML_OPENCL_Q6K_GEMV_TILED=0; separate convert + GEMV; weights via __global).
     {
@@ -10180,26 +10206,33 @@ void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             return !e || e[0] == '\0' || e[0] != '0';
         }();
         const bool use_tiled     = !use_q6k_mc3 && use_q6k_tiled(backend_ctx, src0);
-        const bool use_o4        = !use_tiled && !use_q6k_mc3 && gemv_o4_env && (ne01 % 4 == 0) && (ne01 >= 32768);
+        // A6X: 8 outputs per WI, reads 4 row pairs per texel (GGML_OPENCL_Q6K_GEMV_O8=0 opts out)
+        static const bool gemv_o8_env = []{
+            const char * e = std::getenv("GGML_OPENCL_Q6K_GEMV_O8");
+            return !e || e[0] == '\0' || e[0] != '0';
+        }();
+        const bool use_o8        = !use_tiled && !use_q6k_mc3 && gemv_o8_env && (ne01 % 8 == 0) && (ne01 >= 32768) &&
+                                   backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_o8 != nullptr;
+        const bool use_o4        = !use_o8 && !use_tiled && !use_q6k_mc3 && gemv_o4_env && (ne01 % 4 == 0) && (ne01 >= 32768);
         const bool use_o4_global = use_o4 && o4_global_env;
 
         // ql/qh image views are only needed when NOT reading weights from global.
         if (!use_o4_global && !use_tiled) {
             // image for ql
-            img_fmt.image_channel_order = CL_R;
-            img_fmt.image_channel_data_type = CL_FLOAT;
+            img_fmt.image_channel_order = use_o8 ? CL_RGBA : CL_R;
+            img_fmt.image_channel_data_type = use_o8 ? CL_UNSIGNED_INT32 : CL_FLOAT;
             memset(&img_desc, 0, sizeof(img_desc));
             img_desc.image_type = CL_MEM_OBJECT_IMAGE1D_BUFFER;
-            img_desc.image_width = ne01 * ne00 / 8;
+            img_desc.image_width = ne01 * ne00 / 8 / (use_o8 ? 4 : 1);
             img_desc.buffer = extra0_q6_K->ql;
             CL_CHECK((ql_img = clCreateImage(context, CL_MEM_READ_ONLY, &img_fmt, &img_desc, NULL, &err), err));
 
             // image for qh
-            img_fmt.image_channel_order = CL_R;
+            img_fmt.image_channel_order = use_o8 ? CL_RGBA : CL_R;
             img_fmt.image_channel_data_type = CL_HALF_FLOAT;
             memset(&img_desc, 0, sizeof(img_desc));
             img_desc.image_type = CL_MEM_OBJECT_IMAGE1D_BUFFER;
-            img_desc.image_width = ne01 * ne00 / 8;
+            img_desc.image_width = ne01 * ne00 / 8 / (use_o8 ? 4 : 1);
             img_desc.buffer = extra0_q6_K->qh;
             CL_CHECK((qh_img = clCreateImage(context, CL_MEM_READ_ONLY, &img_fmt, &img_desc, NULL, &err), err));
         }
@@ -10231,6 +10264,7 @@ void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
                : use_q6k_tiled_mc ? backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_tiled_mc3
                : use_tiled        ? (q6k_tiled_h ? backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_tiled_h
                                                  : backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_tiled)
+               : use_o8        ? backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_o8
                : use_o4_global ? backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_o4_global
                : use_o4        ? backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_o4
                                : backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32;
@@ -10255,6 +10289,8 @@ void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
 
         const size_t gws_x = use_tiled
                                  ? (size_t) CEIL_DIV(ne01, 64) * 64
+                                 : use_o8
+                                 ? (size_t) CEIL_DIV(ne01/8, 64) * 64
                                  : use_o4
                                  ? (size_t) CEIL_DIV(ne01/4, 64) * 64
                                  : (size_t) CEIL_DIV(ne01/2, 64) * 64;
