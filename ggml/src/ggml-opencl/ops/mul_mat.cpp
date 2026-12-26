@@ -1276,6 +1276,7 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
         if (backend_ctx->gpu_family == ADRENO) {
             CL_CHECK((backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_dr_ls = clCreateKernel(cl_program_for_kernel(backend_ctx, kernel_src, compile_opts, shared_l4, 3), "kernel_mul_mat_f16_f32_l4_dr_ls", &err), err));
             CL_CHECK((backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_dr_lq = clCreateKernel(cl_program_for_kernel(backend_ctx, kernel_src, compile_opts, shared_l4, 4), "kernel_mul_mat_f16_f32_l4_dr_lq", &err), err));
+            CL_CHECK((backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_col   = clCreateKernel(cl_program_for_kernel(backend_ctx, kernel_src, compile_opts, shared_l4, 17), "kernel_mul_mat_f16_f32_l4_col", &err), err));
         }
 
         cl_int err_x8 = CL_SUCCESS;
@@ -9319,6 +9320,12 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
                     r3 == 1 && r2 >= 1 && r2 <= 8 &&
                     (ne12 % r2) == 0;
 
+                // GGML_OPENCL_MM_F16_COL=0 goes back to the lane-split kernels
+                // here it is on by default on A6X only, =1 turns it on for the other Adreno
+                static const char * mm_f16_col_env = getenv("GGML_OPENCL_MM_F16_COL");
+                const bool mm_f16_col_on = (mm_f16_col_env && mm_f16_col_env[0]) ? mm_f16_col_env[0] != '0' :
+                                           backend_ctx->adreno_gen == ADRENO_GPU_GEN::A6X;
+
                 if (ne11 * ne12 < 4) {
                     // Decode (single token): the legacy _1row runs one 64-lane
                     // subgroup per WG (one output row), which under-utilizes BW.
@@ -9361,6 +9368,10 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
                     } else {
                         kernel = backend_ctx->mul_mat.kernel_mul_mat_f16_f32_1row;
                     }
+                } else if (mm_f16_col_on && adreno_use_lane_split && r2 == 2 && ne00 >= 64 && ne01 % 16 == 0 &&
+                           ((offset0 | nb01 | nb02 | nb03) & 7) == 0 && ((offset1 | nb12 | nb13) & 15) == 0) {
+                    kernel = backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_col;
+                    nrows  = 1;
                 } else if (adreno_use_lane_split && ne00 >= 64 && ne00 <= 128) {
                     kernel = backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_dr_lq;
                     nrows  = 1;
@@ -12162,6 +12173,12 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
             backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
         } else if (kernel == backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_dr_ls) {
             size_t global_work_size[] = {(size_t)CEIL_DIV(ne01, 2)*nth0, (size_t)nth1, (size_t)ne02*ne03};
+            size_t local_work_size[]  = {(size_t)nth0, (size_t)nth1, 1};
+
+            backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+        } else if (kernel == backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_col) {
+            const int nrows_wg = ne00 <= 128 ? 16 : 8;
+            size_t global_work_size[] = {(size_t)(ne01/nrows_wg)*nth0, (size_t)nth1, (size_t)ne02*ne03};
             size_t local_work_size[]  = {(size_t)nth0, (size_t)nth1, 1};
 
             backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);

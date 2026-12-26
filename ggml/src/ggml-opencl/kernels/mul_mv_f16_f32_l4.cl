@@ -1807,3 +1807,118 @@ kernel void kernel_mul_mat_f16_f32_l4_x8_gqa8_rs_img(
     }
 }
 #endif
+
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 17
+#ifdef ADRENO_GPU
+// Decode (ne11 == 1) with GQA ratio 2. Each lane owns one 4-column chunk of 8 src0 rows, so the
+// 8 rows share the src1 load. The partial sums are gathered in local memory.
+// For ne00 <= 128 the subgroup is split in two halves with 8 rows each.
+#define MUL_MAT_F16_F32_L4_COL_ROWS 8
+#define MUL_MAT_F16_F32_L4_COL_NV   16 // rows * r2
+REQD_SUBGROUP_SIZE_64
+kernel void kernel_mul_mat_f16_f32_l4_col(
+        global char * src0,
+        ulong offset0,
+        global char * src1,
+        ulong offset1,
+        global float * dst,
+        ulong offsetd,
+        int ne00,
+        int ne01,
+        int ne02,
+        ulong nb00,
+        ulong nb01,
+        ulong nb02,
+        ulong nb03,
+        int ne10,
+        int ne11,
+        int ne12,
+        ulong nb10,
+        ulong nb11,
+        ulong nb12,
+        ulong nb13,
+        int ne0,
+        int ne1,
+        int r2,
+        int r3
+) {
+    src0 = (global char*)((global char*)src0 + offset0);
+    src1 = (global char*)((global char*)src1 + offset1);
+    dst  = (global float*)((global char*)dst  + offsetd);
+
+    const int kv_grp = get_group_id(2);
+    const int i12_kv = kv_grp % ne02;
+    const int i13_kv = kv_grp / ne02;
+
+    const int lid    = get_local_id(0);
+    const int n_sets = ne00 <= 128 ? 2 : 1;
+    const int n_lane = 64 / n_sets;
+    const int set    = lid / n_lane;
+    const int lane   = lid % n_lane;
+
+    const int r0_base = (int)get_group_id(0) * n_sets * MUL_MAT_F16_F32_L4_COL_ROWS;
+    const int r0      = r0_base + set * MUL_MAT_F16_F32_L4_COL_ROWS;
+
+    global char   * x  = src0 + r0*nb01 + i12_kv*nb02 + i13_kv*nb03;
+    global float4 * y0 = (global float4 *)(src1 + (i12_kv*2)*nb12 + i13_kv*nb13);
+    global float4 * y1 = (global float4 *)((global char *)y0 + nb12);
+
+    float8 sum0 = 0.0f; // 8 rows, first query head
+    float8 sum1 = 0.0f; // 8 rows, second query head
+
+#define acc_row(s, row) \
+    k = convert_float4(*(global half4 *)(p + (row)*nb01)); \
+    sum0.s += dot(k, v0); \
+    sum1.s += dot(k, v1);
+
+    for (int i = lane; i < ne00/4; i += n_lane) {
+        float4 v0 = y0[i];
+        float4 v1 = y1[i];
+        global char * p = x + i*8;
+        float4 k;
+
+        acc_row(s0, 0)
+        acc_row(s1, 1)
+        acc_row(s2, 2)
+        acc_row(s3, 3)
+        acc_row(s4, 4)
+        acc_row(s5, 5)
+        acc_row(s6, 6)
+        acc_row(s7, 7)
+    }
+#undef acc_row
+
+    // partial sums, [output][lane]
+    local float lm[MUL_MAT_F16_F32_L4_COL_NV * 64];
+    local float * w = lm + set*MUL_MAT_F16_F32_L4_COL_NV*n_lane + lane;
+    w[ 0*n_lane] = sum0.s0; w[ 1*n_lane] = sum0.s1; w[ 2*n_lane] = sum0.s2; w[ 3*n_lane] = sum0.s3;
+    w[ 4*n_lane] = sum0.s4; w[ 5*n_lane] = sum0.s5; w[ 6*n_lane] = sum0.s6; w[ 7*n_lane] = sum0.s7;
+    w[ 8*n_lane] = sum1.s0; w[ 9*n_lane] = sum1.s1; w[10*n_lane] = sum1.s2; w[11*n_lane] = sum1.s3;
+    w[12*n_lane] = sum1.s4; w[13*n_lane] = sum1.s5; w[14*n_lane] = sum1.s6; w[15*n_lane] = sum1.s7;
+
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // each lane sums 16 values of one output
+    const int n_out = n_sets * MUL_MAT_F16_F32_L4_COL_NV;
+    const int out   = lid % n_out;
+
+    local float4 * r = (local float4 *)(lm + out*n_lane + (lid / n_out)*16);
+    float4 s4  = r[0] + r[1] + r[2] + r[3];
+    float  sum = s4.s0 + s4.s1 + s4.s2 + s4.s3;
+
+    barrier(CLK_LOCAL_MEM_FENCE);
+    lm[lid] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (lid < n_out) {
+        for (int i = lid + n_out; i < 64; i += n_out) {
+            sum += lm[i];
+        }
+        const int row = r0_base + (out / MUL_MAT_F16_F32_L4_COL_NV)*MUL_MAT_F16_F32_L4_COL_ROWS + (out & 7);
+        const int q   = (out >> 3) & 1;
+        const int im  = i12_kv*2 + q + i13_kv*ne12;
+        dst[im*ne1*ne0 + row] = sum;
+    }
+}
+#endif // ADRENO_GPU
+#endif // GGML_CL_ONLY == 17
