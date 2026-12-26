@@ -381,7 +381,7 @@ ggml_cl_src_read ggml_cl_read_src(ggml_backend_opencl_context * backend_ctx, con
     return { e->data_device, e->offset + t->view_offs, -INFINITY, INFINITY };
 }
 
-const ggml_tensor * ggml_cl_read_glu(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t) {
+const ggml_cl_glu_fold * ggml_cl_read_glu(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t) {
     if (backend_ctx->glu_folds.empty()) {
         return nullptr;
     }
@@ -396,7 +396,7 @@ const ggml_tensor * ggml_cl_read_glu(ggml_backend_opencl_context * backend_ctx, 
     for (ggml_cl_glu_fold & f : backend_ctx->glu_folds) {
         if (f.glu == t) {
             f.used = true;
-            return t;
+            return &f;
         }
     }
     return nullptr;

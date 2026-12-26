@@ -2569,6 +2569,7 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
         CL_CHECK((backend_ctx->mul_mat.kernel_quant_a_q8_1 = clCreateKernel(prog, "kernel_quant_a_q8_1", &err), err));
         CL_CHECK((backend_ctx->mul_mat.kernel_quant_a_q8_1_clamp = clCreateKernel(prog, "kernel_quant_a_q8_1_clamp", &err), err));
         CL_CHECK((backend_ctx->mul_mat.kernel_quant_a_q8_1_geglu = clCreateKernel(prog, "kernel_quant_a_q8_1_geglu", &err), err));
+        CL_CHECK((backend_ctx->mul_mat.kernel_quant_a_q8_1_gelu = clCreateKernel(prog, "kernel_quant_a_q8_1_gelu", &err), err));
         if (use_adreno_bin_kernels(backend_ctx)) {
             CL_CHECK((backend_ctx->mul_mat.kernel_quant_b_q8_1_dp4a_a7 = clCreateKernel(prog, "kernel_quant_b_q8_1_dp4a_a7", &err), err));
             ggml_cl_a7_dp4a_gemm & g_q4_0 = backend_ctx->mul_mat.a7_dp4a_q4_0;
@@ -7041,15 +7042,30 @@ static bool ggml_cl_q8_act_reuse(ggml_backend_opencl_context * backend_ctx, cons
 }
 
 // Quantizes the [N, K] f32 activation of an int8 q8_0 GEMM into prealloc_moe_qa / da / sa (already
-// allocated): src1 through act (a folded CLAMP applied), or gelu(g) * u when src1 is a folded GEGLU.
-// Skipped when the buffers already hold it.
+// allocated): src1 through act (a folded CLAMP applied), gelu(g) * u when src1 is a folded GEGLU,
+// or gelu(x + b) when it is a folded GELU. Skipped when the buffers already hold it.
 static void ggml_cl_q8_act_quantize(ggml_backend_t backend, const ggml_tensor * src1, const ggml_cl_src_read & act, cl_mem a_sub,
                                     size_t n_blocks, int n, int k, int path, const ggml_tensor * dst) {
     ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
-    const ggml_tensor * glu = ggml_cl_read_glu(backend_ctx, src1);
+    const ggml_cl_glu_fold * fold = ggml_cl_read_glu(backend_ctx, src1);
+    const ggml_tensor * glu = fold != nullptr ? fold->glu : nullptr;
     const cl_int tb = (cl_int) n_blocks;
     cl_kernel qk;
-    if (glu != nullptr) {
+    if (glu != nullptr && glu->op == GGML_OP_UNARY) {
+        const ggml_cl_src_read r0 = ggml_cl_read_src(backend_ctx, fold->add != nullptr ? fold->add->src[0] : glu->src[0]);
+        const ggml_cl_src_read r1 = fold->add != nullptr ? ggml_cl_read_src(backend_ctx, fold->add->src[1]) : r0;
+        const cl_int kb = fold->add != nullptr ? k / 32 : 0;
+        qk = backend_ctx->mul_mat.kernel_quant_a_q8_1_gelu;
+        CL_CHECK(clSetKernelArg(qk, 0, sizeof(cl_mem),   &r0.mem));
+        CL_CHECK(clSetKernelArg(qk, 1, sizeof(cl_ulong), &r0.offset));
+        CL_CHECK(clSetKernelArg(qk, 2, sizeof(cl_mem),   &r1.mem));
+        CL_CHECK(clSetKernelArg(qk, 3, sizeof(cl_ulong), &r1.offset));
+        CL_CHECK(clSetKernelArg(qk, 4, sizeof(cl_mem),   &backend_ctx->prealloc_moe_qa.buffer));
+        CL_CHECK(clSetKernelArg(qk, 5, sizeof(cl_mem),   &backend_ctx->prealloc_moe_da.buffer));
+        CL_CHECK(clSetKernelArg(qk, 6, sizeof(cl_mem),   &backend_ctx->prealloc_moe_sa.buffer));
+        CL_CHECK(clSetKernelArg(qk, 7, sizeof(cl_int),   &tb));
+        CL_CHECK(clSetKernelArg(qk, 8, sizeof(cl_int),   &kb));
+    } else if (glu != nullptr) {
         const ggml_cl_src_read r0 = ggml_cl_read_src(backend_ctx, glu->src[0]);
         const ggml_cl_src_read r1 = ggml_cl_read_src(backend_ctx, glu->src[1]);
         qk = backend_ctx->mul_mat.kernel_quant_a_q8_1_geglu;

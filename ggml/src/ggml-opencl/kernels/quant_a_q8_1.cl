@@ -154,6 +154,47 @@ __kernel void kernel_quant_a_q8_1_geglu(
     }
 }
 
+// kernel_quant_a_q8_1 of gelu(x + b): the bias ADD and the GELU of a plain FFN folded into the
+// down GEMM that reads them. b is one row of kb blocks, kb = 0 when there is no bias.
+// 8 work-items of 4 values per block, 8 blocks per workgroup.
+__kernel void kernel_quant_a_q8_1_gelu(
+        __global const char  * src0,  // x
+        ulong                  offset0,
+        __global const char  * src1,  // b
+        ulong                  offset1,
+        __global       char  * qa,
+        __global       half  * da,
+        __global       half  * sa,
+        int total_blocks,
+        int kb
+) {
+    __local float red[64];
+    __local int   rsum[64];
+    const int lid = get_local_id(0);
+    const int w   = lid & 7;
+    const int blk = get_group_id(0) * 8 + (lid >> 3);
+    const bool valid = blk < total_blocks;
+
+    float4 v = (float4)(0.0f);
+    if (valid) {
+        v = vload4(w, (__global const float *)(src0 + offset0) + (size_t)blk * 32);
+        if (kb > 0) {
+            v += vload4(w, (__global const float *)(src1 + offset1) + (blk % kb) * 32);
+        }
+        v = 0.5f*v*(1.0f + tanh(0.79788456080286535587989211986876f*v*(1.0f + 0.044715f*v*v)));
+    }
+    float d;
+    const int4 q = quant_b_a7_q8(v, lid, red, &d);
+    const int sum = quant_b_a7_sum(q, lid, 8, rsum);
+    if (valid) {
+        vstore4(convert_char4(q), w, qa + (size_t)blk * 32);
+        if (w == 0) {
+            da[blk] = (half)d;
+            sa[blk] = (half)(d * (float)sum);
+        }
+    }
+}
+
 __kernel void kernel_quant_b_q8_1_dp4a_a7(
         __global const char * src,
         ulong                 offset,

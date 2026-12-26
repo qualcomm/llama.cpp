@@ -1060,6 +1060,9 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     if (const char * env = getenv("GGML_OPENCL_FUSE_GLU_Q8_ACT")) {
         backend_ctx->fuse_glu_q8_act = atoi(env) != 0;
     }
+    if (const char * env = getenv("GGML_OPENCL_FUSE_GELU_Q8_ACT")) {
+        backend_ctx->fuse_gelu_q8_act = atoi(env) != 0;
+    }
     if (const char * env = getenv("GGML_OPENCL_SHARE_Q8_ACT")) {
         backend_ctx->share_q8_act = atoi(env) != 0;
     }
@@ -1337,8 +1340,68 @@ static void ggml_opencl_mark_glu_folds(ggml_backend_opencl_context * backend_ctx
         if (!ok) {
             continue;
         }
-        backend_ctx->glu_folds.push_back({ glu, false });
+        backend_ctx->glu_folds.push_back({ glu, nullptr, false });
         skip_node[i] = 1;
+    }
+}
+
+// A GELU read only by an int8 q8_0 GEMM (the down projection of a plain FFN) is computed by that
+// GEMM's activation quantizer, together with the bias ADD of the up projection when the GELU is
+// its only reader: neither f32 result is stored.
+static void ggml_opencl_mark_gelu_folds(ggml_backend_opencl_context * backend_ctx, const struct ggml_cgraph * cgraph,
+                                        std::vector<char> & skip_node) {
+    for (int i = 1; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * gelu = cgraph->nodes[i];
+        if (gelu->op != GGML_OP_UNARY || skip_node[i] || ggml_get_unary_op(gelu) != GGML_UNARY_OP_GELU ||
+            gelu->type != GGML_TYPE_F32 || gelu->view_src != nullptr ||
+            (gelu->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (gelu->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+            !ggml_is_contiguous(gelu) || gelu->ne[2] != 1 || gelu->ne[3] != 1 || gelu->ne[0] % 32 != 0 ||
+            !ggml_node_has_n_uses(cgraph, i, 1)) {
+            continue;
+        }
+        const ggml_tensor * x = gelu->src[0];
+        if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || !ggml_are_same_shape(x, gelu)) {
+            continue;
+        }
+        const int r = ggml_opencl_next_reader(cgraph, i, gelu);
+        if (r < 0) {
+            continue;
+        }
+        const ggml_tensor * mm = cgraph->nodes[r];
+        if (mm->op != GGML_OP_MUL_MAT || skip_node[r] || (mm->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+            mm->src[1] != gelu || mm->src[0] == gelu || ggml_cl_mul_mat_q8_0_int8_path(backend_ctx, mm) == 0) {
+            continue;
+        }
+        // the bias ADD right in front of the GELU: a MUL_MAT result plus one row
+        const ggml_tensor * add = nullptr;
+        if (cgraph->nodes[i - 1] == x && x->op == GGML_OP_ADD && !skip_node[i - 1] && x->view_src == nullptr &&
+            (x->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && ggml_node_has_n_uses(cgraph, i - 1, 1)) {
+            const ggml_tensor * y = x->src[0];
+            const ggml_tensor * b = x->src[1];
+            if (y->op == GGML_OP_MUL_MAT && y->type == GGML_TYPE_F32 && ggml_is_contiguous(y) && ggml_are_same_shape(y, x) &&
+                b->type == GGML_TYPE_F32 && ggml_is_contiguous(b) && b->ne[0] == x->ne[0] && ggml_nelements(b) == b->ne[0]) {
+                add = x;
+                x   = y;
+            }
+        }
+        // x now has to live until the GEMM: nothing before it may write over it
+        bool ok = true;
+        for (int k = i + 1; k < r && ok; ++k) {
+            const ggml_tensor * n = cgraph->nodes[k];
+            if (skip_node[k] || ggml_is_empty(n) || n->op == GGML_OP_NONE || n->op == GGML_OP_RESHAPE ||
+                n->op == GGML_OP_VIEW || n->op == GGML_OP_PERMUTE || n->op == GGML_OP_TRANSPOSE) {
+                continue;
+            }
+            ok = !ggml_cl_tensors_overlap(n, x);
+        }
+        if (!ok) {
+            continue;
+        }
+        backend_ctx->glu_folds.push_back({ gelu, add, false });
+        skip_node[i] = 1;
+        if (add != nullptr) {
+            skip_node[i - 1] = 1;
+        }
     }
 }
 
@@ -1952,6 +2015,10 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
     if (!backend_ctx->disable_fusion && backend_ctx->fuse_glu_q8_act &&
         backend_ctx->mul_mat.kernel_quant_a_q8_1_geglu != nullptr) {
         ggml_opencl_mark_glu_folds(backend_ctx, cgraph, skip_node);
+    }
+    if (!backend_ctx->disable_fusion && backend_ctx->fuse_gelu_q8_act &&
+        backend_ctx->mul_mat.kernel_quant_a_q8_1_gelu != nullptr) {
+        ggml_opencl_mark_gelu_folds(backend_ctx, cgraph, skip_node);
     }
     if (!backend_ctx->disable_fusion && backend_ctx->share_q8_act) {
         ggml_opencl_mark_q8_act_reuse(backend_ctx, cgraph, skip_node);

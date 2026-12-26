@@ -812,6 +812,7 @@ struct ggml_opencl_mul_mat_kernels {
     cl_kernel kernel_quant_a_q8_1;
     cl_kernel kernel_quant_a_q8_1_clamp = nullptr;
     cl_kernel kernel_quant_a_q8_1_geglu = nullptr;
+    cl_kernel kernel_quant_a_q8_1_gelu = nullptr;
     cl_kernel kernel_quant_b_q8_1_dp4a_a7 = nullptr;
     ggml_cl_a7_dp4a_gemm a7_dp4a_q4_0;
     ggml_cl_a7_dp4a_gemm a7_dp4a_q4_K;

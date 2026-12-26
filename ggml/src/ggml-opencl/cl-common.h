@@ -239,8 +239,11 @@ struct ggml_cl_fa_cast_fold {
 
 // A split GEGLU whose only reader is an int8 q8_0 GEMM: the GEMM's activation quantizer computes
 // gelu(g) * u while it loads and the GLU node is skipped. Marked per graph by ggml_opencl_mark_glu_folds.
+// Also a GELU with that one reader (glu is the UNARY node), and the bias ADD in front of it: the
+// quantizer computes gelu(x + b). Marked by ggml_opencl_mark_gelu_folds.
 struct ggml_cl_glu_fold {
     const ggml_tensor * glu;
+    const ggml_tensor * add;  // the folded bias ADD of a GELU, or nullptr
     bool  used;
 };
 
@@ -259,8 +262,8 @@ struct ggml_cl_q8_act_live {
 
 struct ggml_backend_opencl_context;
 ggml_cl_src_read ggml_cl_read_src(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t);
-// the folded GEGLU that t is, or is the folded CLAMP of; nullptr when there is none
-const ggml_tensor * ggml_cl_read_glu(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t);
+// the fold of the GEGLU / GELU that t is, or is the folded CLAMP of; nullptr when there is none
+const ggml_cl_glu_fold * ggml_cl_read_glu(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t);
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 void ggml_cl_adreno_xmem_attn_release_scratch(ggml_backend_opencl_context * backend_ctx);
 #endif
@@ -567,7 +570,8 @@ struct ggml_backend_opencl_context {
     bool fuse_fa_cast = true;                    // opt-out GGML_OPENCL_FUSE_FA_CAST=0 (an f32 -> f16 cast of K / V read straight by the library flash attention prefill)
     std::vector<ggml_cl_fa_cast_fold> fa_cast_folds; // this graph's folded K / V casts, last node first
     bool fuse_glu_q8_act = true;                 // opt-out GGML_OPENCL_FUSE_GLU_Q8_ACT=0 (a split GEGLU computed by the activation quantizer of the int8 q8_0 GEMM that reads it)
-    std::vector<ggml_cl_glu_fold> glu_folds;     // this graph's folded GEGLUs
+    bool fuse_gelu_q8_act = true;                // opt-out GGML_OPENCL_FUSE_GELU_Q8_ACT=0 (a bias ADD + GELU computed by the activation quantizer of the int8 q8_0 GEMM that reads it)
+    std::vector<ggml_cl_glu_fold> glu_folds;     // this graph's folded GEGLUs and GELUs
     bool share_q8_act = true;                    // opt-out GGML_OPENCL_SHARE_Q8_ACT=0 (one activation quantization for the int8 q8_0 GEMMs that read the same input)
     std::vector<const ggml_tensor *> q8_act_reuse; // this graph's MUL_MATs that may reuse the previous one's quantized activation
     ggml_cl_q8_act_live q8_act_live;             // what prealloc_moe_qa / da hold, mem == nullptr when unknown
