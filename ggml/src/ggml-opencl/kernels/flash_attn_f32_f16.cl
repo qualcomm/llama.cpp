@@ -167,7 +167,7 @@ inline half fa_load_v(const global half * v) {
     return (h & 0x7c00) == 0x7c00 ? (half) 0.0f : as_half(h);
 }
 
-// One kernel per program: 1 tile, 2 q1, 3 q1_vec, 4 q1_split, 5 merge
+// One kernel per program: 1 tile, 2 q1, 3 q1_vec, 4 q1_split, 5 merge, 6 q1_lmem
 #ifdef GGML_CL_ONLY
 #if GGML_CL_ONLY == 1
 #define FA_PREFILL_ONLY
@@ -1286,6 +1286,203 @@ __kernel void flash_attn_f32_f16_q1_vec(
 }
 
 #endif  // !FA_DECODE_MINIMAL
+
+// flash_attn_f32_f16_q1_lmem
+// decode without sub-group reductions, they are slow on Adreno A6x. A group of LM_GRP
+// lanes takes LM_BR KV rows per pass: the partial dot products go to local memory,
+// lane r sums row r, then the group walks V with the LM_BR scores.
+#if defined(GGML_CL_ONLY) && GGML_CL_ONLY == 6
+#define LM_WG 256
+#define LM_BR 4
+// two float4 of K per lane and row
+#if DK_VEC >= 64
+#define LM_GRP 32
+#elif DK_VEC >= 32
+#define LM_GRP 16
+#else
+#define LM_GRP 8
+#endif
+#define LM_NG (LM_WG / LM_GRP)
+#define LM_DV_PER_THREAD ((DV_VEC + LM_GRP - 1) / LM_GRP)
+__kernel void flash_attn_f32_f16_q1_lmem(
+    const global void * q_void, ulong q_offset,
+    const global void * k_void, ulong k_offset,
+    const global void * v_void, ulong v_offset,
+    global void * o_void, ulong o_offset,
+    const float scale,
+    const int n_q,
+    const int n_kv,
+    const int is_causal,
+    const int n_head,
+    const ulong q_nb1, const ulong q_nb2, const ulong q_nb3,
+    const ulong k_nb1, const ulong k_nb2, const ulong k_nb3,
+    const ulong v_nb1, const ulong v_nb2, const ulong v_nb3,
+    const ulong o_nb1, const ulong o_nb2, const ulong o_nb3,
+    const float max_bias,
+    const float m0,
+    const float m1,
+    const int n_head_log2,
+    const float logit_softcap,
+    const int n_head_kv,
+    const global void* mask_void,
+    const ulong mask_offset,
+    const ulong mask_nb1,
+    const ulong mask_nb2,
+    const ulong mask_nb3,
+    const int mask_ne2,
+    const int mask_ne3,
+    const global void* sinks_void,
+    const ulong sinks_offset
+) {
+    const int tid            = get_local_id(0);
+    const int gid            = tid / LM_GRP;   // group index
+    const int tid_g          = tid % LM_GRP;   // lane within group
+    const int head_batch_idx = get_global_id(1);
+
+    const int batch_idx = head_batch_idx / n_head;
+    const int head_idx  = head_batch_idx % n_head;
+
+    const int gqa_ratio   = n_head / n_head_kv;
+    const int head_kv_idx = head_idx / gqa_ratio;
+
+    const global char * q_base = (const global char *) q_void + q_offset;
+    const global char * k_head = (const global char *) k_void + k_offset + batch_idx * k_nb3 + head_kv_idx * k_nb2;
+    const global char * v_head = (const global char *) v_void + v_offset + batch_idx * v_nb3 + head_kv_idx * v_nb2;
+    global       char * o_base = (global       char *) o_void + o_offset;
+
+    const global MASK_DATA_TYPE * mask_ptr = NULL;
+    if (mask_void != NULL) {
+        const int mask_head_idx  = head_idx  % mask_ne2;
+        const int mask_batch_idx = batch_idx % mask_ne3;
+        mask_ptr = (const global MASK_DATA_TYPE *) ((const global char *) mask_void + mask_offset +
+                    mask_batch_idx * mask_nb3 + mask_head_idx * mask_nb2);
+    }
+
+    __local ACC_TYPE4 q_shared[DK_VEC];
+    __local ACC_TYPE  part_l[LM_NG][LM_BR][LM_GRP];
+    __local ACC_TYPE  score_l[LM_NG][LM_BR];
+    {
+        const ulong q_row_offset = batch_idx * q_nb3 + head_idx * q_nb2;
+        const global Q_DATA_TYPE4 * q_ptr = (const global Q_DATA_TYPE4 *) (q_base + q_row_offset);
+        for (int i = tid; i < DK_VEC; i += LM_WG) {
+            q_shared[i] = CONVERT_Q_ACC4(q_ptr[i]);
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const float slope = get_alibi_slope(max_bias, head_idx, n_head_log2, m0, m1);
+
+    ACC_TYPE4 o_acc[LM_DV_PER_THREAD];
+    #pragma unroll
+    for (int i = 0; i < LM_DV_PER_THREAD; ++i) o_acc[i] = (ACC_TYPE4)(0.0f);
+
+    // each group runs the online softmax over its slice of n_kv, merged at the end
+    ACC_TYPE m_i = FA_M_INIT;
+    ACC_TYPE l_i = 0.0f;
+
+    const int kv_per_g = (n_kv + LM_NG - 1) / LM_NG;
+    const int kv_start = gid * kv_per_g;
+    const int kv_end   = min(n_kv, kv_start + kv_per_g);
+
+    for (int kb = 0; kb < kv_per_g; kb += LM_BR) {
+        // partial dot products of LM_BR rows
+        for (int r = 0; r < LM_BR; ++r) {
+            const int k_idx = min(kv_start + kb + r, n_kv - 1);
+            const global KV_DATA_TYPE4 * k_ptr = (const global KV_DATA_TYPE4 *) (k_head + (ulong) k_idx * k_nb1);
+            ACC_TYPE4 dot4 = (ACC_TYPE4)(0.0f);
+            for (int k = tid_g; k < DK_VEC; k += LM_GRP) {
+                dot4 = mad(q_shared[k], CONVERT_KV_ACC4(k_ptr[k]), dot4);
+            }
+            part_l[gid][r][tid_g] = dot4.s0 + dot4.s1 + dot4.s2 + dot4.s3;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // lane r sums row r
+        if (tid_g < LM_BR) {
+            const int k_idx = kv_start + kb + tid_g;
+            __local const ACC_TYPE * part = part_l[gid][tid_g];
+            ACC_TYPE4 sum4 = vload4(0, part);
+            #pragma unroll
+            for (int i = 1; i < LM_GRP / 4; ++i) sum4 += vload4(i, part);
+            ACC_TYPE score = (sum4.s0 + sum4.s1 + sum4.s2 + sum4.s3) * scale;
+            if (logit_softcap > 0.0f) {
+                score = logit_softcap * tanh(score / logit_softcap);
+            }
+            if (mask_ptr != NULL && k_idx < kv_end) {
+                score += slope * (ACC_TYPE) mask_ptr[k_idx];
+            }
+            score_l[gid][tid_g] = score;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        for (int r = 0; r < LM_BR; ++r) {
+            const int k_idx = kv_start + kb + r;
+            if (k_idx < kv_end) {
+                const global KV_DATA_TYPE4 * v_ptr = (const global KV_DATA_TYPE4 *) (v_head + (ulong) k_idx * v_nb1);
+                const ACC_TYPE score      = score_l[gid][r];
+                const ACC_TYPE m_new      = max(m_i, score);
+                const ACC_TYPE scale_prev = native_exp(m_i - m_new);
+                const ACC_TYPE p          = native_exp(score - m_new);
+
+                #pragma unroll
+                for (int idx = 0; idx < LM_DV_PER_THREAD; ++idx) {
+                    const int dv_idx = tid_g + idx * LM_GRP;
+                    if (dv_idx < DV_VEC) {
+                        o_acc[idx] = mad(p, CONVERT_KV_ACC4(fa_load_v4(v_ptr + dv_idx)), o_acc[idx] * scale_prev);
+                    }
+                }
+                l_i = l_i * scale_prev + p;
+                m_i = m_new;
+            }
+        }
+    }
+
+    // merge the groups, sinks are added here once
+    __local ACC_TYPE  g_m[LM_NG];
+    __local ACC_TYPE  g_l[LM_NG];
+    __local ACC_TYPE4 g_o[LM_NG][DV_VEC];
+
+    if (tid_g == 0) {
+        g_m[gid] = m_i;
+        g_l[gid] = l_i;
+    }
+    {
+        #pragma unroll
+        for (int idx = 0; idx < LM_DV_PER_THREAD; ++idx) {
+            const int dv_idx = tid_g + idx * LM_GRP;
+            if (dv_idx < DV_VEC) {
+                g_o[gid][dv_idx] = o_acc[idx];
+            }
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (int dv_idx = tid; dv_idx < DV_VEC; dv_idx += LM_WG) {
+        ACC_TYPE m_final = g_m[0];
+        for (int s = 1; s < LM_NG; ++s) {
+            m_final = max(m_final, g_m[s]);
+        }
+        ACC_TYPE l_final = 0.0f;
+        if (sinks_void != NULL) {
+            const global ACC_TYPE * sinks_ptr = (const global ACC_TYPE *) ((const global char *) sinks_void + sinks_offset);
+            m_final = max(m_final, sinks_ptr[head_idx]);
+            l_final = native_exp(sinks_ptr[head_idx] - m_final);
+        }
+
+        ACC_TYPE4 o_merged = (ACC_TYPE4)(0.0f);
+        for (int s = 0; s < LM_NG; ++s) {
+            const ACC_TYPE alpha = native_exp(g_m[s] - m_final);
+            l_final += g_l[s] * alpha;
+            o_merged = mad((ACC_TYPE4)(alpha), g_o[s][dv_idx], o_merged);
+        }
+        const ACC_TYPE l_inv = (l_final > 0.0f) ? (1.0f / l_final) : 0.0f;
+
+        const ulong o_row_offset = batch_idx * o_nb3 + head_idx * o_nb1;
+        global O_DATA_TYPE4 * o_row = (global O_DATA_TYPE4 *) (o_base + o_row_offset);
+        o_row[dv_idx] = CONVERT_O_DATA4(o_merged * l_inv);
+    }
+}
+#endif  // GGML_CL_ONLY == 6
 
 #ifndef FA_DECODE_ONLY
 
