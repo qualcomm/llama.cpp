@@ -7120,7 +7120,7 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                    (op->src[0]->type == op->type) &&
                    (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16);
         case GGML_OP_ADD_ID:
-            return op->src[0]->type == GGML_TYPE_F32;
+            return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(op->src[0]);
         case GGML_OP_LOG:
             return op->src[0]->type == op->type && (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16);
         case GGML_OP_LEAKY_RELU:
@@ -7196,12 +7196,14 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
         case GGML_OP_CLAMP:
             return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_SOFT_MAX:
-        case GGML_OP_NORM:
             return true;
+        case GGML_OP_NORM:
+            return ggml_is_contiguous(op);
         case GGML_OP_RMS_NORM:
-            return op->src[0]->type == GGML_TYPE_F32 && op->ne[0] % 4 == 0 && ggml_is_contiguous_rows(op->src[0]);
+            return op->src[0]->type == GGML_TYPE_F32 && op->ne[0] % 4 == 0 && ggml_is_contiguous_rows(op->src[0]) &&
+                   ggml_is_contiguous(op);
         case GGML_OP_L2_NORM:
-            return ggml_is_contiguous_rows(op->src[0]);
+            return ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous(op);
         case GGML_OP_REPEAT:
             switch (op->type) {
                 case GGML_TYPE_F32:
@@ -7846,7 +7848,7 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             }
             return op->type == GGML_TYPE_F32 && ggml_is_contiguous(op);
         case GGML_OP_MEAN:
-            return op->src[0]->type == GGML_TYPE_F32;
+            return op->src[0]->type == GGML_TYPE_F32 && op->src[0]->nb[0] == ggml_type_size(op->src[0]->type);
         case GGML_OP_FLASH_ATTN_EXT: {
             // bias (ggml_flash_attn_ext_set_bias) is not supported
             if (ggml_flash_attn_ext_has_bias(op)) {
