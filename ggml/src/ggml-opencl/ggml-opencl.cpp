@@ -239,6 +239,10 @@ static ggml_cl_compiler_version get_adreno_cl_compiler_version(const char *drive
     return { type, major, minor, patch };
 }
 
+// Adreno 650 on Linux: keep only the biggest cores, and pin the blocking read too.
+// Set before the first ggml_cl_fast_cores call.
+static bool ggml_cl_pin_biggest = false;
+
 #ifdef __linux__
 // keep the queue's producer and consumer off a big.LITTLE CPU's little cores.
 static bool ggml_cl_fast_cores(cpu_set_t * set) {
@@ -271,7 +275,7 @@ static bool ggml_cl_fast_cores(cpu_set_t * set) {
 
         for (int i = 0; i < n; i++) {
             // an empirical ratio
-            if (3*cap[i] >= 2*biggest) {
+            if (ggml_cl_pin_biggest ? cap[i] == biggest : 3*cap[i] >= 2*biggest) {
                 CPU_SET(i, &res.set);
             }
         }
@@ -331,7 +335,7 @@ struct ggml_cl_pin_self {
     cpu_set_t prev;
     bool      pinned = false;
 
-    ggml_cl_pin_self() { pinned = ggml_cl_pin_current(&prev); }
+    ggml_cl_pin_self(bool on = true) { pinned = on && ggml_cl_pin_current(&prev); }
 
     ~ggml_cl_pin_self() {
         if (pinned) {
@@ -345,7 +349,7 @@ struct ggml_cl_pin_self {
 // Non-trivial constructor, so the scoped local is not flagged by -Wunused-variable (an error under
 // GGML_FATAL_WARNINGS).
 struct ggml_cl_pin_self {
-    ggml_cl_pin_self() {}
+    ggml_cl_pin_self(bool on = true) { GGML_UNUSED(on); }
 };
 
 #endif // __linux__
@@ -528,6 +532,10 @@ static std::vector<ggml_backend_device> ggml_opencl_probe_devices(ggml_backend_r
     cl_int                err;
     cl_context            shared_context;
     cl_context_properties properties[] = { (intptr_t) CL_CONTEXT_PLATFORM, (intptr_t) default_device->platform->id, 0 };
+
+#if defined(__linux__) && !defined(__ANDROID__)
+    ggml_cl_pin_biggest = strstr(default_device->version, "Adreno(TM) 650") != NULL;
+#endif
 
     {
         // Driver threads created here inherit the caller's affinity.
@@ -2581,13 +2589,19 @@ static void ggml_backend_opencl_buffer_reset(ggml_backend_buffer_t buffer) {
     ctx->reset();
 }
 
+// the read blocks until the queue is done
+static void ggml_backend_opencl_buffer_get_tensor_pinned(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    ggml_cl_pin_self pin(ggml_cl_pin_biggest);
+    ggml_backend_opencl_buffer_get_tensor(buffer, tensor, data, offset, size);
+}
+
 static ggml_backend_buffer_i ggml_backend_opencl_buffer_interface = {
     /* .free_buffer     = */ ggml_backend_opencl_buffer_free_buffer,
     /* .get_base        = */ ggml_backend_opencl_buffer_get_base,
     /* .init_tensor     = */ ggml_backend_opencl_buffer_init_tensor,
     /* .memset_tensor   = */ NULL,
     /* .set_tensor      = */ ggml_backend_opencl_buffer_set_tensor,
-    /* .get_tensor      = */ ggml_backend_opencl_buffer_get_tensor,
+    /* .get_tensor      = */ ggml_backend_opencl_buffer_get_tensor_pinned,
     /* .set_tensor_2d   = */ NULL,
     /* .get_tensor_2d   = */ NULL,
     /* .cpy_tensor      = */ NULL,
