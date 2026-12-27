@@ -145,6 +145,7 @@ struct ggml_opencl_rms_norm_kernels {
     cl_kernel kernel_rms_norm_mul;
     cl_kernel kernel_rms_norm_mul_add;
     cl_kernel kernel_add_rms_norm_mul = nullptr;   // residual add folded into the following rms_norm * w
+    cl_kernel kernel_rms_norm_mul_lmem = nullptr;  // rms_norm_mul without sub-group reduce (A6x)
 };
 
 struct ggml_opencl_l2_norm_kernels {
