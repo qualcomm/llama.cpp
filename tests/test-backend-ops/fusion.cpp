@@ -341,6 +341,95 @@ struct test_rms_norm_mul_rope : public test_case {
     }
 };
 
+// GGML_OP_ADD (bias row) + GGML_OP_ROPE + GGML_OP_ROPE (fused operation): the bias add of a fused qkv
+// projection, whose Q and K thirds are rotated (vision rope)
+struct test_qkv_bias_rope : public test_case {
+    const int d_head;
+    const int n_head;
+    const int n_pos;
+    const int reuse; // 1: the biased projection has a fourth reader, 2: the view of Q has a second reader, 3: K has its own positions
+
+    ggml_tensor * q = nullptr;
+    ggml_tensor * k = nullptr;
+    ggml_tensor * v = nullptr;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "QKV_BIAS_ROPE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { q, k, v }; }
+
+    std::string vars() override { return VARS_TO_STR4(d_head, n_head, n_pos, reuse); }
+
+    test_qkv_bias_rope(int d_head = 64, int n_head = 16, int n_pos = 150, int reuse = 0) :
+        d_head(d_head),
+        n_head(n_head),
+        n_pos(n_pos),
+        reuse(reuse) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_embd = (int64_t) d_head * n_head;
+
+        ggml_tensor * a    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3 * n_embd, n_pos);
+        ggml_tensor * b    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3 * n_embd, n_pos);
+        ggml_tensor * c    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3 * n_embd);
+        ggml_tensor * pos  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_pos * 4);
+        ggml_tensor * pos2 = reuse == 3 ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_pos * 4) : pos;
+        ggml_set_name(a, "a");
+        ggml_set_name(b, "b");
+        ggml_set_name(c, "c");
+        ggml_set_name(pos, "pos");
+        ggml_set_name(pos2, reuse == 3 ? "pos2" : "pos");
+
+        // the projection and its bias, split as in the Qwen3-VL vision tower
+        ggml_tensor * cur = ggml_add(ctx, ggml_mul(ctx, a, b), c);
+        ggml_set_name(cur, "qkv");
+
+        ggml_tensor * views[3];
+        for (int i = 0; i < 3; i++) {
+            views[i] = ggml_view_3d(ctx, cur, d_head, n_head, n_pos, ggml_row_size(cur->type, d_head), cur->nb[1],
+                                    ggml_row_size(cur->type, i * n_embd));
+        }
+
+        int sections[4] = { d_head / 4, d_head / 4, d_head / 4, d_head / 4 };
+        q = ggml_rope_multi(ctx, views[0], pos, nullptr, d_head / 2, sections, GGML_ROPE_TYPE_VISION, 32768, 10000.0f, 1.0f, 0.0f,
+                            1.0f, 32.0f, 1.0f);
+        k = ggml_rope_multi(ctx, views[1], pos2, nullptr, d_head / 2, sections, GGML_ROPE_TYPE_VISION, 32768, 10000.0f, 1.0f, 0.0f,
+                            1.0f, 32.0f, 1.0f);
+        v = ggml_cont(ctx, views[2]);
+        ggml_set_name(q, "q");
+        ggml_set_name(k, "k");
+        ggml_set_name(v, "v");
+
+        ggml_tensor * out = ggml_add(ctx, ggml_add(ctx, q, k), v);
+        if (reuse == 1) {
+            out = ggml_add(ctx, out, ggml_cont(ctx, ggml_view_3d(ctx, cur, d_head, n_head, n_pos, ggml_row_size(cur->type, d_head), cur->nb[1], 0)));
+        } else if (reuse == 2) {
+            out = ggml_add(ctx, out, ggml_cont(ctx, views[0]));
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                // the patch coordinates
+                std::vector<int> data(n_pos * 4);
+                for (int i = 0; i < n_pos * 4; i++) {
+                    data[i] = rand() % 64;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_SCALE + GGML_UNARY_OP_TANH + GGML_OP_SCALE
 struct test_softcap : public test_case {
     const ggml_type type;
@@ -4467,6 +4556,15 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             }
         }
     } // view test
+    // the bias add of a fused qkv projection + the vision rope of Q and K: head sizes around the workgroup size
+    for (std::array<int, 3> s : std::initializer_list<std::array<int, 3>>{
+             { 64, 16, 150 }, { 72, 16, 27 }, { 32, 12, 9 }, { 128, 3, 5 }, { 80, 2, 3 }, { 8, 2, 3 }, { 4, 1, 1 } }) {
+        test_cases.emplace_back(new test_qkv_bias_rope(s[0], s[1], s[2]));
+    }
+    for (int reuse : { 1, 2, 3 }) {
+        test_cases.emplace_back(new test_qkv_bias_rope(64, 16, 37, reuse));
+    }
+
     test_cases.emplace_back(new test_softcap(GGML_TYPE_F32, {10, 10, 10, 10}, 50.0f));
 
     for (float eps : { 0.0f, 1e-6f, 1e-4f, 1e-1f, 10.f }) {
