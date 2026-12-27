@@ -273,6 +273,7 @@ struct ggml_opencl_fa_kernels {
     std::map<std::pair<int, int>, cl_kernel> f32_f16_q1_split;       // flash-decoding K-split
     // vec decode
     std::map<std::pair<int, int>, cl_kernel> f32_f16_q1_vec;
+    std::map<std::pair<int, int>, cl_kernel> f32_f16_q1_lmem;        // decode without sub-group reduce (A6x)
     bool f32_f16_vec_512_attempted = false;
     std::map<std::tuple<int, int, int>, cl_kernel> f32_f16_mq_decode;
     std::map<std::tuple<int, int, int>, size_t>    f32_f16_mq_decode_wg;
