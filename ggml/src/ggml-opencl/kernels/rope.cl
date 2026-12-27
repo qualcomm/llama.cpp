@@ -675,6 +675,99 @@ kernel void kernel_rope_vision_f32(
     }
 }
 
+// kernel_rope_vision_f32 for the Q and K thirds of a fused qkv projection, with the bias add in
+// front of it: src0 holds the rows [Q | K | V] without the bias, src2 the bias row. Writes the
+// rotated Q and K and V + bias; dst_v is the result of the add and may be src0.
+kernel void kernel_rope_vision_f32_qkv(
+        global float * src0,
+        ulong offset0,
+        global int * src1,
+        ulong offset1,
+        global float * src2,
+        ulong offset2,
+        global float * dst_q,
+        ulong offset_q,
+        global float * dst_k,
+        ulong offset_k,
+        global float * dst_v,
+        ulong offset_v,
+        int ne00,
+        int ne01,
+        int ne02,
+        ulong nb01,
+        ulong nbv1,
+        int n_dims,
+        int n_ctx_orig,
+        float freq_base,
+        float freq_scale,
+        float ext_factor,
+        float attn_factor,
+        float beta_fast,
+        float beta_slow,
+        int4 sections
+) {
+    src0 = (global float*)((global char*)src0 + offset0);
+    src1 = (global int*)((global char*)src1 + offset1);
+    src2 = (global float*)((global char*)src2 + offset2);
+    dst_q = (global float*)((global char*)dst_q + offset_q);
+    dst_k = (global float*)((global char*)dst_k + offset_k);
+    dst_v = (global float*)((global char*)dst_v + offset_v);
+
+    int i2 = get_group_id(1);
+    int i1 = get_group_id(0);
+
+    // elements of Q (and of K, V) in a row
+    const int n = ne00*ne01;
+
+    global float * x = (global float *)((global char *) src0 + i2*nb01) + i1*ne00;
+    global float * b = src2 + i1*ne00;
+    global float * q = dst_q + (i2*ne01 + i1)*ne00;
+    global float * k = dst_k + (i2*ne01 + i1)*ne00;
+    global float * v = (global float *)((global char *) dst_v + i2*nbv1) + i1*ne00 + 2*n;
+
+    for (int i0 = get_local_id(0); i0 < ne00; i0 += get_local_size(0)) {
+        v[i0] = x[2*n + i0] + b[2*n + i0];
+    }
+
+    float2 corr_dims = rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow);
+
+    global int * pos = src1;
+
+    const int sect_dims = sections.s0 + sections.s1;
+    const int sec_w = sections.s1 + sections.s0;
+
+    float inv_ndims = -1.f/n_dims;
+
+    for (int i0 = 2*get_local_id(0); i0 < ne00; i0 += 2*get_local_size(0)) {
+        int ic = i0/2;
+
+        const int sector = (i0/2) % sect_dims;
+        float theta_base = 0.0f;
+
+        if (sector < sections.s0) {
+            const int p = sector;
+            theta_base = pos[i2] * pow(freq_base, inv_ndims*2.0f*p);
+        } else if (sector >= sections.s0 && sector < sec_w) {
+            const int p = sector - sections.s0;
+            theta_base = pos[i2 + ne02] * pow(freq_base, inv_ndims*2.0f*p);
+        }
+
+        float2 cos_sin_theta = rope_yarn(theta_base, freq_scale, corr_dims, i0, ext_factor, attn_factor);
+
+        float x0 = x[ic] + b[ic];
+        float x1 = x[ic + n_dims] + b[ic + n_dims];
+
+        q[ic]          = x0*cos_sin_theta.s0 - x1*cos_sin_theta.s1;
+        q[ic + n_dims] = x0*cos_sin_theta.s1 + x1*cos_sin_theta.s0;
+
+        x0 = x[n + ic] + b[n + ic];
+        x1 = x[n + ic + n_dims] + b[n + ic + n_dims];
+
+        k[ic]          = x0*cos_sin_theta.s0 - x1*cos_sin_theta.s1;
+        k[ic + n_dims] = x0*cos_sin_theta.s1 + x1*cos_sin_theta.s0;
+    }
+}
+
 kernel void kernel_rope_vision_f16(
         global void * src0,
         ulong offset0,

@@ -198,6 +198,7 @@ struct ggml_opencl_rope_kernels {
     cl_kernel kernel_rope_multi_f32;
     cl_kernel kernel_rope_multi_f16;
     cl_kernel kernel_rope_vision_f32;
+    cl_kernel kernel_rope_vision_f32_qkv = nullptr;   // bias add of a fused qkv projection + rope of Q and of K
     cl_kernel kernel_rope_vision_f16;
 };
 
@@ -1151,6 +1152,7 @@ bool ggml_opencl_can_fuse_add_rms_norm(const ggml_backend_opencl_context * backe
 void ggml_opencl_op_rms_norm_mul_add_fused(ggml_backend_t backend, ggml_tensor * rms_norm_tensor, ggml_tensor * mul_tensor, ggml_tensor * add_tensor);
 void ggml_opencl_op_norm_fused(ggml_backend_t backend, ggml_tensor * norm_tensor, ggml_tensor * mul_tensor, ggml_tensor * add_tensor);
 void ggml_opencl_op_group_norm_fused(ggml_backend_t backend, ggml_tensor * gn_tensor, ggml_tensor * mul_tensor, ggml_tensor * add_tensor);
+void ggml_opencl_op_add_rope_fused(ggml_backend_t backend, const ggml_tensor * add, const ggml_tensor * rope_q, ggml_tensor * rope_k);
 void ggml_cl_moe_combine_fused(ggml_backend_t backend, const ggml_tensor * mul, const ggml_tensor * dst);
 void ggml_cl_moe_bias_glu_fused(ggml_backend_t backend, ggml_tensor * gate_mm, const ggml_tensor * gate_add,
                                 ggml_tensor * up_mm, const ggml_tensor * up_add, const ggml_tensor * glu);
