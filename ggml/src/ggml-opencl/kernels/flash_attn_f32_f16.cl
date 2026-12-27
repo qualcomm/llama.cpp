@@ -167,7 +167,7 @@ inline half fa_load_v(const global half * v) {
     return (h & 0x7c00) == 0x7c00 ? (half) 0.0f : as_half(h);
 }
 
-// One kernel per program: 1 tile, 2 q1, 3 q1_vec, 4 q1_split, 5 merge, 6 q1_lmem
+// One kernel per program: 1 tile, 2 q1, 3 q1_vec, 4 q1_split, 5 merge, 6 q1_lmem, 7 lmem tile
 #ifdef GGML_CL_ONLY
 #if GGML_CL_ONLY == 1
 #define FA_PREFILL_ONLY
@@ -1483,6 +1483,317 @@ __kernel void flash_attn_f32_f16_q1_lmem(
     }
 }
 #endif  // GGML_CL_ONLY == 6
+
+// flash_attn_f32_f16_lmem
+// prefill tile with a small lane state: a lane of the tile above holds a whole query
+// row and a whole output row, too much at head size 128. Here a workgroup takes
+// LMT_BM query rows and LMT_BN KV rows per pass, in three steps:
+//   scores:  a lane owns 4 query rows x 4 KV rows. The query block is kept transposed
+//            in local memory, so one load gives one element of 4 rows.
+//   softmax: a lane owns a slice of one query row, the row is reduced through local memory.
+//   P*V:     a lane owns 4 query rows x 2 float4 of the output.
+// K and V are read 8 halfs per load. Needs DK and DV to be multiples of 8 and <= 128,
+// BLOCK_M (the blk granularity) a multiple of LMT_BM and BLOCK_N a divisor of LMT_BN.
+#if defined(GGML_CL_ONLY) && GGML_CL_ONLY == 7
+#define LMT_WG 128
+#define LMT_BM 32
+#define LMT_BN 64
+#define LMT_SP (LMT_WG / LMT_BM)   // softmax slices per query row
+#define LMT_SL (LMT_BN / LMT_SP)   // KV rows per slice
+#define LMT_MAD(C) \
+    t  = vload4(0, qt + C * LMT_BM); \
+    a0 = mad(t, k0.s##C, a0); a1 = mad(t, k1.s##C, a1); a2 = mad(t, k2.s##C, a2); a3 = mad(t, k3.s##C, a3);
+// fa_load_v4 for 8 halfs read as 4 floats
+inline half8 fa_load_v8(const global float * v) {
+    const ushort8 h = as_ushort8(vload4(0, v));
+    return as_half8(select(h, (ushort8)(0), (h & (ushort8)(0x7c00)) == (ushort8)(0x7c00)));
+}
+
+__kernel void flash_attn_f32_f16_lmem(
+    const global void * q_void, ulong q_offset,
+    const global void * k_void, ulong k_offset,
+    const global void * v_void, ulong v_offset,
+    global void * o_void, ulong o_offset,
+    const float scale,
+    const int n_q,
+    const int n_kv,
+    const int is_causal,
+    const int n_head,
+    const ulong q_nb1, const ulong q_nb2, const ulong q_nb3,
+    const ulong k_nb1, const ulong k_nb2, const ulong k_nb3,
+    const ulong v_nb1, const ulong v_nb2, const ulong v_nb3,
+    const ulong o_nb1, const ulong o_nb2, const ulong o_nb3,
+    const float max_bias,
+    const float m0,
+    const float m1,
+    const int n_head_log2,
+    const float logit_softcap,
+    const int n_head_kv,
+    const global void* mask_void,
+    const ulong mask_offset,
+    const ulong mask_nb1,
+    const ulong mask_nb2,
+    const ulong mask_nb3,
+    const int mask_ne2,
+    const int mask_ne3,
+    const global void* sinks_void,
+    const ulong sinks_offset,
+    const global void * k_pad_void,
+    const global void * v_pad_void,
+    const global void * mask_pad_void,
+    const global char * blk,
+    const int n_kv_blocks,
+    const ulong mask_pad_nb1,
+    const ulong mask_pad_nb2,
+    const ulong mask_pad_nb3
+) {
+    const int tid            = get_local_id(0);
+    const int qb             = get_group_id(0) * LMT_BM;
+    const int head_batch_idx = get_global_id(1);
+
+    const int batch_idx = head_batch_idx / n_head;
+    const int head_idx  = head_batch_idx % n_head;
+
+    const int gqa_ratio   = n_head / n_head_kv;
+    const int head_kv_idx = head_idx / gqa_ratio;
+
+    const global char * q_head = (const global char *) q_void + q_offset + batch_idx * q_nb3 + head_idx * q_nb2;
+    const global char * k_head = (const global char *) k_void + k_offset + batch_idx * k_nb3 + head_kv_idx * k_nb2;
+    const global char * v_head = (const global char *) v_void + v_offset + batch_idx * v_nb3 + head_kv_idx * v_nb2;
+    global       char * o_head = (global       char *) o_void + o_offset + batch_idx * o_nb3 + head_idx * o_nb1;
+
+    const int mask_head_idx  = mask_void != NULL ? head_idx  % mask_ne2 : 0;
+    const int mask_batch_idx = mask_void != NULL ? batch_idx % mask_ne3 : 0;
+    const global char * mask_base = NULL;
+    if (mask_void != NULL) {
+        mask_base = (const global char *) mask_void + mask_offset + mask_batch_idx * mask_nb3 + mask_head_idx * mask_nb2;
+    }
+    const global char * blk_base = NULL;
+    if (blk != NULL) {
+        const int n_q_blocks = (n_q + BLOCK_M - 1) / BLOCK_M;
+        blk_base = blk + (((mask_batch_idx * mask_ne2) + mask_head_idx) * n_q_blocks + qb / BLOCK_M) * n_kv_blocks;
+    }
+
+    const float slope = get_alibi_slope(max_bias, head_idx, n_head_log2, m0, m1);
+
+    __local float l_s[LMT_BN * LMT_BM];   // scores, then probabilities, [kv][q]
+    __local float l_qt[DK * LMT_BM];      // the query block, [dk][q]
+    __local float l_m[LMT_BM];
+    __local float l_l[LMT_BM];
+    __local float l_sp[LMT_BM];
+    __local float l_pm[LMT_WG];
+    __local float l_ps[LMT_WG];
+
+    // scores: query rows sq.., KV rows sk.. of the pass
+    const int sq = (tid % (LMT_BM / 4)) * 4;
+    const int sk = (tid / (LMT_BM / 4)) * 4;
+    // softmax: query row mq, slice ms
+    const int mq = tid % LMT_BM;
+    const int ms = tid / LMT_BM;
+    // P*V: query rows pq.., output float4 2*pd and 2*pd + 1
+    const int pq   = sq;
+    const int pd   = tid / (LMT_BM / 4);
+    const int p_on = pd < DV / 8 && qb + pq < n_q;
+
+    for (int i = tid; i < LMT_BM * DK_VEC; i += LMT_WG) {
+        const int row = i / DK_VEC;
+        const int d4  = i % DK_VEC;
+        float4 x = (float4)(0.0f);
+        if (qb + row < n_q) {
+            x = vload4(d4, (const global float *) (q_head + (qb + row) * q_nb1));
+        }
+        l_qt[(4 * d4    ) * LMT_BM + row] = x.s0;
+        l_qt[(4 * d4 + 1) * LMT_BM + row] = x.s1;
+        l_qt[(4 * d4 + 2) * LMT_BM + row] = x.s2;
+        l_qt[(4 * d4 + 3) * LMT_BM + row] = x.s3;
+    }
+    if (tid < LMT_BM) {
+        l_m[tid] = FA_M_INIT;
+        l_l[tid] = 0.0f;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float4 o0 = (float4)(0.0f), o1 = (float4)(0.0f), o2 = (float4)(0.0f), o3 = (float4)(0.0f);
+    float4 o4 = (float4)(0.0f), o5 = (float4)(0.0f), o6 = (float4)(0.0f), o7 = (float4)(0.0f);
+
+    const int kstep = (int) (k_nb1 / 4);
+    const int vstep = (int) (v_nb1 / 4);
+
+    for (int ks = 0; ks < n_kv; ks += LMT_BN) {
+        // KV rows of the pass that some query row of the block may see, and whether
+        // the mask has to be read
+        int kv_hi = min(LMT_BN, n_kv - ks);
+        int use_mask = mask_base != NULL;
+        if (is_causal) {
+            kv_hi = min(kv_hi, n_kv - n_q + min(qb + LMT_BM, n_q) - ks);
+        }
+        if (blk_base != NULL) {
+            int last = -1;
+            int all  = 1;
+            for (int b = 0; b < LMT_BN / BLOCK_N && ks / BLOCK_N + b < n_kv_blocks; b++) {
+                const char c = blk_base[ks / BLOCK_N + b];
+                if (c != 0) {
+                    last = b;
+                }
+                all &= c == 2;
+            }
+            kv_hi = min(kv_hi, (last + 1) * BLOCK_N);
+            if (all) {
+                use_mask = 0;
+            }
+        }
+        if (kv_hi <= 0) {
+            continue;
+        }
+
+        {
+            float4 a0 = (float4)(0.0f), a1 = (float4)(0.0f), a2 = (float4)(0.0f), a3 = (float4)(0.0f);
+            if (sk < kv_hi && qb + sq < n_q) {
+                const global float * kp = (const global float *) (k_head + (ks + sk) * k_nb1);
+                // rows past the end read the first row, their scores are dropped below
+                const int ko1 = ks + sk + 1 < n_kv ?     kstep : 0;
+                const int ko2 = ks + sk + 2 < n_kv ? 2 * kstep : 0;
+                const int ko3 = ks + sk + 3 < n_kv ? 3 * kstep : 0;
+                for (int d = 0; d < DK / 8; d++) {
+                    const float8 k0 = convert_float8(as_half8(vload4(d, kp)));
+                    const float8 k1 = convert_float8(as_half8(vload4(d, kp + ko1)));
+                    const float8 k2 = convert_float8(as_half8(vload4(d, kp + ko2)));
+                    const float8 k3 = convert_float8(as_half8(vload4(d, kp + ko3)));
+                    const __local float * qt = l_qt + 8 * d * LMT_BM + sq;
+                    float4 t;
+                    LMT_MAD(0) LMT_MAD(1) LMT_MAD(2) LMT_MAD(3)
+                    LMT_MAD(4) LMT_MAD(5) LMT_MAD(6) LMT_MAD(7)
+                }
+                a0 *= scale; a1 *= scale; a2 *= scale; a3 *= scale;
+                if (logit_softcap > 0.0f) {
+                    a0 = logit_softcap * tanh(a0 / logit_softcap);
+                    a1 = logit_softcap * tanh(a1 / logit_softcap);
+                    a2 = logit_softcap * tanh(a2 / logit_softcap);
+                    a3 = logit_softcap * tanh(a3 / logit_softcap);
+                }
+            }
+            vstore4(a0, 0, l_s + (sk    ) * LMT_BM + sq);
+            vstore4(a1, 0, l_s + (sk + 1) * LMT_BM + sq);
+            vstore4(a2, 0, l_s + (sk + 2) * LMT_BM + sq);
+            vstore4(a3, 0, l_s + (sk + 3) * LMT_BM + sq);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // mask and slice maximum
+        {
+            const int row = qb + mq;
+            int jv = row < n_q ? kv_hi : 0;
+            if (is_causal) {
+                jv = min(jv, n_kv - n_q + row + 1 - ks);
+            }
+            const global MASK_DATA_TYPE * mp = (const global MASK_DATA_TYPE *) (mask_base + min(row, n_q - 1) * mask_nb1) + ks;
+            float pm = FA_M_INIT;
+            for (int j = ms * LMT_SL; j < (ms + 1) * LMT_SL; j += 4) {
+                float4 s = (float4)(l_s[j * LMT_BM + mq], l_s[(j + 1) * LMT_BM + mq],
+                                    l_s[(j + 2) * LMT_BM + mq], l_s[(j + 3) * LMT_BM + mq]);
+                if (use_mask && j < jv) {
+                    if (j + 3 < jv) {
+                        s += slope * convert_float4(vload4(0, mp + j));
+                    } else {
+                        s.s0 += slope * (float) mp[j];
+                        if (j + 1 < jv) s.s1 += slope * (float) mp[j + 1];
+                        if (j + 2 < jv) s.s2 += slope * (float) mp[j + 2];
+                    }
+                }
+                s = select((float4)(FA_M_INIT), s, (int4)(j, j + 1, j + 2, j + 3) < (int4)(jv));
+                l_s[j * LMT_BM + mq]       = s.s0;
+                l_s[(j + 1) * LMT_BM + mq] = s.s1;
+                l_s[(j + 2) * LMT_BM + mq] = s.s2;
+                l_s[(j + 3) * LMT_BM + mq] = s.s3;
+                pm = max(pm, max(max(s.s0, s.s1), max(s.s2, s.s3)));
+            }
+            l_pm[tid] = pm;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // every lane of a row takes the row maximum, then the probabilities of its slice
+        const float m_old = l_m[mq];
+        float m_new = m_old;
+        for (int s = 0; s < LMT_SP; s++) {
+            m_new = max(m_new, l_pm[s * LMT_BM + mq]);
+        }
+        // whole row masked so far: keep the exp() arguments far negative
+        const float m_exp = m_new <= FA_M_INIT ? 0.0f : m_new;
+        {
+            float ps = 0.0f;
+            for (int j = ms * LMT_SL; j < (ms + 1) * LMT_SL; j++) {
+                const float p = native_exp(l_s[j * LMT_BM + mq] - m_exp);
+                l_s[j * LMT_BM + mq] = p;
+                ps += p;
+            }
+            l_ps[tid] = ps;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (ms == 0) {
+            const float sp = native_exp(m_old - m_exp);
+            float l = l_l[mq] * sp;
+            for (int s = 0; s < LMT_SP; s++) {
+                l += l_ps[s * LMT_BM + mq];
+            }
+            l_l[mq]  = l;
+            l_m[mq]  = m_new;
+            l_sp[mq] = sp;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (p_on) {
+            const float4 sp = vload4(0, l_sp + pq);
+            o0 *= sp.s0; o1 *= sp.s1; o2 *= sp.s2; o3 *= sp.s3;
+            o4 *= sp.s0; o5 *= sp.s1; o6 *= sp.s2; o7 *= sp.s3;
+            const global float * vp = (const global float *) (v_head + ks * v_nb1) + 4 * pd;
+            for (int j = 0; j < kv_hi; j++) {
+                const float4 p  = vload4(0, l_s + j * LMT_BM + pq);
+                const float8 v8 = convert_float8(fa_load_v8(vp + j * vstep));
+                o0 = mad(v8.lo, p.s0, o0); o1 = mad(v8.lo, p.s1, o1); o2 = mad(v8.lo, p.s2, o2); o3 = mad(v8.lo, p.s3, o3);
+                o4 = mad(v8.hi, p.s0, o4); o5 = mad(v8.hi, p.s1, o5); o6 = mad(v8.hi, p.s2, o6); o7 = mad(v8.hi, p.s3, o7);
+            }
+        }
+        // the next pass overwrites l_s
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    if (tid < LMT_BM) {
+        float sp = 1.0f;
+        if (sinks_void != NULL) {
+            const global float * sinks_ptr = (const global float *) ((const global char *) sinks_void + sinks_offset);
+            const float m_i     = l_m[tid];
+            const float m_sink  = sinks_ptr[head_idx];
+            const float m_final = max(m_i, m_sink);
+            sp = exp(m_i - m_final);
+            l_l[tid] = l_l[tid] * sp + exp(m_sink - m_final);
+        }
+        l_sp[tid] = sp;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (p_on) {
+        const float4 l   = vload4(0, l_l + pq);
+        const float4 inv = select((float4)(0.0f), vload4(0, l_sp + pq) / l, l > 0.0f);
+        global float * op = (global float *) (o_head + (qb + pq) * o_nb2);
+        const int ostep = (int) (o_nb2 / 4);
+        vstore4(o0 * inv.s0, 2 * pd, op);
+        vstore4(o4 * inv.s0, 2 * pd + 1, op);
+        if (qb + pq + 1 < n_q) {
+            vstore4(o1 * inv.s1, 2 * pd, op + ostep);
+            vstore4(o5 * inv.s1, 2 * pd + 1, op + ostep);
+        }
+        if (qb + pq + 2 < n_q) {
+            vstore4(o2 * inv.s2, 2 * pd, op + 2 * ostep);
+            vstore4(o6 * inv.s2, 2 * pd + 1, op + 2 * ostep);
+        }
+        if (qb + pq + 3 < n_q) {
+            vstore4(o3 * inv.s3, 2 * pd, op + 3 * ostep);
+            vstore4(o7 * inv.s3, 2 * pd + 1, op + 3 * ostep);
+        }
+    }
+}
+#endif  // GGML_CL_ONLY == 7
 
 #ifndef FA_DECODE_ONLY
 

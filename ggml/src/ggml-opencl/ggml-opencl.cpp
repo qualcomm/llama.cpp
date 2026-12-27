@@ -962,7 +962,10 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     backend_ctx->gpu_family = dev_ctx->gpu_family;
     backend_ctx->adreno_gen = dev_ctx->adreno_gen;
     if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO) {
-        ggml_cl_init_fa_dims_table(backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E);
+        // A6X keeps the BM=64 tile for DK=128 as well: prefill runs the tile there, and the lmem
+        // tile needs BLOCK_M to be a multiple of 32
+        ggml_cl_init_fa_dims_table(backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E ||
+                                   backend_ctx->adreno_gen == ADRENO_GPU_GEN::A6X);
 
         // Use wave size of 64 for all Adreno GPUs.
         backend_ctx->adreno_wave_size = 64;
