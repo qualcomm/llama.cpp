@@ -21,6 +21,11 @@ void ggml_cl_load_kernels_rms_norm(ggml_backend_opencl_context * backend_ctx) {
         CL_CHECK((backend_ctx->rms_norm.kernel_add_rms_norm_mul       = clCreateKernel(cl_program_for_kernel(backend_ctx, kernel_src, compile_opts, shared_rms_norm, 2), "kernel_add_rms_norm_mul", &err), err));
         CL_CHECK((backend_ctx->rms_norm.kernel_rms_norm_mul_add       = clCreateKernel(cl_program_for_kernel(backend_ctx, kernel_src, compile_opts, shared_rms_norm, 3), "kernel_rms_norm_mul_add", &err), err));
         CL_CHECK((backend_ctx->rms_norm.kernel_rms_norm_mul_add_scale = clCreateKernel(cl_program_for_kernel(backend_ctx, kernel_src, compile_opts, shared_rms_norm, 4), "kernel_rms_norm_mul_add_scale", &err), err));
+        // sub-group reductions are slow on A6x
+        static const char * lmem_env = getenv("GGML_OPENCL_RMS_NORM_LMEM");
+        if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::A6X && !(lmem_env && lmem_env[0] == '0')) {
+            CL_CHECK((backend_ctx->rms_norm.kernel_rms_norm_mul_lmem = clCreateKernel(cl_program_for_kernel(backend_ctx, kernel_src, compile_opts, shared_rms_norm, 6), "kernel_rms_norm_mul_lmem", &err), err));
+        }
         GGML_LOG_CONT(".");
     }
 
@@ -285,6 +290,20 @@ void ggml_opencl_op_rms_norm_fused(ggml_backend_t backend, ggml_tensor * rms_nor
     size_t global_work_size[] = {(size_t)ne01*nth, (size_t)ne02, (size_t)ne03};
     size_t local_work_size[] = {(size_t)nth, 1, 1};
 
+    // up to 64 lanes a row and 256 lanes a workgroup
+    int grp_log2 = 2;
+    if (backend_ctx->rms_norm.kernel_rms_norm_mul_lmem) {
+        kernel = backend_ctx->rms_norm.kernel_rms_norm_mul_lmem;
+        max_workgroup_size = MIN(256, (int)backend_ctx->get_kernel_workgroup_size(kernel));
+        while ((1 << grp_log2) < ne00/4 && grp_log2 < 6 && (2 << grp_log2) <= max_workgroup_size) {
+            grp_log2++;
+        }
+        const int rows = MIN(max_workgroup_size >> grp_log2, ne01);
+        nth = rows << grp_log2;
+        global_work_size[0] = (size_t)((ne01 + rows - 1)/rows)*nth;
+        local_work_size[0]  = nth;
+    }
+
     CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),        &x.mem));
     CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong),      &x.offset));
     CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),        &extra1->data_device));
@@ -309,9 +328,16 @@ void ggml_opencl_op_rms_norm_fused(ggml_backend_t backend, ggml_tensor * rms_nor
     CL_CHECK(clSetKernelArg(kernel, 21, sizeof(cl_ulong),      &nb2));
     CL_CHECK(clSetKernelArg(kernel, 22, sizeof(cl_ulong),      &nb3));
     CL_CHECK(clSetKernelArg(kernel, 23, sizeof(float),         &eps));
-    CL_CHECK(clSetKernelArg(kernel, 24, sizeof(float)*sgs,     NULL));
-    CL_CHECK(clSetKernelArg(kernel, 25, sizeof(float),         &x.lo));
-    CL_CHECK(clSetKernelArg(kernel, 26, sizeof(float),         &x.hi));
+    if (backend_ctx->rms_norm.kernel_rms_norm_mul_lmem) {
+        CL_CHECK(clSetKernelArg(kernel, 24, sizeof(int),           &grp_log2));
+        CL_CHECK(clSetKernelArg(kernel, 25, sizeof(float)*nth,     NULL));
+        CL_CHECK(clSetKernelArg(kernel, 26, sizeof(float),         &x.lo));
+        CL_CHECK(clSetKernelArg(kernel, 27, sizeof(float),         &x.hi));
+    } else {
+        CL_CHECK(clSetKernelArg(kernel, 24, sizeof(float)*sgs,     NULL));
+        CL_CHECK(clSetKernelArg(kernel, 25, sizeof(float),         &x.lo));
+        CL_CHECK(clSetKernelArg(kernel, 26, sizeof(float),         &x.hi));
+    }
 
     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
 }

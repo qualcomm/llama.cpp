@@ -164,6 +164,7 @@ struct ggml_opencl_rms_norm_kernels {
     // x2ue
     cl_kernel kernel_rms_norm_mul_add_scale;
     cl_kernel kernel_add_rms_norm_mul = nullptr;
+    cl_kernel kernel_rms_norm_mul_lmem = nullptr;  // rms_norm_mul without sub-group reduce (A6x)
     cl_kernel kernel_mul_mat_f32_f32_gelu;
 };
 

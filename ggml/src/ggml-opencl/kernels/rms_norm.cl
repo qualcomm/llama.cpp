@@ -457,3 +457,84 @@ kernel void kernel_rms_norm_mul_add_scale(
     }
 }
 #endif
+
+//------------------------------------------------------------------------------
+// rms_norm_mul without sub-group reductions, they are slow on Adreno A6x.
+// A group of (1 << grp_log2) lanes takes one row and reduces it through local
+// memory; a workgroup takes local_size >> grp_log2 rows of dim 1.
+//------------------------------------------------------------------------------
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 6
+kernel void kernel_rms_norm_mul_lmem(
+        global char * src0,
+        ulong offset0,
+        global char * src1,
+        ulong offset1,
+        global char * dst,
+        ulong offsetd,
+        int ne00,
+        int ne01,
+        int ne02,
+        int ne03,
+        ulong nb01,
+        ulong nb02,
+        ulong nb03,
+        int ne10,
+        int ne11,
+        int ne12,
+        int ne13,
+        ulong nb11,
+        ulong nb12,
+        ulong nb13,
+        ulong nb1,
+        ulong nb2,
+        ulong nb3,
+        float eps,
+        int grp_log2,
+        local float * part,
+        float clamp_lo,
+        float clamp_hi
+) {
+    src0 = src0 + offset0;
+    src1 = src1 + offset1;
+    dst  = dst  + offsetd;
+
+    const int grp = 1 << grp_log2;
+    const int lid = get_local_id(0);
+    const int gid = lid >> grp_log2;
+    const int tid = lid & (grp - 1);
+
+    int i03 = get_group_id(2);
+    int i02 = get_group_id(1);
+    int i01 = get_group_id(0)*(get_local_size(0) >> grp_log2) + gid;
+
+    global float4 * x = (global float4 *) (src0 + i03*nb03 + i02*nb02 + i01*nb01);
+    global float4 * f = (global float4 *) (src1 + (i03%ne13)*nb13 + (i02%ne12)*nb12 + (i01%ne11)*nb11);
+
+    // the last workgroup may run past ne01
+    const int n4 = i01 < ne01 ? ne00/4 : 0;
+
+    float sumf = 0;
+    for (int i00 = tid; i00 < n4; i00 += grp) {
+        const float4 v = rms_clamp4(x[i00], clamp_lo, clamp_hi);
+        sumf += dot(v, v);
+    }
+    part[lid] = sumf;
+
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // every lane sums the partials of its row
+    float4 sum4 = 0;
+    for (int i = 0; i < grp/4; i++) {
+        sum4 += vload4(gid*(grp/4) + i, part);
+    }
+    sumf = sum4.s0 + sum4.s1 + sum4.s2 + sum4.s3;
+
+    float mean  = sumf / ne00;
+    float scale = 1.0f/sqrt(mean + eps);
+
+    global float4 * y = (global float4 *) (dst + i03*nb3 + i02*nb2 + i01*nb1);
+    for (int i00 = tid; i00 < n4; i00 += grp) {
+        y[i00] = (rms_clamp4(x[i00], clamp_lo, clamp_hi) * scale) * f[i00%(ne10/4)];
+    }
+}
+#endif
