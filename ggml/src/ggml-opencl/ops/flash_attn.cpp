@@ -374,6 +374,30 @@ static bool ggml_opencl_fa_use_quant_split(const ggml_backend_opencl_context * b
     return !ggml_opencl_fa_e17_shuffle_loop_crash(backend_ctx);
 }
 
+// Whether to build the lmem prefill tile for a head size. Faster than the tile on the 840,
+// and at head size 128 on the Adreno 642L, 650 and 740; not faster at head size 64 on those,
+// on the 619, and on X1E past 512 KV rows.
+static bool ggml_opencl_fa_use_tile_lmem(const ggml_backend_opencl_context * backend_ctx, int dk) {
+    if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X) {
+        return true;
+    }
+    if (dk <= 64) {
+        return false;
+    }
+    if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X) {
+        return true;
+    }
+    if (backend_ctx->adreno_gen != ADRENO_GPU_GEN::A6X) {
+        return false;
+    }
+    // A6x except the 61x / 62x. Some drivers have the model in the version string only
+    char ver[256] = {0};
+    clGetDeviceInfo(backend_ctx->device, CL_DEVICE_VERSION, sizeof(ver) - 1, ver, NULL);
+    const std::string dev = backend_ctx->device_name + " " + ver;
+    return dev.find("Adreno(TM) 61") == std::string::npos &&
+           dev.find("Adreno(TM) 62") == std::string::npos;
+}
+
 static std::string ggml_opencl_fa_compile_opts(
         ggml_backend_opencl_context * backend_ctx,
         const ggml_opencl_fa_dim * cfg,
@@ -1143,6 +1167,30 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
                             ggml_opencl_log_fa_kernel_spill(backend_ctx, k_q1_lmem, "flash_attn_f32_f16_q1_lmem", dk, dv);
                         } else {
                             clReleaseKernel(k_q1_lmem);
+                        }
+                    }
+                    CL_CHECK(clReleaseProgram(prog_lmem));
+                }
+            }
+            // lmem prefill tile, the kernel lists the shape limits
+            static const char * tile_lmem_env = getenv("GGML_OPENCL_FA_TILE_LMEM");
+            if (ggml_opencl_fa_use_tile_lmem(backend_ctx, dk) && !fa_decode_only &&
+                dk <= 128 && dv <= 128 && dk % 8 == 0 && dv % 8 == 0 &&
+                cfg->bm % 32 == 0 && 64 % cfg->bn == 0 &&
+                !(tile_lmem_env && tile_lmem_env[0] == '0')) {
+                const std::string opts_lmem = opts + " -D GGML_CL_ONLY=7";
+                cl_program prog_lmem = build_program_from_source_cached_ex(backend_ctx, src.c_str(), opts_lmem,
+                    /*fatal=*/false, "fa f32_f16 lmem", backend_ctx->queue);
+                if (prog_lmem) {
+                    cl_kernel k_lmem = clCreateKernel(prog_lmem, "flash_attn_f32_f16_lmem", &err);
+                    if (err == CL_SUCCESS) {
+                        if (ggml_opencl_fa_kernel_fits_wg(backend_ctx, k_lmem, 128,
+                                                          "flash_attn_f32_f16_lmem", dk, dv,
+                                                          src.c_str(), &opts_lmem)) {
+                            backend_ctx->fa.f32_f16_lmem[{dk, dv}] = k_lmem;
+                            ggml_opencl_log_fa_kernel_spill(backend_ctx, k_lmem, "flash_attn_f32_f16_lmem", dk, dv);
+                        } else {
+                            clReleaseKernel(k_lmem);
                         }
                     }
                     CL_CHECK(clReleaseProgram(prog_lmem));
@@ -4722,6 +4770,10 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
     const int mask_ne2 = mask ? mask->ne[2] : 0;
     const int mask_ne3 = mask ? mask->ne[3] : 0;
 
+    // lmem prefill tile, it reads K and V 16 bytes at a time as floats
+    const bool use_tile_lmem = n_q > 1 && is_mixed && backend_ctx->fa.f32_f16_lmem.count(dk_dv) > 0 &&
+        (offset_k | offset_v | k_nb1 | k_nb2 | k_nb3 | v_nb1 | v_nb2 | v_nb3) % 4 == 0;
+
     float scale;
     float max_bias;
     float logit_softcap;
@@ -4796,7 +4848,9 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
                 ? backend_ctx->fa.f32_q4_0_split.at(dk_dv)
                 : backend_ctx->fa.f32_q4_0.at(dk_dv);
         } else if (is_mixed) {
-            if (use_split_kernel) {
+            if (use_tile_lmem) {
+                kernel = backend_ctx->fa.f32_f16_lmem.at(dk_dv);
+            } else if (use_split_kernel) {
                 // DK=512 prefill: opt-in texture-cache K reads (image1d_buffer_t).
                 static const char * pkimg_env = getenv("GGML_OPENCL_FA_PREFILL_K_IMG");
                 const bool pkimg_on = (pkimg_env != NULL) && (pkimg_env[0] != '0');
@@ -5124,7 +5178,8 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
     // make sure prepass kernels are compiled
     const bool have_kv_pad = backend_ctx->fa.kv_pad_f16.count(dk_dv) > 0;
     const bool have_blk    = backend_ctx->fa.blk_f16.count(dk_dv) > 0;
-    const bool use_kv_pad = use_mixed_prepass && (n_kv % block_n != 0) && have_kv_pad;
+    // the lmem tile reads the ragged last tile in place
+    const bool use_kv_pad = use_mixed_prepass && (n_kv % block_n != 0) && have_kv_pad && !use_tile_lmem;
     // blk prepass: per-KV-tile mask class (0=masked, 1=mixed, 2=unmasked).
     // Consumed identically by f32_f16, q8_0 and q4_0 prefill kernels.
     const bool use_quant_prepass = (use_native_q8_0 || use_native_q4_0) && !use_fd;
@@ -5502,9 +5557,11 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
         size_t global_work_size[] = { (size_t) CEIL_DIV(n_q, bm) * wg_size, (size_t)(n_head * n_batch) };
         backend_ctx->enqueue_ndrange_kernel(kernel, 2, global_work_size, local_work_size, dst);
     } else {
-        const size_t wg_size = (size_t) wg_size_fa;
+        // the lmem tile has its own block and workgroup size (LMT_BM, LMT_WG)
+        const size_t wg_size = use_tile_lmem ? 128 : (size_t) wg_size_fa;
+        const int    bm      = use_tile_lmem ? 32 : block_m;
         size_t local_work_size[] = { wg_size, 1 };
-        size_t global_work_size[] = { (size_t) CEIL_DIV(n_q, block_m) * wg_size, (size_t)(n_head * n_batch) };
+        size_t global_work_size[] = { (size_t) CEIL_DIV(n_q, bm) * wg_size, (size_t)(n_head * n_batch) };
         backend_ctx->enqueue_ndrange_kernel(kernel, 2, global_work_size, local_work_size, dst);
     }
 }
