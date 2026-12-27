@@ -1126,6 +1126,28 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
                     clReleaseKernel(k_q1_vec);
                 }
             }
+            // q1_lmem decode kernel, reduces through local memory: sub-group reductions are slow on A6x
+            static const char * q1_lmem_env = getenv("GGML_OPENCL_FA_Q1_LMEM");
+            if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::A6X && !fa_decode_only &&
+                !(q1_lmem_env && q1_lmem_env[0] == '0')) {
+                const std::string opts_lmem = opts + " -D GGML_CL_ONLY=6";
+                cl_program prog_lmem = build_program_from_source_cached_ex(backend_ctx, src.c_str(), opts_lmem,
+                    /*fatal=*/false, "fa f32_f16 q1_lmem", backend_ctx->queue);
+                if (prog_lmem) {
+                    cl_kernel k_q1_lmem = clCreateKernel(prog_lmem, "flash_attn_f32_f16_q1_lmem", &err);
+                    if (err == CL_SUCCESS) {
+                        if (ggml_opencl_fa_kernel_fits_wg(backend_ctx, k_q1_lmem, 256,
+                                                          "flash_attn_f32_f16_q1_lmem", dk, dv,
+                                                          src.c_str(), &opts_lmem)) {
+                            backend_ctx->fa.f32_f16_q1_lmem[{dk, dv}] = k_q1_lmem;
+                            ggml_opencl_log_fa_kernel_spill(backend_ctx, k_q1_lmem, "flash_attn_f32_f16_q1_lmem", dk, dv);
+                        } else {
+                            clReleaseKernel(k_q1_lmem);
+                        }
+                    }
+                    CL_CHECK(clReleaseProgram(prog_lmem));
+                }
+            }
             // KV-head-coalesced vec for high-GQA small models
             cl_kernel k_q1_vec_mq = clCreateKernel(prog, "flash_attn_f32_f16_q1_vec_mq", &err);
             if (err == CL_SUCCESS) {
@@ -4710,6 +4732,7 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
     logit_softcap = params[2];
 
     bool use_q1_vec = false;
+    bool use_q1_lmem = false;
     bool use_q1_vec_mq = false;
     bool use_local_tile = false;
     // KV-head-coalesced gate: gqa_ratio == compile-time MQ_GQA
@@ -4746,7 +4769,11 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
                 static const char * f16_vec_dk128_env = getenv("GGML_OPENCL_FA_F16_VEC_DK128");
                 static const bool   f16_vec_dk128_off = (f16_vec_dk128_env != NULL) && (f16_vec_dk128_env[0] == '0');
                 const int dv_gate = f16_vec_dk128_off ? 256 : 128;
-                if (d_head_v >= dv_gate &&
+                if (backend_ctx->fa.f32_f16_q1_lmem.count(dk_dv) > 0) {
+                    // same launch shape as q1_vec
+                    kernel = backend_ctx->fa.f32_f16_q1_lmem.at(dk_dv);
+                    use_q1_vec = use_q1_lmem = true;
+                } else if (d_head_v >= dv_gate &&
                     backend_ctx->fa.f32_f16_q1_vec.count(dk_dv) > 0) {
                     kernel = backend_ctx->fa.f32_f16_q1_vec.at(dk_dv);
                     use_q1_vec = true;
@@ -5075,7 +5102,7 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
         }
     }
     // A7X: q1_vec is faster than q1_split at all measured n_kv, so do not switch to q1_split.
-    const bool fd_keep_q1_vec = use_q1_vec && backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X;
+    const bool fd_keep_q1_vec = (use_q1_vec && backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X) || use_q1_lmem;
     if (fd_k_split == NULL && !fd_keep_q1_vec &&
         n_q >= 1 && n_q <= fd_max_n_q && n_kv >= FD_MIN_N_KV && !is_causal &&
         d_head_q <= FD_MAX_DK &&
