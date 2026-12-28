@@ -4948,6 +4948,15 @@ struct ggml_cl_a7_dp4a_plane {
     size_t           width;
 };
 
+// X1E: the library dp4a GEMM also takes 2 to 31 tokens, ahead of the cooperative-K kernels
+static bool ggml_cl_a7_dp4a_few_tokens(const ggml_backend_opencl_context * backend_ctx, const ggml_cl_a7_dp4a_gemm & g) {
+    static const char * env = getenv("GGML_OPENCL_A7_DP4A_FEW_TOKENS");
+    if (g.gemm == nullptr) {
+        return false;
+    }
+    return env ? atoi(env) != 0 : backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E;
+}
+
 static bool ggml_cl_mul_mat_a7_dp4a(ggml_backend_opencl_context * backend_ctx, ggml_cl_a7_dp4a_gemm & g,
                                     std::initializer_list<ggml_cl_a7_dp4a_plane> planes,
                                     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -4955,7 +4964,9 @@ static bool ggml_cl_mul_mat_a7_dp4a(ggml_backend_opencl_context * backend_ctx, g
     const int64_t K = src0->ne[0];
     const int64_t N = src1->ne[1];
 
-    if (!g.gemm || src0->view_src != nullptr || N < 32 || M % 2 != 0 || K % g.k_align != 0 ||
+    const int64_t n_min = ggml_cl_a7_dp4a_few_tokens(backend_ctx, g) ? 2 : 32;
+
+    if (!g.gemm || src0->view_src != nullptr || N < n_min || M % 2 != 0 || K % g.k_align != 0 ||
         src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
         src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float) || dst->nb[1] != (size_t)M * sizeof(float)) {
         return false;
@@ -5425,7 +5436,8 @@ static void ggml_cl_mul_mat_q4_0_f32_adreno_ila(ggml_backend_t backend, const gg
     cl_kernel ck8   = nullptr;
     int       rows8 = 0;
     int       nsg8  = 0;
-    if (!bin_cok_off && ne1 >= bin_cok_minn && ne1 <= 8 &&
+    if (!ggml_cl_a7_dp4a_few_tokens(backend_ctx, backend_ctx->mul_mat.a7_dp4a_q4_0) &&
+        !bin_cok_off && ne1 >= bin_cok_minn && ne1 <= 8 &&
         ggml_cl_cok_have_q40_cok8(backend_ctx) &&
         ggml_cl_q40_cok8_bin_pick(backend_ctx, ne01, ne00, ck8, rows8, nsg8)) {
 
@@ -9250,7 +9262,8 @@ static void ggml_cl_mul_mat_q4_k_f32_adreno_ila(ggml_backend_t backend, const gg
     // Other parts keep 5 until measured.
     static const int bin_cok8_minn = ggml_cl_env_int("GGML_OPENCL_Q4_K_BIN_COK8_MINN",
         backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ? 2 : 5);
-    if (!bin_dp4an_off && ne1 >= 2 && ne1 <= 4 && ne1 < bin_cok8_minn &&
+    const bool a7_few_tokens = ggml_cl_a7_dp4a_few_tokens(backend_ctx, backend_ctx->mul_mat.a7_dp4a_q4_K);
+    if (!bin_dp4an_off && ne1 >= 2 && ne1 <= (a7_few_tokens ? 2 : 4) && ne1 < bin_cok8_minn &&
         ggml_cl_cok_have_q4k(backend_ctx) &&   // builds on first use; sets q4k_cok_dp4a_rows
         ggml_cl_cok_dp4a_narrow_on(backend_ctx, ne1, ne01, ne00, backend_ctx->q4k_cok_dp4a_rows) &&
         ((ne1 <= 2) ? backend_ctx->mul_mat.kernel_gemm_cok_q4_k_q8_1_dp4a_bin_c2
@@ -9329,7 +9342,7 @@ static void ggml_cl_mul_mat_q4_k_f32_adreno_ila(ggml_backend_t backend, const gg
     // than the noshuffle kernel reads its own layout). GGML_OPENCL_Q4_K_BIN_COK8=0 keeps
     // the f16 kernel.
     static const bool bin_cok8_off = ggml_cl_env_flag_zero("GGML_OPENCL_Q4_K_BIN_COK8");
-    if (!bin_cok8_off && ne1 >= MIN(bin_cok8_minn, 5) && ne1 >= 2 && ne1 <= 8 &&
+    if (!a7_few_tokens && !bin_cok8_off && ne1 >= MIN(bin_cok8_minn, 5) && ne1 >= 2 && ne1 <= 8 &&
         ggml_cl_q5k_cok8_dp4a_on(backend_ctx, 5, ne01, ne00) &&
         ggml_cl_cok_have_q5k_cok8(backend_ctx) &&
         backend_ctx->mul_mat.kernel_gemm_cok8_q4_k_q8_1_dp4a_bin != nullptr) {
@@ -9417,7 +9430,7 @@ static void ggml_cl_mul_mat_q4_k_f32_adreno_ila(ggml_backend_t backend, const gg
     }
 
     static const bool bin_cok_off = ggml_cl_env_flag_zero("GGML_OPENCL_Q4_K_BIN_COK");
-    const bool use_bin_cok = !bin_cok_off && ne1 >= 2 && ne1 <= 8 && (M % 4) == 0 &&
+    const bool use_bin_cok = !a7_few_tokens && !bin_cok_off && ne1 >= 2 && ne1 <= 8 && (M % 4) == 0 &&
                              (size_t)M * (size_t)K / 32 <= backend_ctx->image_max_buffer_size &&
                              backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_cok_r4_wimg_nr_bin != nullptr &&
                              backend_ctx->mul_mat.kernel_transpose_32_16 != nullptr;
@@ -11258,7 +11271,8 @@ static void ggml_cl_mul_mat_q5_K_f32_adreno_ila(ggml_backend_t backend, const gg
     static const bool bin_cok8_off  = ggml_cl_env_flag_zero("GGML_OPENCL_Q5_K_BIN_COK8");
     static const int  bin_cok8_minn = ggml_cl_env_int("GGML_OPENCL_Q5_K_BIN_COK8_MINN",
         backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ? 2 : 5);
-    if (!bin_cok8_off && ne1 >= MAX(bin_cok8_minn, 2) && ne1 <= 8 &&
+    if (!ggml_cl_a7_dp4a_few_tokens(backend_ctx, backend_ctx->mul_mat.a7_dp4a_q5_K) &&
+        !bin_cok8_off && ne1 >= MAX(bin_cok8_minn, 2) && ne1 <= 8 &&
         ggml_cl_q5k_cok8_dp4a_on(backend_ctx, 5, ne01, ne00) &&
         ggml_cl_cok_have_q5k_cok8(backend_ctx) &&
         backend_ctx->mul_mat.kernel_gemm_cok8_q5_k_q8_1_dp4a_bin != nullptr) {
@@ -12283,7 +12297,8 @@ static void ggml_cl_mul_mat_q6_K_f32_adreno_ila(ggml_backend_t backend, const gg
     // X2-90 test-backend-ops perf at widths 2..4, the bin GEMM runs 1.5-1.85x this kernel.
     // GGML_OPENCL_Q6_K_BIN_COK_MINN sets the narrowest width it takes.
     static const int bin_cok_minn = ggml_cl_env_int("GGML_OPENCL_Q6_K_BIN_COK_MINN", 2);
-    if (!bin_cok_off && ne1 >= bin_cok_minn && ne1 <= 8 && ggml_cl_q6k_cok8_dp4a_on(backend_ctx, 5, ne01, ne00)
+    if (!ggml_cl_a7_dp4a_few_tokens(backend_ctx, backend_ctx->mul_mat.a7_dp4a_q6_K)
+        && !bin_cok_off && ne1 >= bin_cok_minn && ne1 <= 8 && ggml_cl_q6k_cok8_dp4a_on(backend_ctx, 5, ne01, ne00)
         && ggml_cl_cok_have_q6k_cok8(backend_ctx)
         && backend_ctx->mul_mat.kernel_gemm_cok8_q6_k_q8_1_dp4a_bin != nullptr) {
         cl_mem b_sub_buf;
