@@ -617,10 +617,13 @@ bool use_adreno_kernels(const ggml_backend_opencl_context *backend_ctx, const gg
         threshold_ne0 = 128;
         threshold_ne1 = 128;
     }
-    // The K floor on the X2 class is 256: an MTP drafter's weights are all K = 256 (gemma-4-E4B's
+    // The K floor on the X2 class and the X1E is 256: an MTP drafter's weights are all K = 256 (gemma-4-E4B's
     // 262144 x 256 q8_0 head ran the flat GEMV at 965 us per draft step against 567 us on the
-    // Adreno GEMV, X2-90). Other parts keep 512 until measured.
-    if (backend_ctx->adreno_x2_class() && threshold_ne0 > 256) {
+    // Adreno GEMV, X2-90). Other parts keep 512 until measured. GGML_OPENCL_K_FLOOR_256=0/1 forces it.
+    static const char * k_floor_256_env = getenv("GGML_OPENCL_K_FLOOR_256");
+    const bool k_floor_256 = k_floor_256_env ? atoi(k_floor_256_env) != 0 :
+        (backend_ctx->adreno_x2_class() || backend_ctx->gen_level == GEN_LEVEL_X1E);
+    if (k_floor_256 && threshold_ne0 > 256) {
         threshold_ne0 = 256;
     }
     // The ne1 floor is 384 on the X2 laptop parts (X2E). At 512, Qwen4's hc-mix
