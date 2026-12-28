@@ -830,7 +830,8 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
         CL_CHECK((backend_ctx->mul_mat.kernel_mul_mm_f16_f32_l4_lm_n8 = clCreateKernel(narrow_prog, "kernel_mul_mm_f16_f32_l4_lm_n8", &err), err));
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
         // skinny f16 GEMM for 2..10 columns (DSpark / MTP verify), src1 through an image
-        if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X) {
+        if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X ||
+            backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E) {
             for (int n = 2; n <= 10; ++n) {
                 const std::string kn = "kernel_mul_mm_f16_f32_skinny_n" + std::to_string(n) + "_direct_img";
                 cl_int kerr = CL_SUCCESS;
