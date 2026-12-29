@@ -555,10 +555,11 @@ struct test_flash_attn_ext_masked_v : public test_flash_attn_ext {
     float v_masked;
 
     test_flash_attn_ext_masked_v(int64_t hsk, int64_t hsv, int64_t nh, std::array<int64_t, 2> nr23, int64_t kv, int64_t nb,
-                                 ggml_type type_KV, float v_masked, std::array<int32_t, 4> permute = {0, 1, 2, 3})
+                                 ggml_type type_KV, float v_masked, std::array<int32_t, 4> permute = {0, 1, 2, 3},
+                                 int64_t n_kv_max = 0)
         // permuted: the KV cache layout with packed rows, which the fused KQ + softmax kernels need
         : test_flash_attn_ext(hsk, hsv, nh, nr23, kv, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, type_KV, type_KV, permute,
-                              /*kv_view =*/ permute == std::array<int32_t, 4>{0, 1, 2, 3}),
+                              /*kv_view =*/ permute == std::array<int32_t, 4>{0, 1, 2, 3}, /*v_is_view_of_k =*/ false, n_kv_max),
           v_masked(v_masked) {}
 
     std::string vars() override {
@@ -2299,6 +2300,11 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
                 }
             }
             test_cases.emplace_back(new test_flash_attn_ext_masked_v(512, 512, 2, {4, 1}, 1024, 75, t, v_masked, {0, 2, 1, 3}));
+            // with the n_kv_max hint (at most kv/2 + 19 visible rows)
+            for (int nb : {4, 32, 75, 512}) {
+                test_cases.emplace_back(new test_flash_attn_ext_masked_v(128, 128, 4, {4, 1}, 2048, nb, t, v_masked, {0, 2, 1, 3}, 1056));
+                test_cases.emplace_back(new test_flash_attn_ext_masked_v(256, 256, 2, {4, 1}, 2048, nb, t, v_masked, {0, 2, 1, 3}, 1056));
+            }
         }
     }
     test_cases.emplace_back(new test_flash_attn_ext_large_logits( 64,  64, 16, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
@@ -2451,6 +2457,13 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 1, 2, 3}, true, false, 2048));
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 0));
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 1, 2, 3}, true, false, 0));
+    }
+
+    // the same as a batch, in the KV cache layout
+    for (int64_t nb : {4, 32, 512}) {
+        for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 4096, nb, true, false, 0, 0, GGML_PREC_F32, t, t, {0, 2, 1, 3}, true, false, 2048));
+        }
     }
 
     for (int kv : { 4096, 32768 }) {
