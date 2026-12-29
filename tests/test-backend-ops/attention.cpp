@@ -2463,6 +2463,7 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     for (int64_t nb : {4, 32, 512}) {
         for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
             test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 4096, nb, true, false, 0, 0, GGML_PREC_F32, t, t, {0, 2, 1, 3}, true, false, 2048));
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, { 4, 1}, 4096, nb, true, false, 0, 0, GGML_PREC_F32, t, t, {0, 2, 1, 3}, true, false, 2048));
         }
     }
 
