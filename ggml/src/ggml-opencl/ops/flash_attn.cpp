@@ -3767,6 +3767,7 @@ static void ggml_cl_flash_attn_prefill_bin(ggml_backend_t backend, const ggml_te
 }
 
 bool ggml_cl_flash_attn_sparse(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst);
+static bool ggml_cl_flash_attn_sparse_q8(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst);
 
 // coopmat FA kernel set for K / V head sizes dk / dv, -1 if there is none; the order matches the builder in
 // mul_mat_adreno.cpp
@@ -4709,7 +4710,8 @@ static bool ggml_cl_flash_attn_decompose(
     const bool kv_q8 = k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0;
     // A sparse mask (the n_kv_max hint) leaves masked entries in nearly every 32-entry block, and the
     // int8 KQV GEMM sums each such block again from the F16 V. A batch of at least one 32-query tile
-    // uses the F16 path there; a batch that fits the direct KQV and a q8_0 cache stay on int8.
+    // uses the F16 path there; a batch that fits the direct KQV stays on int8, and so does a q8_0
+    // cache that ggml_cl_flash_attn_sparse_q8 left as it is.
     const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
     const bool sparse_f16 = n_kv_max > 0 && n_kv_max < n_kv && !kv_q8 && n_q >= 32 &&
                             (int64_t)n_q*n_head > (int64_t)32*n_head_kv;
@@ -5520,6 +5522,9 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
     const ggml_tensor * sinks = dst->src[4];
 
     if (ggml_cl_flash_attn_sparse(backend, q, k, dst)) {
+        return;
+    }
+    if (ggml_cl_flash_attn_sparse_q8(backend, q, k, dst)) {
         return;
     }
 
@@ -7564,6 +7569,71 @@ static void load_cl_kernels_fa_sparse(ggml_backend_opencl_context * backend_ctx)
     }
     backend_ctx->argsort.kernel_fa_sparse_compact = compact;
     backend_ctx->argsort.kernel_fa_sparse_gather  = gather;
+}
+
+// A prefill batch with a sparse mask over a q8_0 cache: dequantize K and V to f16 once and run the f16
+// path, for the same reason as sparse_f16 in ggml_cl_flash_attn_decompose. Costs one layer's K and V in
+// f16. Head size 256 only: at 128 the int8 path is faster (512 tokens, n_kv 4096: 29.3 vs 39.7 ms).
+// GGML_OPENCL_FA_SPARSE_Q8=0 keeps the int8 path.
+static bool ggml_cl_flash_attn_sparse_q8(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst) {
+    static const bool enabled = !ggml_cl_env_flag_zero("GGML_OPENCL_FA_SPARSE_Q8");
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+    if (!enabled || backend_ctx->adreno_gen != ADRENO_GPU_GEN::X2E) {
+        return false;
+    }
+
+    const ggml_tensor * v    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+
+    const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
+    const int64_t n_q      = q->ne[1];
+    if (n_kv_max <= 0 || n_kv_max >= k->ne[1] || mask == nullptr || n_q < 32 || n_q*q->ne[2] <= 32*k->ne[2]) {
+        return false;
+    }
+    if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_Q8_0 || v->type != GGML_TYPE_Q8_0 ||
+        k->ne[0] != 256 || v->ne[0] != 256 ||
+        q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 ||
+        k->nb[0] != ggml_type_size(k->type) || v->nb[0] != ggml_type_size(v->type)) {
+        return false;
+    }
+
+    ggml_cl_flash_attn_temp_buffer aos[2], f16[2];
+    ggml_tensor_extra_cl extra[2] = {};
+    ggml_tensor kv[2] = { *k, *v };
+    for (int i = 0; i < 2; ++i) {
+        const ggml_tensor * t = i == 0 ? k : v;
+        ggml_tensor_extra_cl * extra_t = (ggml_tensor_extra_cl *) t->extra;
+
+        cl_mem   buf = extra_t->data_device;
+        cl_ulong off = extra_t->offset + t->view_offs;
+        cl_ulong nb1 = t->nb[1], nb2 = t->nb[2], nb3 = t->nb[3];
+        ggml_cl_flash_attn_reconstruct_aos(backend_ctx, t, aos[i], buf, off, nb1, nb2, nb3);
+        // rows and heads swapped, so that the f16 copy has the packed [dk, n_head_kv, n_kv] order of the
+        // KV cache: the f16 KQ GEMM needs it
+        ggml_tensor ts = *t;
+        std::swap(ts.ne[1], ts.ne[2]);
+        const bool done = ggml_cl_flash_attn_dequant_kv_gpu(backend_ctx, &ts, GGML_TYPE_F16, buf, off, nb2, nb1, nb3,
+                                                            f16[i], buf, off, nb2, nb1, nb3);
+        GGML_ASSERT(done);
+
+        extra[i].data_device = buf;
+        extra[i].offset      = off;
+        kv[i].type      = GGML_TYPE_F16;
+        kv[i].nb[0]     = sizeof(ggml_fp16_t);
+        kv[i].nb[1]     = nb1;
+        kv[i].nb[2]     = nb2;
+        kv[i].nb[3]     = nb3;
+        kv[i].view_src  = nullptr;
+        kv[i].view_offs = 0;
+        kv[i].extra     = &extra[i];
+    }
+
+    ggml_tensor dst_f16 = *dst;
+    dst_f16.src[1] = &kv[0];
+    dst_f16.src[2] = &kv[1];
+    ggml_cl_flash_attn(backend, q, &kv[0], &dst_f16);
+    // the queue keeps the temp buffers alive until the kernels that use them have run
+    return true;
 }
 
 // FLASH_ATTN_EXT with n_kv_max (op param 4): every mask row sees at most n_kv_max cells, so the
