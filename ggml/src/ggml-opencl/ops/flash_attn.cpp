@@ -4711,7 +4711,9 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
                 static const char * f16_vec_dk128_env = getenv("GGML_OPENCL_FA_F16_VEC_DK128");
                 static const bool   f16_vec_dk128_off = (f16_vec_dk128_env != NULL) && (f16_vec_dk128_env[0] == '0');
                 const int dv_gate = f16_vec_dk128_off ? 256 : 128;
-                if (d_head_v >= dv_gate &&
+                // head 96: q1 is faster than q1_vec only on A6X
+                const bool vec_dk96 = d_head_v == 96 && backend_ctx->adreno_gen != ADRENO_GPU_GEN::A6X;
+                if ((d_head_v >= dv_gate || vec_dk96) &&
                     backend_ctx->fa.f32_f16_q1_vec.count(dk_dv) > 0) {
                     kernel = backend_ctx->fa.f32_f16_q1_vec.at(dk_dv);
                     use_q1_vec = true;
@@ -5039,8 +5041,8 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
             fd_mq_wg   = 64;
         }
     }
-    // A7X: q1_vec is faster than q1_split at all measured n_kv, so do not switch to q1_split.
-    const bool fd_keep_q1_vec = use_q1_vec && backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X;
+    // A7X, or head 96: q1_vec is faster than q1_split at all measured n_kv, so do not switch to q1_split.
+    const bool fd_keep_q1_vec = use_q1_vec && (backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X || d_head_v == 96);
     if (fd_k_split == NULL && !fd_keep_q1_vec &&
         n_q >= 1 && n_q <= fd_max_n_q && n_kv >= FD_MIN_N_KV && !is_causal &&
         d_head_q <= FD_MAX_DK &&
