@@ -8938,7 +8938,10 @@ static void ggml_cl_build_q4k_tiled_c8(ggml_backend_opencl_context * backend_ctx
         }
     }
     cl_int err;
-    const std::string compile_opts = ggml_opencl_make_compile_opts(backend_ctx);
+    // The four-column kernel on the X1E. GGML_OPENCL_COOPK_Q4_K_TILED_C4=0/1 forces it.
+    static const char * c4_env = getenv("GGML_OPENCL_COOPK_Q4_K_TILED_C4");
+    const bool c4 = c4_env ? atoi(c4_env) != 0 : backend_ctx->gen_level == GEN_LEVEL_X1E;
+    const std::string compile_opts = ggml_opencl_make_compile_opts(backend_ctx) + (c4 ? " -DCOK_TILED_C4" : "");
 #ifdef GGML_OPENCL_EMBED_KERNELS
     const std::string kernel_src {
         #include "gemm_coopk_q4_k_q8_1_dp4a_tiled_c8.cl.h"
@@ -8960,13 +8963,26 @@ static void ggml_cl_build_q4k_tiled_c8(ggml_backend_opencl_context * backend_ctx
     if (err != CL_SUCCESS) {
         quant = nullptr;
     }
+    cl_kernel gemm_c4 = nullptr;
+    if (c4) {
+        gemm_c4 = clCreateKernel(prog, "kernel_gemm_coopk_q4_k_q8_1_dp4a_tiled_c4", &err);
+        if (err != CL_SUCCESS) {
+            gemm_c4 = nullptr;
+        }
+    }
     CL_CHECK(clReleaseProgram(prog));
     if (gemm == nullptr || quant == nullptr || backend_ctx->get_kernel_workgroup_size(quant) < 64 ||
         backend_ctx->get_kernel_workgroup_size(gemm) < (size_t) 64 * nsg_eff) {
-        if (gemm)  { CL_CHECK(clReleaseKernel(gemm)); }
-        if (quant) { CL_CHECK(clReleaseKernel(quant)); }
+        if (gemm)    { CL_CHECK(clReleaseKernel(gemm)); }
+        if (quant)   { CL_CHECK(clReleaseKernel(quant)); }
+        if (gemm_c4) { CL_CHECK(clReleaseKernel(gemm_c4)); }
         return;
     }
+    if (gemm_c4 != nullptr && backend_ctx->get_kernel_workgroup_size(gemm_c4) < (size_t) 64 * nsg_eff) {
+        CL_CHECK(clReleaseKernel(gemm_c4));
+        gemm_c4 = nullptr;
+    }
+    backend_ctx->mul_mat.kernel_gemm_coopk_q4_k_q8_1_dp4a_tiled_c4 = gemm_c4;
     backend_ctx->q4k_tiled_c8_nsg = nsg_eff;
     backend_ctx->mul_mat.kernel_gemm_coopk_q4_k_q8_1_dp4a_tiled_c8 = gemm;
     backend_ctx->mul_mat.kernel_quant_a_q8_1_k4_tiled_c8 = quant;
@@ -8976,13 +8992,16 @@ static void ggml_cl_build_q4k_tiled_c8(ggml_backend_opencl_context * backend_ctx
 static bool ggml_cl_have_q4k_tiled_c8(ggml_backend_opencl_context * backend_ctx) {
     if (!backend_ctx->q4k_tiled_c8_built) {
         backend_ctx->q4k_tiled_c8_built = true;
-        // Not on the Adreno X1-45: a 262144 x 2560 head takes 376 ms there against 46 ms on the
-        // tiled f32 GEMM (X1-85: 20 against 22 ms). GGML_OPENCL_COOPK_Q4_K_TILED=1 forces it.
-        static const char * e = getenv("GGML_OPENCL_COOPK_Q4_K_TILED");
-        const bool x1_45 = strstr(backend_ctx->device_name.c_str(), "X1-45") != NULL;
-        if (backend_ctx->has_integer_dot_product && (!x1_45 || (e && atoi(e) != 0))) {
+        if (backend_ctx->has_integer_dot_product) {
             ggml_cl_build_q4k_tiled_c8(backend_ctx);
         }
+    }
+    // Not the eight-column kernel on the Adreno X1-45: a 262144 x 2560 head takes 376 ms there against
+    // 46 ms on the tiled f32 GEMM (X1-85: 20 against 22 ms). GGML_OPENCL_COOPK_Q4_K_TILED=1 forces it.
+    static const char * e = getenv("GGML_OPENCL_COOPK_Q4_K_TILED");
+    if (backend_ctx->mul_mat.kernel_gemm_coopk_q4_k_q8_1_dp4a_tiled_c4 == nullptr && !(e && atoi(e) != 0) &&
+        strstr(backend_ctx->device_name.c_str(), "X1-45") != NULL) {
+        return false;
     }
     return backend_ctx->mul_mat.kernel_gemm_coopk_q4_k_q8_1_dp4a_tiled_c8 != nullptr;
 }
@@ -9042,7 +9061,7 @@ static bool ggml_cl_have_q6k_tiled_c8(ggml_backend_opencl_context * backend_ctx)
 
 // int8 c8 GEMM for a tiled (use_q4k_tiled / use_q6k_tiled) vocab weight at verify widths:
 // quantize the columns to q8_1, then the GEMM. ds_rows is the half8 rows per 32-K block.
-static bool ggml_cl_mul_mat_coopk_tiled_c8(ggml_backend_opencl_context * backend_ctx, cl_kernel gemm, cl_kernel quant,
+static bool ggml_cl_mul_mat_coopk_tiled_c8(ggml_backend_opencl_context * backend_ctx, cl_kernel gemm, cl_kernel gemm_c4, cl_kernel quant,
                                            size_t nsg, int ds_rows, const cl_mem (&w)[4], cl_uchar mask,
                                            int min_n_default, const ggml_tensor * src0, const ggml_tensor * src1,
                                            ggml_tensor * dst) {
@@ -9125,6 +9144,10 @@ static bool ggml_cl_mul_mat_coopk_tiled_c8(ggml_backend_opencl_context * backend
         out_offset = 0;
     }
 
+    // four columns per pass when the four-column kernel is there
+    if (gemm_c4 != nullptr) {
+        gemm = gemm_c4;
+    }
     CL_CHECK(clSetKernelArg(gemm,  0, sizeof(cl_mem), &w[0]));
     CL_CHECK(clSetKernelArg(gemm,  1, sizeof(cl_mem), &w[1]));
     CL_CHECK(clSetKernelArg(gemm,  2, sizeof(cl_mem), &w[2]));
@@ -9142,7 +9165,14 @@ static bool ggml_cl_mul_mat_coopk_tiled_c8(ggml_backend_opencl_context * backend
     // four 64-row tiles per workgroup
     size_t local[] = {64, nsg, 1};
     size_t global[] = {(size_t)CEIL_DIV(M / 64, 4) * 64, nsg * ksplit, 1};
-    backend_ctx->enqueue_ndrange_kernel(gemm, 3, global, local, dst);
+    if (gemm_c4 != nullptr) {
+        for (int col0 = 0; col0 < N; col0 += 4) {
+            CL_CHECK(clSetKernelArg(gemm, 13, sizeof(int), &col0));
+            backend_ctx->enqueue_ndrange_kernel(gemm, 3, global, local, dst);
+        }
+    } else {
+        backend_ctx->enqueue_ndrange_kernel(gemm, 3, global, local, dst);
+    }
 
     if (ksplit > 1) {
         const int rows = M * N;
@@ -10092,6 +10122,7 @@ void ggml_cl_mul_mat_q4_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
 
     if (ne1 >= 2 && !use_mc3 && use_q4k_tiled(backend_ctx, src0) && ggml_cl_have_q4k_tiled_c8(backend_ctx) &&
         ggml_cl_mul_mat_coopk_tiled_c8(backend_ctx, backend_ctx->mul_mat.kernel_gemm_coopk_q4_k_q8_1_dp4a_tiled_c8,
+            backend_ctx->mul_mat.kernel_gemm_coopk_q4_k_q8_1_dp4a_tiled_c4,
             backend_ctx->mul_mat.kernel_quant_a_q8_1_k4_tiled_c8, (size_t) backend_ctx->q4k_tiled_c8_nsg, 2,
             { extra0_q4_k->q, extra0_q4_k->s, extra0_q4_k->d, extra0_q4_k->dm }, mask_d6, 2, src0, src1, dst)) {
         return;
@@ -12904,7 +12935,7 @@ void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
 
     // tiled vocab weight at 5..8 columns (GGML_OPENCL_TILED_C8_MIN_N moves the floor)
     if (ne1 >= 2 && use_q6k_tiled(backend_ctx, src0) && ggml_cl_have_q6k_tiled_c8(backend_ctx) &&
-        ggml_cl_mul_mat_coopk_tiled_c8(backend_ctx, backend_ctx->mul_mat.kernel_gemm_coopk_q6_k_q8_1_dp4a_tiled_c8,
+        ggml_cl_mul_mat_coopk_tiled_c8(backend_ctx, backend_ctx->mul_mat.kernel_gemm_coopk_q6_k_q8_1_dp4a_tiled_c8, nullptr,
             backend_ctx->mul_mat.kernel_quant_a_q8_1_k4h_tiled_c8, (size_t) q6k_tiled_c8_nsg, 3,
             { extra0_q6_K->ql, extra0_q6_K->qh, extra0_q6_K->s, extra0_q6_K->d }, 0xC0, 5, src0, src1, dst)) {
         return;
