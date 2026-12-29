@@ -4467,22 +4467,29 @@ static bool ggml_cl_mul_mat_attn_coopmat(ggml_backend_opencl_context * backend_c
 // layout padded to a multiple of 64 rows, run through the q8_0 cooperative-matrix GEMM into a
 // scratch, and the padded rows are dropped on the copy out. The rewrite moves 1.06x the weight
 // bytes once per call. GGML_OPENCL_Q8_FLAT_COOPMAT: 0 = off, 1 = on (default on the 850).
-static bool ggml_cl_mul_mat_q8_0_flat_coopmat(ggml_backend_opencl_context * backend_ctx,
-                                              const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
-                                              const ggml_tensor_extra_cl_q8_0 * extra0) {
+// The X2E runs the dp4a GEMM on the padded weight instead (8192x260, n = 512: 1.88 -> 0.61 ms).
+// GGML_OPENCL_Q8_FLAT_DP4A: 0 = off, 1 = on (default on the X2E).
+static bool ggml_cl_mul_mat_q8_0_flat_pad(ggml_backend_t backend,
+                                          const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+                                          const ggml_tensor_extra_cl_q8_0 * extra0) {
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
+
     static const int env = ggml_cl_env_int("GGML_OPENCL_Q8_FLAT_COOPMAT", -1);
-    const bool on = env < 0 ? backend_ctx->adreno_850 : env != 0;
-    if (!on || backend_ctx->mul_mat.kernel_gemm_noshuffle_q8_0_f32_coopmat == nullptr ||
-        backend_ctx->mul_mat.kernel_pack_b_f16_coopmat == nullptr ||
-        backend_ctx->mul_mat.kernel_q8_0_flat_to_ns_pad == nullptr) {
+    static const int env_dp4a = ggml_cl_env_int("GGML_OPENCL_Q8_FLAT_DP4A", -1);
+    const bool coopmat = (env < 0 ? backend_ctx->adreno_850 : env != 0) &&
+        backend_ctx->mul_mat.kernel_gemm_noshuffle_q8_0_f32_coopmat != nullptr &&
+        backend_ctx->mul_mat.kernel_pack_b_f16_coopmat != nullptr;
+    const bool dp4a = !coopmat && backend_ctx->has_integer_dot_product &&
+        (env_dp4a < 0 ? backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E : env_dp4a != 0);
+    if ((!coopmat && !dp4a) || backend_ctx->mul_mat.kernel_q8_0_flat_to_ns_pad == nullptr) {
         return false;
     }
     const int K = src0->ne[0];
     const int M = src0->ne[1];
     const int N = src1->ne[1];
     if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
-        N < 64 || K % 256 != 0 || !ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) ||
-        !ggml_is_contiguous(dst) || dst->ne[0] != M) {
+        N < (dp4a ? 128 : 64) || K % 256 != 0 || !ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) ||
+        !ggml_is_contiguous(dst) || dst->ne[0] != M || src0->view_offs != 0) {
         return false;
     }
     ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *)src1->extra;
@@ -4494,10 +4501,13 @@ static bool ggml_cl_mul_mat_q8_0_flat_coopmat(ggml_backend_opencl_context * back
     const int n_tiles = (int)CEIL_DIV(N, 64);
     cl_context context = backend_ctx->context;
 
-    backend_ctx->prealloc_moe_qa.allocate(context, (size_t)Mp * K);
-    backend_ctx->prealloc_moe_da.allocate(context, (size_t)Mp * (K / 32) * sizeof(cl_half));
-    cl_mem qn = backend_ctx->prealloc_moe_qa.buffer;
-    cl_mem dn = backend_ctx->prealloc_moe_da.buffer;
+    // the dp4a GEMM keeps its int8 activations in prealloc_moe_qa / da
+    ggml_cl_buffer & qb = dp4a ? backend_ctx->prealloc_moe_qa_trans : backend_ctx->prealloc_moe_qa;
+    ggml_cl_buffer & db = dp4a ? backend_ctx->prealloc_moe_da_trans : backend_ctx->prealloc_moe_da;
+    qb.allocate(context, (size_t)Mp * K);
+    db.allocate(context, (size_t)Mp * (K / 32) * sizeof(cl_half));
+    cl_mem qn = qb.buffer;
+    cl_mem dn = db.buffer;
     {
         cl_kernel k = backend_ctx->mul_mat.kernel_q8_0_flat_to_ns_pad;
         CL_CHECK(clSetKernelArg(k, 0, sizeof(cl_mem), &extra0->q));
@@ -4520,8 +4530,40 @@ static bool ggml_cl_mul_mat_q8_0_flat_coopmat(ggml_backend_opencl_context * back
         backend_ctx->enqueue_ndrange_kernel(kd, 2, gwd, lwd, dst);
     }
 
-    backend_ctx->prealloc_act_trans.allocate(context, (size_t)n_tiles * 64 * K * sizeof(cl_half));
-    {
+    backend_ctx->prealloc_splitk_partial.allocate(context, (size_t)Mp * N * sizeof(float));
+    cl_mem cs = backend_ctx->prealloc_splitk_partial.buffer;
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+    if (dp4a) {
+        ggml_tensor_extra_cl_q8_0 extra_p;
+        extra_p.q = qn;
+        extra_p.d = dn;
+        ggml_tensor src0_p = *src0;
+        src0_p.ne[1]    = Mp;
+        src0_p.nb[2]    = src0_p.nb[1] * Mp;
+        src0_p.nb[3]    = src0_p.nb[2];
+        src0_p.view_src = nullptr;
+        src0_p.extra    = &extra_p;
+
+        ggml_tensor_extra_cl extra_s = *extrad;
+        extra_s.data_device = cs;
+        extra_s.offset      = 0;
+        ggml_tensor dst_p = *dst;
+        dst_p.ne[0]     = Mp;
+        dst_p.nb[1]     = dst_p.nb[0] * Mp;
+        dst_p.nb[2]     = dst_p.nb[1] * N;
+        dst_p.nb[3]     = dst_p.nb[2];
+        dst_p.view_src  = nullptr;
+        dst_p.view_offs = 0;
+        dst_p.extra     = &extra_s;
+
+        ggml_cl_mul_mat_q8_0_f32_adreno(backend, &src0_p, src1, &dst_p);
+        // not owned: the destructor would release them
+        extra_p.q = nullptr;
+        extra_p.d = nullptr;
+    }
+#endif // GGML_OPENCL_USE_ADRENO_KERNELS
+    if (coopmat) {
+        backend_ctx->prealloc_act_trans.allocate(context, (size_t)n_tiles * 64 * K * sizeof(cl_half));
         cl_kernel pk = backend_ctx->mul_mat.kernel_pack_b_f16_coopmat;
         CL_CHECK(clSetKernelArg(pk, 0, sizeof(cl_mem),   &extra1->data_device));
         CL_CHECK(clSetKernelArg(pk, 1, sizeof(cl_ulong), &offset1));
@@ -4533,9 +4575,7 @@ static bool ggml_cl_mul_mat_q8_0_flat_coopmat(ggml_backend_opencl_context * back
         backend_ctx->enqueue_ndrange_kernel(pk, 2, p_global, p_local, dst);
     }
 
-    backend_ctx->prealloc_splitk_partial.allocate(context, (size_t)Mp * N * sizeof(float));
-    cl_mem cs = backend_ctx->prealloc_splitk_partial.buffer;
-    {
+    if (coopmat) {
         cl_kernel kernel = backend_ctx->mul_mat.kernel_gemm_noshuffle_q8_0_f32_coopmat;
         const cl_ulong zero = 0;
         cl_uint ka = 0;
@@ -7165,7 +7205,7 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
                     break;
                 }
 
-                if (ggml_cl_mul_mat_q8_0_flat_coopmat(backend_ctx, src0, src1, dst, extra0_q8_0)) {
+                if (ggml_cl_mul_mat_q8_0_flat_pad(backend, src0, src1, dst, extra0_q8_0)) {
                     return;
                 }
 
