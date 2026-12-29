@@ -7947,6 +7947,21 @@ void ggml_cl_mul_mat_iq4_nl_f32_adreno(ggml_backend_t backend, const ggml_tensor
 #endif // GGML_OPENCL_USE_ADRENO_KERNELS
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+// [offset, end) of buf. The SoA planes are sub-buffers themselves, so the region is taken from the parent.
+static cl_mem ggml_cl_sub_buffer_from(cl_mem buf, size_t offset) {
+    cl_mem parent = nullptr;
+    size_t origin = 0;
+    size_t size   = 0;
+    CL_CHECK(clGetMemObjectInfo(buf, CL_MEM_ASSOCIATED_MEMOBJECT, sizeof(parent), &parent, NULL));
+    CL_CHECK(clGetMemObjectInfo(buf, CL_MEM_OFFSET, sizeof(origin), &origin, NULL));
+    CL_CHECK(clGetMemObjectInfo(buf, CL_MEM_SIZE, sizeof(size), &size, NULL));
+    cl_int err;
+    cl_buffer_region region = { origin + offset, size - offset };
+    cl_mem res = clCreateSubBuffer(parent ? parent : buf, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
+    CL_CHECK(err);
+    return res;
+}
+
 void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_ASSERT(src0);
     GGML_ASSERT(src0->extra);
@@ -8191,24 +8206,45 @@ void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             size_t q_global[1] = { (size_t)(((n_blocks + 63) / 64) * 64) };
             backend_ctx->enqueue_ndrange_kernel(qk, 1, q_global, q_local, dst);
 
+            // Every 32-token tile streams the whole weight, and past about 8 MB the tiles stop sharing it
+            // (2048x8192, n = 512 costs 3.5x 2048x4096 on the X2-90). Run the weight in row ranges of about
+            // 4 MB and at least 1024 rows; the kernel uses ne01 only as the row stride.
+            // GGML_OPENCL_Q8_GEMM_SPLIT_MB: 0 = off (default 4 on the X2E).
+            static const int split_env = ggml_cl_env_int("GGML_OPENCL_Q8_GEMM_SPLIT_MB", -1);
+            const size_t split_bytes = (size_t)(split_env >= 0 ? split_env :
+                backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ? 4 : 0) * 1024 * 1024;
+            const int n_split = split_bytes > 0 && N > 64 ?
+                (int)MIN(CEIL_DIV((size_t)M * K, split_bytes), (size_t)MAX(M / 1024, 1)) : 1;
+            // whole 512-row steps keep the sub-buffer origins aligned
+            const int m_step  = n_split > 1 ? (int)CEIL_DIV(CEIL_DIV(M, n_split), 512) * 512 : M;
+
+            for (int m0 = 0; m0 < M; m0 += m_step) {
+            const int m_rows = MIN(m_step, M - m0);
+            cl_mem q_buf = extra0_q8_0->q;
+            cl_mem d_buf = extra0_q8_0->d;
+            if (m0 > 0) {
+                q_buf = ggml_cl_sub_buffer_from(q_buf, (size_t)m0 * sizeof(cl_uint));
+                d_buf = ggml_cl_sub_buffer_from(d_buf, (size_t)m0 * sizeof(cl_half));
+            }
+
             cl_mem q_img = nullptr;
             img_fmt = { CL_R, CL_UNSIGNED_INT32 };
             memset(&img_desc, 0, sizeof(img_desc));
             img_desc.image_type  = CL_MEM_OBJECT_IMAGE1D_BUFFER;
-            img_desc.image_width = (size_t)M * (size_t)K / 4;
-            img_desc.buffer      = extra0_q8_0->q;
+            img_desc.image_width = (size_t)M * (size_t)K / 4 - m0;
+            img_desc.buffer      = q_buf;
             CL_CHECK((q_img = clCreateImage(context, CL_MEM_READ_ONLY, &img_fmt, &img_desc, NULL, &err), err));
 
             cl_mem d_sub_buf = nullptr;
             cl_mem d_img = nullptr;
-            region.origin = extrad->offset;
-            region.size = (size_t)M * N * sizeof(float);
+            region.origin = extrad->offset + (size_t)m0 * sizeof(float);
+            region.size = ((size_t)M * N - m0) * sizeof(float);
             CL_CHECK((d_sub_buf = clCreateSubBuffer(extrad->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &err), err));
 
             img_fmt = { CL_R, CL_FLOAT };
             memset(&img_desc, 0, sizeof(img_desc));
             img_desc.image_type  = CL_MEM_OBJECT_IMAGE1D_BUFFER;
-            img_desc.image_width = (size_t)M * N;
+            img_desc.image_width = (size_t)M * N - m0;
             img_desc.buffer      = d_sub_buf;
             CL_CHECK((d_img = clCreateImage(context, CL_MEM_WRITE_ONLY, &img_fmt, &img_desc, NULL, &err), err));
 
@@ -8216,7 +8252,7 @@ void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             cl_uint ne00_u = (cl_uint)K;
             cl_uint ne01_u = (cl_uint)M;
             CL_CHECK(clSetKernelArg(dk, 0, sizeof(cl_mem),  &q_img));
-            CL_CHECK(clSetKernelArg(dk, 1, sizeof(cl_mem),  &extra0_q8_0->d));
+            CL_CHECK(clSetKernelArg(dk, 1, sizeof(cl_mem),  &d_buf));
             CL_CHECK(clSetKernelArg(dk, 2, sizeof(cl_mem),  &backend_ctx->prealloc_moe_qa.buffer));
             CL_CHECK(clSetKernelArg(dk, 3, sizeof(cl_mem),  &backend_ctx->prealloc_moe_da.buffer));
             CL_CHECK(clSetKernelArg(dk, 4, sizeof(cl_mem),  &d_img));
@@ -8225,12 +8261,17 @@ void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             CL_CHECK(clSetKernelArg(dk, 7, sizeof(int),     &N));
 
             size_t d_local[3]  = { 64, 1, 1 };
-            size_t d_global[3] = { 64, (size_t)(M / 64), (size_t)CEIL_DIV(N, 32) };
+            size_t d_global[3] = { 64, (size_t)(m_rows / 64), (size_t)CEIL_DIV(N, 32) };
             backend_ctx->enqueue_ndrange_kernel(dk, 3, d_global, d_local, dst);
 
             CL_CHECK(clReleaseMemObject(q_img));
             CL_CHECK(clReleaseMemObject(d_img));
             CL_CHECK(clReleaseMemObject(d_sub_buf));
+            if (m0 > 0) {
+                CL_CHECK(clReleaseMemObject(q_buf));
+                CL_CHECK(clReleaseMemObject(d_buf));
+            }
+            }
             CL_CHECK(clReleaseMemObject(a_sub));
             return;
         }
