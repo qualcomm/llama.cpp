@@ -8976,7 +8976,11 @@ static void ggml_cl_build_q4k_tiled_c8(ggml_backend_opencl_context * backend_ctx
 static bool ggml_cl_have_q4k_tiled_c8(ggml_backend_opencl_context * backend_ctx) {
     if (!backend_ctx->q4k_tiled_c8_built) {
         backend_ctx->q4k_tiled_c8_built = true;
-        if (backend_ctx->has_integer_dot_product) {
+        // Not on the Adreno X1-45: a 262144 x 2560 head takes 376 ms there against 46 ms on the
+        // tiled f32 GEMM (X1-85: 20 against 22 ms). GGML_OPENCL_COOPK_Q4_K_TILED=1 forces it.
+        static const char * e = getenv("GGML_OPENCL_COOPK_Q4_K_TILED");
+        const bool x1_45 = strstr(backend_ctx->device_name.c_str(), "X1-45") != NULL;
+        if (backend_ctx->has_integer_dot_product && (!x1_45 || (e && atoi(e) != 0))) {
             ggml_cl_build_q4k_tiled_c8(backend_ctx);
         }
     }
