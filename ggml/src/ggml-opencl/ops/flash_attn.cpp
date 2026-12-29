@@ -4707,7 +4707,14 @@ static bool ggml_cl_flash_attn_decompose(
     // otherwise, back to the fused q8_0 tile); GGML_OPENCL_FA_DECOMPOSE_Q8=0 opts out.
     static const bool kv_q8_env = !ggml_cl_env_flag_zero("GGML_OPENCL_FA_DECOMPOSE_Q8");
     const bool kv_q8 = k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0;
+    // A sparse mask (the n_kv_max hint) leaves masked entries in nearly every 32-entry block, and the
+    // int8 KQV GEMM sums each such block again from the F16 V. A batch of at least one 32-query tile
+    // uses the F16 path there; a batch that fits the direct KQV and a q8_0 cache stay on int8.
+    const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
+    const bool sparse_f16 = n_kv_max > 0 && n_kv_max < n_kv && !kv_q8 && n_q >= 32 &&
+                            (int64_t)n_q*n_head > (int64_t)32*n_head_kv;
     const bool kqv_int8_possible = kqv_int8_env && defer_norm_env && kqv_int8_gen && (n_kv % 32 == 0) && (dv % 64 == 0) &&
+                                   !sparse_f16 &&
                                    n_head_kv > 0 && mask != nullptr &&
                                    backend_ctx->fa.kernel_mul_mm_q8_kqv != nullptr &&
                                    backend_ctx->fa.kernel_mul_mm_q8_kq != nullptr &&
