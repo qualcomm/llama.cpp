@@ -3057,7 +3057,8 @@ static int ggml_cl_mcr_lpr_log2(int ne00) {
 // Default for the row-shared small-N GEMV: measured on the X2-90 and the Adreno 840 (gemma-4-E4B MTP
 // verify GPU time -7% and -11..-14%) and the 850 (E17 compiler; E4B MTP +17..23%).
 static bool ggml_cl_mcr_default_on(const ggml_backend_opencl_context * backend_ctx) {
-    return backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X;
+    return backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X ||
+           backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E;
 }
 
 static bool ggml_cl_mcr_wide_enough(int ne00, int ne01) {
@@ -6475,7 +6476,7 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
                 const bool f32_mc = (f32_mc_env >= 0) ? (f32_mc_env != 0) : true;
                 // Row-shared variant (kernel_gemv_f32_f32_mcr): reads each weight row once for
                 // all N columns and takes any M, so gemma-4's per-layer proj (2560 x 256) leaves
-                // the tiled GEMM too. On by default on the X2-90 and the A8X (see ggml_cl_mcr_default_on);
+                // the tiled GEMM too. On by default on the X2-90, the A8X and the X1E (see ggml_cl_mcr_default_on);
                 // GGML_OPENCL_F32_MCR=0/1 forces it.
                 static const bool f32_mcr = ggml_cl_env_int("GGML_OPENCL_F32_MCR",
                     ggml_cl_mcr_default_on(backend_ctx) ? 1 : 0) != 0;
