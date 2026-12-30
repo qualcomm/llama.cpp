@@ -821,6 +821,7 @@ struct ggml_opencl_fa_kernels {
     // x2ue
     cl_kernel kernel_fa_scale_rows_f32;
     cl_kernel kernel_fa_kqv_direct_f16_c8 = nullptr;
+    cl_kernel kernel_fa_kqv_direct_q8_0 = nullptr;
     cl_kernel kernel_mul_mm_q8_kqv = nullptr;
     cl_kernel kernel_mul_mm_q8_kq = nullptr;
     cl_kernel kernel_fa_q8_rows_q8_0 = nullptr;

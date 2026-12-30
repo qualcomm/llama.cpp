@@ -5196,13 +5196,13 @@ static bool ggml_cl_flash_attn_decompose(
 
     // A batch whose (query, query head) pairs of one KV group fit one 32-column tile (a
     // speculative verify) reads V in the cache's row layout instead: the V^T rebuild streams the
-    // whole V cache on every call, which such a batch cannot amortise. f16 V only.
+    // whole V cache on every call, which such a batch cannot amortise.
     // GGML_OPENCL_FA_KQV_DIRECT=0 opts out.
     static const bool kqv_direct_env = !ggml_cl_env_flag_zero("GGML_OPENCL_FA_KQV_DIRECT");
-    const bool kqv_direct = kqv_direct_env && (kq_p8 || (e17_dec && kqv_int8)) && v->type == GGML_TYPE_F16 &&
-                            backend_ctx->fa.kernel_fa_kqv_direct_f16 != nullptr &&
+    const bool kqv_direct = kqv_direct_env && (kq_p8 || (e17_dec && kqv_int8)) &&
+                            (kv_q8 ? backend_ctx->fa.kernel_fa_kqv_direct_q8_0 : backend_ctx->fa.kernel_fa_kqv_direct_f16) != nullptr &&
                             n_q_chunk >= n_q && (int64_t)n_q*(n_head/n_head_kv) <= 32 &&
-                            dv % 128 == 0 && (v->nb[1] % 4) == 0 && (v->nb[2] % 4) == 0;
+                            dv % 128 == 0 && (kv_q8 || ((v->nb[1] % 4) == 0 && (v->nb[2] % 4) == 0));
     ggml_cl_fa_trace_once("decompose kqv_direct=%d n_q=%d gqa=%d dv=%d", (int)kqv_direct, (int)n_q, (int)(n_head/n_head_kv), (int)dv);
     if (e17_dec && !kqv_direct) {
         FA_DECLINE("e17 decode without the direct KQV");
@@ -5421,7 +5421,8 @@ static bool ggml_cl_flash_attn_decompose(
             const cl_ulong v_nb1 = v->nb[1], v_nb2 = v->nb[2];
             const int dv_i = (int)dv, nq_i = (int)nqc, gqa_i = (int)(n_head/n_head_kv), nh_i = (int)n_head;
             const int p_pitch_i = (int)kv_pitch;
-            cl_kernel kd = (n_q*(n_head/n_head_kv) <= 8 && backend_ctx->fa.kernel_fa_kqv_direct_f16_c8 != nullptr)
+            cl_kernel kd = kv_q8 ? backend_ctx->fa.kernel_fa_kqv_direct_q8_0
+                         : (n_q*(n_head/n_head_kv) <= 8 && backend_ctx->fa.kernel_fa_kqv_direct_f16_c8 != nullptr)
                          ? backend_ctx->fa.kernel_fa_kqv_direct_f16_c8 : backend_ctx->fa.kernel_fa_kqv_direct_f16;
             cl_uint i = 0;
             CL_CHECK(clSetKernelArg(kd, i++, sizeof(cl_mem),   &extra_v->data_device));

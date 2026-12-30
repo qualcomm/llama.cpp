@@ -486,6 +486,7 @@ kernel void kernel_fa_p8_fixup(
 // work-groups (get_group_id(2) = split) into partial sums; kernel_fa_kqv_direct_reduce adds them.
 //   P u8        [head][n_q][p_pitch],  P scales f32 [head][n_q][p_pitch/32]
 //   part f32    [split][head][n_q][dv]
+// -DFA_KQVD_V_Q8_0 reads a q8_0 V.
 #ifndef FA_KQVD_MAXC
 #define FA_KQVD_MAXC 32
 #endif
@@ -525,7 +526,11 @@ kernel void kernel_fa_kqv_direct_f16(
         acc[c] = (float2)(0.0f);
     }
 
+#ifdef FA_KQVD_V_Q8_0
+    global const char * vbase = v + off_v + (size_t)head_kv*v_nb2 + (size_t)(d / 32)*34;
+#else
     global const char * vbase = v + off_v + (size_t)head_kv*v_nb2 + (size_t)d*sizeof(half);
+#endif
 
     for (int b = b0; b < b1; ++b) {
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -551,9 +556,15 @@ kernel void kernel_fa_kqv_direct_f16(
             global const char * vr = vbase + (size_t)b*32*v_nb1;
             for (int r = 0; r < 32; ++r) {
                 // a masked row has zero P but can hold a stale inf or nan: read it as zero
+#ifdef FA_KQVD_V_Q8_0
+                global const char * vb = vr + (size_t)r*v_nb1;
+                const float   vs = (*(global const ushort *)vb & 0x7c00) == 0x7c00 ? 0.0f : vload_half(0, (global const half *)vb);
+                const float2  x  = convert_float2(vload2(0, vb + 2 + d % 32))*vs;
+#else
                 const ushort2 hb = *(global const ushort2 *)(vr + (size_t)r*v_nb1);
                 const float2  x  = select(vload_half2(0, (global const half *)(vr + (size_t)r*v_nb1)), (float2)(0.0f),
                                           convert_int2((hb & (ushort2)(0x7c00)) == (ushort2)(0x7c00)));
+#endif
                 // four columns per local read; columns past ncol hold stale values and are
                 // never stored
                 #pragma unroll
