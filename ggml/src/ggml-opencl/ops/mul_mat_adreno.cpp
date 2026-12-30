@@ -957,21 +957,6 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
 #else
 #endif
 
-    // mul_mv_id_f16_f32 (f16 and bf16 MoE experts; bf16 is stored as f16 on the device)
-    {
-#ifdef GGML_OPENCL_EMBED_KERNELS
-        const std::string kernel_src {
-            #include "mul_mv_id_f16_f32.cl.h"
-        };
-#else
-        const std::string kernel_src = read_file("mul_mv_id_f16_f32.cl");
-#endif
-        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
-        CL_CHECK((backend_ctx->mul_mat_id.kernel_mul_mv_id_f16_f32 = clCreateKernel(prog, "kernel_mul_mv_id_f16_f32", &err), err));
-        CL_CHECK(clReleaseProgram(prog));
-        GGML_LOG_CONT(".");
-    }
-
     // gemv_noshuffle_q2_0_f32
     {
         std::string CL_gemv_compile_opts = std::string("-cl-std=") + opencl_c_std +
@@ -4055,7 +4040,8 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
     }
     load_cl_kernels_coopmat(backend_ctx);
 #else
-    GGML_UNUSED(backend_ctx);
+    cl_int err;
+    const std::string & compile_opts = backend_ctx->kernel_compile_opts;
 #endif // GGML_OPENCL_USE_ADRENO_KERNELS
 
     // mul_mv_q4_0_f32

@@ -812,14 +812,12 @@ struct ggml_opencl_fa_kernels {
     cl_mem gmem_counters = nullptr;
 
     // FA bin kernels
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_flash_attn_f32_f16_bin;
 
     cl_kernel kernel_repack_q_for_wmm;
     cl_kernel kernel_repack_k_for_wmm;
     cl_kernel kernel_repack_v_for_wmm;
     cl_kernel kernel_repack_mask_for_wmm;
-#endif
     // x2ue
     cl_kernel kernel_fa_scale_rows_f32;
     cl_kernel kernel_fa_kqv_direct_f16_c8 = nullptr;
@@ -827,7 +825,6 @@ struct ggml_opencl_fa_kernels {
     cl_kernel kernel_mul_mm_q8_kq = nullptr;
     cl_kernel kernel_fa_q8_rows_q8_0 = nullptr;
     cl_kernel kernel_fa_v_transpose_q8_q8_0 = nullptr;
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     // coopmat FA, one set per K/V type (f16, q8_0, q4_0) and head size DK = DV = 64, 128, 256, 512
     // (+ 80, 96, 112 and DK/DV 96/64, 192/128, 320/256, 576/512 for f16) (indices ggml_cl_fa_coopmat_kv_idx,
     // ggml_cl_fa_coopmat_hd_idx)
@@ -845,7 +842,6 @@ struct ggml_opencl_fa_kernels {
         int       ndv     = 1;           // waves per 64 rows of plain / sb (DV = 512 splits O over them)
         bool      shared_s = false;      // those waves form one work group and share S (FA_SHARED_S)
     } fa_coopmat[3][11];
-#endif
 };
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
@@ -894,6 +890,7 @@ struct ggml_cl_adreno_xmem_attn_state {
 
     ggml_cl_adreno_xmem_attn_scratch scratch;
 };
+#endif
 
 // backend context
 // Per-node fingerprint used to decide whether a recorded dispatch sequence is
@@ -927,7 +924,6 @@ struct ggml_cl_rec_entry {
     std::vector<cl_mem>                   kept;            // per-call objects the recording uses
     uint64_t                              last = 0;        // last use, for eviction
 };
-#endif
 
 // x2ue: defined in a .cpp, used by inline code in this header
 extern std::vector<std::unique_ptr<ggml_backend_opencl_device_context>> g_ggml_backend_opencl_dev_ctxs;
@@ -1740,7 +1736,6 @@ struct ggml_backend_opencl_context {
         return kernel_bin;
     }
 
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     // Transpose kernels
     cl_program program_transpose;
 
@@ -1878,7 +1873,6 @@ struct ggml_backend_opencl_context {
     // byte-identical, same private/local footprint. Same defect here.
     int q40_dp4a_ts_narrow  = 32;  // == 32 disables the split
     int q40_dp4a_narrow_max = 16;
-#endif // GGML_OPENCL_USE_ADRENO_KERNELS
 
     void free() {
         clFinish(queue);

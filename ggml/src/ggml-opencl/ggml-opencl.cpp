@@ -2966,7 +2966,6 @@ static inline bool ggml_opencl_node_is_noop(const ggml_tensor * n) {
     return ggml_is_empty(n) || n->op == GGML_OP_RESHAPE || n->op == GGML_OP_TRANSPOSE ||
            n->op == GGML_OP_VIEW || n->op == GGML_OP_PERMUTE || n->op == GGML_OP_NONE;
 }
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 // Match the Gemma-4 per-layer-embedding block (graph nodes DG48..65, one per
 // layer): MUL_MAT(inp_gate q4_K) -> UNARY(gelu) -> MUL(inp_this_layer) ->
 // MUL_MAT(proj q4_K) -> RMS_NORM -> MUL(post_norm) -> ADD(pe_in residual) ->
@@ -3054,6 +3053,7 @@ static int ggml_opencl_try_pl_gelu_mul(ggml_backend_t backend, const struct ggml
     return ggml_cl_mul_mv_f16_pl(backend, w, x, mul, gate) ? idx[2] : -1;
 }
 
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 bool ggml_opencl_can_fuse_gemma4_perlayer_block(const ggml_backend_opencl_context * backend_ctx, const struct ggml_cgraph * cgraph, int i, int * out_idx) {
     // Gather the next 8 COMPUTED nodes from index i (skipping no-op VIEW/RESHAPE/
     // PERMUTE/etc nodes that sit between the block's ops, e.g. the inp_this_layer
@@ -5879,7 +5879,8 @@ static void ggml_backend_opencl_exec_graph_nodes(ggml_backend_t backend, ggml_cg
         // Fuse the MoE router gating tail: argsort + view + get_rows + reshape +
         // soft_max + reshape -> one top-k + late-softmax kernel. Three single-wave
         // dispatches collapse to one. Opt out GGML_OPENCL_FUSE_TOPK_MOE=0.
-        if (backend_ctx->fuse_topk_moe && !backend_ctx->disable_fusion) {
+        if (backend_ctx->fuse_topk_moe && !backend_ctx->disable_fusion &&
+            backend_ctx->mul_mat.kernel_topk_moe_late_softmax != nullptr) {
             const ggml_tensor * tk_ids = nullptr;
             const ggml_tensor * tk_w   = nullptr;
             if (ggml_opencl_can_fuse_topk_moe_late_softmax(cgraph, i, &tk_ids, &tk_w)) {

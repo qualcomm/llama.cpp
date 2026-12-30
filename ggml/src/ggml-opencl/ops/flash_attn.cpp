@@ -3351,7 +3351,6 @@ static void ggml_cl_adreno_xmem_attn_run(
 #endif // GGML_OPENCL_USE_ADRENO_KERNELS
 
 
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 // A region of buf as a sub-buffer. buf may itself be a sub-buffer, which cannot be divided again:
 // the region is then taken from its parent.
 static cl_mem ggml_cl_fa_sub_buffer(cl_mem buf, cl_buffer_region region, cl_int * err) {
@@ -4242,7 +4241,6 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
         backend_ctx->enqueue_ndrange_kernel(kr, 3, rgws, rlws, dst);
     }
 }
-#endif // GGML_OPENCL_USE_ADRENO_KERNELS
 
 // Decomposed prefill flash-attention.
 //

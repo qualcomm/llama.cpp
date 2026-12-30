@@ -590,63 +590,29 @@ struct ggml_opencl_repack_kernels {
     cl_kernel kernel_moe_expand_scale_q8_0;
     cl_kernel kernel_moe_expand_scale_q5_0;
     cl_kernel kernel_moe_expand_scale_q5_K;
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_convert_block_q4_k_tiled_ns;
     cl_kernel kernel_convert_block_q6_k_tiled_ns;
-#endif
     // x2ue
     cl_kernel kernel_convert_block_q2_k_ns = nullptr;
     cl_kernel kernel_restore_block_q2_k_ns = nullptr;
     cl_kernel kernel_convert_block_q3_k_ns = nullptr;
     cl_kernel kernel_restore_block_q3_k_ns = nullptr;
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_convert_block_iq4_xs_ns = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_restore_block_iq4_xs_ns = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_convert_block_iq3_s_ns  = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_restore_block_iq3_s_ns  = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_convert_block_iq3_xxs_ns = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_restore_block_iq3_xxs_ns = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_convert_block_iq2_xxs_ns = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_restore_block_iq2_xxs_ns = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_convert_block_iq2_xs_ns = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_restore_block_iq2_xs_ns = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_convert_block_iq2_s_ns = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_restore_block_iq2_s_ns = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_convert_block_iq1_s_ns = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_restore_block_iq1_s_ns = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_convert_block_iq1_m_ns = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_restore_block_iq1_m_ns = nullptr;
-#endif
 };
 
 struct ggml_cl_a7_dp4a_gemm {
@@ -767,7 +733,6 @@ struct ggml_opencl_mul_mat_kernels {
     cl_kernel kernel_mul_mm_q5_k_f32_l4_lm;
     cl_kernel kernel_mul_mm_q6_k_f32_l4_lm;
     cl_kernel kernel_mul_mm_iq4_nl_f32_l4_lm;
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_transpose_32;
     cl_kernel kernel_transpose_32_16;
     cl_kernel kernel_transpose_16;
@@ -969,7 +934,6 @@ struct ggml_opencl_mul_mat_kernels {
     cl_kernel kernel_gemm_coopk_q6_k_q8_1_dp4a_bin_c8 = nullptr;
     cl_kernel kernel_quant_a_q8_1_k4h = nullptr;
     int       nsg_coopk_dp4a_q6_k_bin_c8 = 4;
-#endif
     // x2ue
     cl_kernel kernel_rope_norm_f32_rms;
     cl_kernel kernel_rope_neox_f32_rms;
@@ -1055,352 +1019,126 @@ struct ggml_opencl_mul_mat_kernels {
     cl_kernel kernel_mul_mm_tq1_0_f32_l4_lm;
     cl_kernel kernel_mul_mm_tq2_0_f32_l4_lm;
     cl_kernel kernel_mul_mm_nvfp4_f32_l4_lm;
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_0_f32_cok;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_0_f32_cok_r4 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_0_f32_cok_r4_splitk = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemv_noshuffle_q4_0_f32_mc3_splitk;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemv_noshuffle_q4_0_f32_splitk;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemv_noshuffle_q4_0_f32_glu;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemv_noshuffle_q4_0_f32_32b_trans_splitk = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemv_noshuffle_q4_0_f32_bin        = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemv_noshuffle_q4_0_f32_splitk_bin = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemv_noshuffle_q4_0_f32_glu_bin    = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemv_noshuffle_q6_K_f32_bin        = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemv_noshuffle_q4_k_f32_bin        = nullptr;
     cl_kernel kernel_gemv_noshuffle_q4_k_f32_glu_bin    = nullptr;
     cl_kernel kernel_gemv_q4_k_bin_r4                   = nullptr;  // four rows per lane, all images
     cl_kernel kernel_gemv_q4_k_bin_r4_glu               = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_1_f32_cok    = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_1_f32_cok_r4 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_1_f32_cok_r4_splitk = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q8_0_f32_cok = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q8_0_q8_1_dp4a_narrow      = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q8_0_q8_1_dp4a_narrow_wimg = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q8_0_q8_1_dp4a_alds4 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q8_0_q8_1_dp4a_narrow_alds4 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q8_0_q8_1_dp4a_wimg_alds4 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q8_0_q8_1_dp4a_narrow_wimg_alds4 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemv_noshuffle_q1_0_f32_ns1 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemv_noshuffle_q2_0_f32_ns1 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemv_noshuffle_q2_0_f32_ns8 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_quant_q2a_f32 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemv_noshuffle_q2_0_q8_mc2 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemv_noshuffle_q2_0_q8_mc4 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemv_noshuffle_q2_0_q8_mc2_ns8 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemv_noshuffle_q2_0_q8_mc4_ns8 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemma4_perlayer_block;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemma4_perlayer_block_f32;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemv_noshuffle_q4_k_f32_32b_trans_splitk = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_0_f32_coopmat_q16 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_k_f32_coopmat_q16 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_pack_b_f16_attn_coopmat = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_mul_mm_f16_f32_attn_coopmat = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_k_q8_1_dp4a_wimg_aimg = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_k_q8_1_dp4a_narrow_wimg_aimg = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_k_q8_1_dp4a_wimg_alds4 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_k_q8_1_dp4a_narrow_wimg_alds4 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_k_q8_1_dp4a_wimg_agm = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_k_q8_1_dp4a_narrow_wimg_agm = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_k_q8_1_dp4a_alds4 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_k_q8_1_dp4a_narrow_alds4 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_k_q8_1_dp4a_mid = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_k_q8_1_dp4a_mid_wimg = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_k_q8_1_dp4a_mid_wimg_aimg = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_k_q8_1_dp4a_mid_wimg_alds4 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_k_q8_1_dp4a_mid_wimg_agm = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_k_q8_1_dp4a_mid_alds4 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_q4_k_splitk_reduce_f32 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_cok_q4_k_q8_1_dp4a = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_cok_q4_k_q8_1_dp4a_c4 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_cok_q4_k_q8_1_dp4a_c2 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_cok_q4_k_q8_1_dp4a_bin_c4 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_cok_q4_k_q8_1_dp4a_bin_c2 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_cok_q6_k_q8_1_dp4a    = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_cok_q6_k_q8_1_dp4a_c2 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_cok_q4_0_q8_1_dp4a    = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_cok_q4_0_q8_1_dp4a_c2 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_cok_q4_0_q8_1_dp4a_bin    = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_cok_q4_0_q8_1_dp4a_bin_c2 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_cok8_q4_0_q8_1_dp4a = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_quant_a_q8_1_eo          = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_cok8_q5_k_q8_1_dp4a = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_coopk_q4_k_q8_1_dp4a_tiled_c8 = nullptr;
     cl_kernel kernel_gemm_coopk_q4_k_q8_1_dp4a_tiled_c4 = nullptr;
     cl_kernel kernel_quant_a_q8_1_k4_tiled_c8 = nullptr;
     cl_kernel kernel_gemm_coopk_q6_k_q8_1_dp4a_tiled_c8 = nullptr;
     cl_kernel kernel_quant_a_q8_1_k4h_tiled_c8 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_cok8_q4_k_q8_1_dp4a_bin = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_cok8_q5_k_q8_1_dp4a_bin = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_cok8_q6_k_q8_1_dp4a = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_cok8_q6_k_q8_1_dp4a_bin = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_cok8_q6_k_flat_q8_1_dp4a = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_quant_a_q8_1_k8n              = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q5_k_q8_1_dp4a_narrow = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q6_k_q8_1_dp4a_narrow = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q6_k_q8_1_dp4a_alds4 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q6_k_q8_1_dp4a_narrow_alds4 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q6_k_q8_1_dp4a_wimg = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q6_k_q8_1_dp4a_wimg_alds4 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q6_k_q8_1_dp4a_narrow_wimg = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q6_k_q8_1_dp4a_narrow_wimg_alds4 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q6_k_q8_1_dp4a_mid = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_k_f32_cok_wimg = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_k_f32_cok_r4   = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_k_f32_cok_r4_sv = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_k_f32_cok_r4_ma = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_k_f32_cok_r4_wimg_nr_alt = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_k_f32_cok_r4_wimg = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_k_f32_cok_r4_wimg_nr = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_k_f32_cok_r4_wimg_nr_bin = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_k_f32_cok_r4_wimg_nr_bin_r32 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_k_f32_cok_r2_wimg_nr = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_k_f32_cok_r4_nr = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_k_f32_cok_r4_nrh = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_k_f32_cok_r8   = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q6_K_f32_tiled_dp4a;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q6_K_f32_tiled_dp4a_imga = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q6_K_f32_cok_r4 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemv_noshuffle_q6_k_f32_32b_trans_sb = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q5_k_f32_cok;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q5_k_f32_cok_r4 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q5_k_f32_cok_r4_splitk = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_mul_mm_iq4_xs_q8_1_dp4a = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_iq4_xs_q8_1_dp4a_wimg = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_mul_mv_iq1_s_f32_flat_mc  = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_mul_mv_iq1_s_f32_flat_mc4 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_0_q8_1_dp4a_narrow = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_0_q8_1_dp4a_wimg        = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_0_q8_1_dp4a_narrow_wimg = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_0_q8_1_dp4a_alds4 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_0_q8_1_dp4a_narrow_alds4 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_0_q8_1_dp4a_wimg_alds4 = nullptr;
-#endif
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_gemm_noshuffle_q4_0_q8_1_dp4a_narrow_wimg_alds4 = nullptr;
-#endif
 };
 
 struct ggml_opencl_mul_mat_id_kernels {
