@@ -41,6 +41,14 @@ inline float get_alibi_slope(
 
     return pow(base, exph);
 }
+
+// A masked KV row can hold a stale inf or nan, and 0 * inf is nan: read such V values as zero.
+// Compare as int, -cl-finite-math-only drops a float test.
+inline float4 fa_load_v4(const global float4 * v) {
+    const int4 h = *(const global int4 *) v;
+    return as_float4(select(h, (int4)(0), (h & (int4)(0x7f800000)) == (int4)(0x7f800000)));
+}
+
 __kernel void flash_attn_f32(
     const global void * q_void, ulong q_offset,
     const global void * k_void, ulong k_offset,
@@ -145,7 +153,7 @@ __kernel void flash_attn_f32(
             const int v_row_idx = k_start + row;
             if (v_row_idx < n_kv) {
                 const ulong v_row_offset = batch_idx * v_nb3 + head_kv_idx * v_nb2 + v_row_idx * v_nb1;
-                l_v[row][col] = ((__global DATA_TYPE4*)(v_base + v_row_offset))[col];
+                l_v[row][col] = fa_load_v4((const __global DATA_TYPE4*)(v_base + v_row_offset) + col);
             } else {
                 // rows past n_kv get p = 0, but 0 * NaN is NaN
                 l_v[row][col] = (DATA_TYPE4)(0.0f);
@@ -382,7 +390,7 @@ __kernel void flash_attn_f32_q1(
         l_i += p;
         FA_UNROLL
         for (int i = 0; i < DV_VEC; i++) {
-            o_acc[i] = mad(p, CONVERT_ACC4(v_ptr[i]), o_acc[i]);
+            o_acc[i] = mad(p, fa_load_v4(v_ptr + i), o_acc[i]);
         }
     }
 
