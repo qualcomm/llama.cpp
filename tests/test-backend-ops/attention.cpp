@@ -612,7 +612,9 @@ struct test_flash_attn_ext_masked_v : public test_flash_attn_ext {
                     for (int64_t i = 0; i < t->ne[0]; ++i) {
                         row[i] = big ? v_masked : dis(gen);
                     }
-                    if (t->type == GGML_TYPE_F16) {
+                    if (t->type == GGML_TYPE_F32) {
+                        memcpy(dst, row.data(), row_size);
+                    } else if (t->type == GGML_TYPE_F16) {
                         ggml_fp32_to_fp16_row(row.data(), (ggml_fp16_t *) dst, t->ne[0]);
                     } else {
                         GGML_ASSERT(t->type == GGML_TYPE_Q8_0 || t->type == GGML_TYPE_Q4_0);
@@ -2288,7 +2290,7 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 4));
 
     // FLASH_ATTN_EXT: large logits
-    for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+    for (ggml_type t : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
         for (float v_masked : {30000.0f, INFINITY}) {
             for (int nb : {1, 4, 16, 75, 512}) {
                 test_cases.emplace_back(new test_flash_attn_ext_masked_v(128, 128, 4, {4, 1}, 1024, nb, t, v_masked));
