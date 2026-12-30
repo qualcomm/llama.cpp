@@ -7297,7 +7297,7 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
                 }
 
                 kernel = backend_ctx->mul_mat.kernel_mul_mm_q2_0_f32_l4_lm;
-                nth0 = backend_ctx->quant_lm_nth0; // (BM*BN)/(TM*TN), see GGML_OPENCL_LM_*
+                nth0 = (backend_ctx->gpu_family == INTEL) ? 64 : backend_ctx->quant_lm_nth0; // Intel 8x8 microtile
 
                 int batch_stride_a = ne00*ne01;
                 int batch_stride_b = ne10*ne11;
@@ -7341,7 +7341,7 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
                 }
 
                 kernel = backend_ctx->mul_mat.kernel_mul_mm_tq2_0_f32_l4_lm;
-                nth0 = backend_ctx->quant_lm_nth0; // (BM*BN)/(TM*TN), see GGML_OPENCL_LM_*
+                nth0 = (backend_ctx->gpu_family == INTEL) ? 64 : backend_ctx->quant_lm_nth0; // Intel 8x8 microtile
 
                 int batch_stride_a = ne00*ne01;
                 int batch_stride_b = ne10*ne11;
@@ -7383,7 +7383,7 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
                 }
 
                 kernel = backend_ctx->mul_mat.kernel_mul_mm_nvfp4_f32_l4_lm;
-                nth0 = backend_ctx->quant_lm_nth0; // (BM*BN)/(TM*TN), see GGML_OPENCL_LM_*
+                nth0 = (backend_ctx->gpu_family == INTEL) ? 64 : backend_ctx->quant_lm_nth0; // Intel 8x8 microtile
 
                 int batch_stride_a = ne00*ne01;
                 int batch_stride_b = ne10*ne11;
@@ -7528,7 +7528,7 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
                 }
 
                 kernel = backend_ctx->mul_mat.kernel_mul_mm_iq3_xxs_f32_l4_lm;
-                nth0 = backend_ctx->quant_lm_nth0; // (BM*BN)/(TM*TN), see GGML_OPENCL_LM_*
+                nth0 = (backend_ctx->gpu_family == INTEL) ? 64 : backend_ctx->quant_lm_nth0; // Intel 8x8 microtile
 
                 int batch_stride_a = ne00*ne01;
                 int batch_stride_b = ne10*ne11;
@@ -7741,7 +7741,7 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
                 }
 
                 kernel = backend_ctx->mul_mat.kernel_mul_mm_iq3_s_f32_l4_lm;
-                nth0 = backend_ctx->quant_lm_nth0; // (BM*BN)/(TM*TN), see GGML_OPENCL_LM_*
+                nth0 = (backend_ctx->gpu_family == INTEL) ? 64 : backend_ctx->quant_lm_nth0; // Intel 8x8 microtile
 
                 int batch_stride_a = ne00*ne01;
                 int batch_stride_b = ne10*ne11;
@@ -7889,7 +7889,7 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
                 }
 
                 kernel = backend_ctx->mul_mat.kernel_mul_mm_iq2_xxs_f32_l4_lm;
-                nth0 = backend_ctx->quant_lm_nth0; // (BM*BN)/(TM*TN), see GGML_OPENCL_LM_*
+                nth0 = (backend_ctx->gpu_family == INTEL) ? 64 : backend_ctx->quant_lm_nth0; // Intel 8x8 microtile
 
                 int batch_stride_a = ne00*ne01;
                 int batch_stride_b = ne10*ne11;
@@ -8036,7 +8036,7 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
                 }
 
                 kernel = backend_ctx->mul_mat.kernel_mul_mm_iq2_xs_f32_l4_lm;
-                nth0 = backend_ctx->quant_lm_nth0; // (BM*BN)/(TM*TN), see GGML_OPENCL_LM_*
+                nth0 = (backend_ctx->gpu_family == INTEL) ? 64 : backend_ctx->quant_lm_nth0; // Intel 8x8 microtile
 
                 int batch_stride_a = ne00*ne01;
                 int batch_stride_b = ne10*ne11;
@@ -8184,7 +8184,7 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
                 }
 
                 kernel = backend_ctx->mul_mat.kernel_mul_mm_iq2_s_f32_l4_lm;
-                nth0 = backend_ctx->quant_lm_nth0; // (BM*BN)/(TM*TN), see GGML_OPENCL_LM_*
+                nth0 = (backend_ctx->gpu_family == INTEL) ? 64 : backend_ctx->quant_lm_nth0; // Intel 8x8 microtile
 
                 int batch_stride_a = ne00*ne01;
                 int batch_stride_b = ne10*ne11;
@@ -8331,7 +8331,7 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
                 }
 
                 kernel = backend_ctx->mul_mat.kernel_mul_mm_iq1_s_f32_l4_lm;
-                nth0 = backend_ctx->quant_lm_nth0; // (BM*BN)/(TM*TN), see GGML_OPENCL_LM_*
+                nth0 = (backend_ctx->gpu_family == INTEL) ? 64 : backend_ctx->quant_lm_nth0; // Intel 8x8 microtile
 
                 int batch_stride_a = ne00*ne01;
                 int batch_stride_b = ne10*ne11;
@@ -8481,7 +8481,7 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
                 }
 
                 kernel = backend_ctx->mul_mat.kernel_mul_mm_iq1_m_f32_l4_lm;
-                nth0 = backend_ctx->quant_lm_nth0; // (BM*BN)/(TM*TN), see GGML_OPENCL_LM_*
+                nth0 = (backend_ctx->gpu_family == INTEL) ? 64 : backend_ctx->quant_lm_nth0; // Intel 8x8 microtile
 
                 int batch_stride_a = ne00*ne01;
                 int batch_stride_b = ne10*ne11;
@@ -8524,7 +8524,7 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
                 }
 
                 kernel = backend_ctx->mul_mat.kernel_mul_mm_tq1_0_f32_l4_lm;
-                nth0 = backend_ctx->quant_lm_nth0; // (BM*BN)/(TM*TN), see GGML_OPENCL_LM_*
+                nth0 = (backend_ctx->gpu_family == INTEL) ? 64 : backend_ctx->quant_lm_nth0; // Intel 8x8 microtile
 
                 int batch_stride_a = ne00*ne01;
                 int batch_stride_b = ne10*ne11;
@@ -8761,7 +8761,7 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
                     }
 
                 kernel = backend_ctx->mul_mat.kernel_mul_mm_iq4_xs_f32_l4_lm;
-                nth0 = backend_ctx->quant_lm_nth0; // (BM*BN)/(TM*TN), see GGML_OPENCL_LM_*
+                nth0 = (backend_ctx->gpu_family == INTEL) ? 64 : backend_ctx->quant_lm_nth0; // Intel 8x8 microtile
 
                 int batch_stride_a = ne00*ne01;
                 int batch_stride_b = ne10*ne11;
@@ -8809,7 +8809,7 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
                 }
 
                 kernel = backend_ctx->mul_mat.kernel_mul_mm_q2_k_f32_l4_lm;
-                nth0 = 128; // calculated as (BM*BN)/(TM*TN)
+                nth0 = (backend_ctx->gpu_family == INTEL) ? 64 : backend_ctx->quant_lm_nth0; // Intel 8x8 microtile
 
                 int batch_stride_a = ne00*ne01;
                 int batch_stride_b = ne10*ne11;
@@ -8857,7 +8857,7 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
                 }
 
                 kernel = backend_ctx->mul_mat.kernel_mul_mm_q3_k_f32_l4_lm;
-                nth0 = 128; // calculated as (BM*BN)/(TM*TN)
+                nth0 = (backend_ctx->gpu_family == INTEL) ? 64 : backend_ctx->quant_lm_nth0; // Intel 8x8 microtile
 
                 int batch_stride_a = ne00*ne01;
                 int batch_stride_b = ne10*ne11;
