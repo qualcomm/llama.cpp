@@ -138,6 +138,16 @@ typedef union { char2048 v; uint8 u; } ai_row_t;
 #define Q_AT(r, kk) ((r) * Q_LD + (kk) * 16)
 #endif
 
+// A masked KV row can hold a stale inf or nan in V, and 0 * inf is nan. The quantized and vector loads read it as
+// zero. A loaded B cannot be edited in registers, so the f16 matrix builds report a non-finite O instead and the
+// host's second pass, which returns at once otherwise, runs on a copy of V (kernel_fa_coopmat_deq).
+// The tests are on the bits, the fast-math flags drop float ones.
+#define NONFINITE(b) (((b) & (ushort)0x7C00) == (ushort)0x7C00)
+// q8_0 / q4_0 block scale
+inline half kv_scale(ushort b) {
+    return as_half((ushort)(NONFINITE(b) ? 0 : b));
+}
+
 #ifdef FA_KV_ROWS
 // B (16 KV rows x 64 dims): KV rows rows[j .. j+15], dims d0 .. d0+63; lane = dim, element = KV row
 inline mat_b_t load_v_rows(global const half * vb, int ldv, global const int * rr, int j, int d0, int lane) {
@@ -161,7 +171,7 @@ inline mat_b_t load_v_rows(global const half * vb, int ldv, global const int * r
 // the 32 values of the block at p (2-byte aligned): first 16 in *lo, last 16 in *hi
 inline void deq_blk(global const char * p, half16 * lo, half16 * hi) {
     global const ushort * u = (global const ushort *) p;
-    const half d = as_half(u[0]);
+    const half d = kv_scale(u[0]);
     const ushort16 q = vload16(0, u + 1);
     *lo = convert_half16(as_char16(q.lo)) * d;
     *hi = convert_half16(as_char16(q.hi)) * d;
@@ -169,21 +179,21 @@ inline void deq_blk(global const char * p, half16 * lo, half16 * hi) {
 // values 16*hf .. 16*hf + 15 of the block at p
 inline half16 deq_half(global const char * p, int hf) {
     global const ushort * u = (global const ushort *) p;
-    const half d = as_half(u[0]);
+    const half d = kv_scale(u[0]);
     return convert_half16(as_char16(vload8(0, u + 1 + 8 * hf))) * d;
 }
 #elif defined(FA_KV_Q4_0)
 #define KV_BLK 18
 inline void deq_blk(global const char * p, half16 * lo, half16 * hi) {
     global const ushort * u = (global const ushort *) p;
-    const half d = as_half(u[0]);
+    const half d = kv_scale(u[0]);
     const uchar16 q = as_uchar16(vload8(0, u + 1));
     *lo = (convert_half16(q & (uchar16)(15)) - (half)8) * d;
     *hi = (convert_half16(q >> (uchar16)(4)) - (half)8) * d;
 }
 inline half16 deq_half(global const char * p, int hf) {
     global const ushort * u = (global const ushort *) p;
-    const half d = as_half(u[0]);
+    const half d = kv_scale(u[0]);
     const uchar16 q = as_uchar16(vload8(0, u + 1));
     return (convert_half16(hf ? q >> (uchar16)(4) : q & (uchar16)(15)) - (half)8) * d;
 }
@@ -232,6 +242,8 @@ inline half16 deq_half(global const char * p, int hf) {
             o##n = __builtin_astype(u.v, mat_c_t);
 #define O_STORE(n, x, y) \
         u.v = __builtin_astype(o##n, half4096); \
+        oe = max(max(max(as_ushort16(u.s.h0) & (ushort16)(0x7C00), as_ushort16(u.s.h1) & (ushort16)(0x7C00)), \
+                     max(as_ushort16(u.s.h2) & (ushort16)(0x7C00), as_ushort16(u.s.h3) & (ushort16)(0x7C00))), oe); \
         vstore16(convert_float16(u.s.h0) * il, 0, out + VCOL(n) +  0); \
         vstore16(convert_float16(u.s.h1) * il, 0, out + VCOL(n) + 16); \
         vstore16(convert_float16(u.s.h2) * il, 0, out + VCOL(n) + 32); \
@@ -255,11 +267,15 @@ kernel void kernel_fa_coopmat(
         int F_arg, int kv_per_split,
         global const char * rows, ulong offr, ulong nbr1, ulong nbq3, ulong nbm3, int n_slices, int n_cells,
         global const char * sinks, ulong offs, int has_sinks,
-        float softcap, float max_bias, float m0, float m1, int n_head_log2
+        float softcap, float max_bias, float m0, float m1, int n_head_log2,
+        global int * nonfinite, int call_id, int redo
 #ifdef FA_QK_I8
         , global const char * k8
 #endif
 ) {
+    if (redo && nonfinite[0] != call_id) {
+        return;
+    }
     const int F = F_arg;
     q    += offq;
     k    += offk;
@@ -688,7 +704,11 @@ kernel void kernel_fa_coopmat(
         }
         out += dv0;
         c_row_t u;
+        ushort16 oe = (ushort16)(0);
         ACC_EACH(O_STORE, _, _)
+        if (any(oe == (ushort16)(0x7C00))) {
+            nonfinite[0] = call_id;
+        }
     }
 }
 
@@ -728,6 +748,21 @@ kernel void kernel_fa_coopmat_reduce(
     dst[((ulong)i * n_head + h) * DVO + d] = L > 0.0f ? O / L : 0.0f;
 }
 
+#ifndef FA_KV_QUANT
+// second pass: V to dense f16 [DV, ne1, heads] with inf and nan read as zero, 16 values per work item
+kernel void kernel_fa_coopmat_deq(global const char * src, ulong off, ulong nb1, ulong nb2,
+                                  int nblk0, int ne1, int n, global half * dst,
+                                  global const int * nonfinite, int call_id) {
+    const int g = get_global_id(0);
+    if (g >= n || nonfinite[0] != call_id) {
+        return;
+    }
+    const int r = g / nblk0;
+    const ushort16 b = vload16(g % nblk0, (global const ushort *)(src + off + (ulong)(r / ne1) * nb2 + (ulong)(r % ne1) * nb1));
+    vstore16(select(b, (ushort16)(0), NONFINITE(b)), g, (global ushort *) dst);
+}
+#endif
+
 #ifdef FA_KV_QUANT
 // prefill: K or V to dense f16 [DK, ne1, heads] for the f16 build, one block of 32 per work item
 kernel void kernel_fa_coopmat_deq(global const char * src, ulong off, ulong nb1, ulong nb2,
@@ -757,15 +792,23 @@ kernel void kernel_fa_coopmat_deq(global const char * src, ulong off, ulong nb1,
 // values d .. d + 7 (d % 8 == 0) of the K or V row at p, as f32
 #if defined(FA_KV_Q8_0)
 #define VEC_KV8(p, d) (convert_float8(as_char8(vload4(0, (global const ushort *)((p) + ((d) / 32) * KV_BLK) + 1 + ((d) % 32) / 2))) * \
-                       (float) as_half(*(global const ushort *)((p) + ((d) / 32) * KV_BLK)))
+                       (float) kv_scale(*(global const ushort *)((p) + ((d) / 32) * KV_BLK)))
 #elif defined(FA_KV_Q4_0)
 inline float8 vec_q4_8(global const char * b, int o) {
     const uchar8 q = as_uchar8(vload4(0, (global const ushort *) b + 1 + (o % 16) / 2));
-    return (convert_float8(o >= 16 ? q >> (uchar8)(4) : q & (uchar8)(15)) - 8.0f) * (float) as_half(*(global const ushort *) b);
+    return (convert_float8(o >= 16 ? q >> (uchar8)(4) : q & (uchar8)(15)) - 8.0f) * (float) kv_scale(*(global const ushort *) b);
 }
 #define VEC_KV8(p, d) vec_q4_8((p) + ((d) / 32) * KV_BLK, (d) % 32)
 #else
 #define VEC_KV8(p, d) convert_float8(vload8(0, (global const half *)(p) + (d)))
+inline float8 vec_v8(global const half * p) {
+    const ushort8 b = vload8(0, (global const ushort *) p);
+    return convert_float8(as_half8(select(b, (ushort8)(0), NONFINITE(b))));
+}
+#define VEC_V8(p, d) vec_v8((global const half *)(p) + (d))
+#endif
+#ifndef VEC_V8
+#define VEC_V8 VEC_KV8
 #endif
 kernel void kernel_fa_vec_dec(
         global const char * q,    ulong offq, ulong nbq1, ulong nbq2,
@@ -851,7 +894,7 @@ kernel void kernel_fa_vec_dec(
         if (c8 < DVO) {
             global const char * vr = vb + (ulong)(j0 + rg * 16) * nbv1;
             for (int r = 0; r < 16; r++) {
-                const float8 vv = VEC_KV8(vr + (ulong)r * nbv1, c8);
+                const float8 vv = VEC_V8(vr + (ulong)r * nbv1, c8);
                 const int pr = rg * 16 + r;
 #define VEC_PV(g) if (g < NR) { vo##g += p_lds[g * 64 + pr] * vv; }
                 VEC_EACH(VEC_PV)

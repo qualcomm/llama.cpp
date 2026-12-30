@@ -836,7 +836,7 @@ struct ggml_opencl_fa_kernels {
         cl_kernel reduce  = nullptr;     // combines the KV splits
         cl_kernel prefill = nullptr;     // DV = 256 prefill: O dims split over two waves (FA_DV_SPLIT)
         cl_kernel vec     = nullptr;     // single-token decode without the matrix unit (head <= 128)
-        cl_kernel deq     = nullptr;     // q8_0 / q4_0: K/V to f16 for the f16 prefill build
+        cl_kernel deq     = nullptr;     // q8_0 / q4_0: K/V to f16 for the f16 prefill build; f16: V without inf / nan
         cl_kernel i8      = nullptr;     // prefill with int8 Q K^T (FA_QK_I8); the only f16 build at DK 512
         cl_kernel i8_pre[5] = {};        // its pre-pass
         int       ndv     = 1;           // waves per 64 rows of plain / sb (DV = 512 splits O over them)
@@ -1751,6 +1751,8 @@ struct ggml_backend_opencl_context {
     ggml_cl_buffer prealloc_fa_cm_zero_mask;   // one zero mask row, read when the op has no mask
     ggml_cl_buffer prealloc_fa_cm_k16;         // q8_0 / q4_0 prefill: K and V dequantized to f16
     ggml_cl_buffer prealloc_fa_cm_v16;
+    ggml_cl_buffer prealloc_fa_cm_nonfinite;  // id of the last call with inf / nan in O
+    cl_int         fa_cm_call_id = 0;
     ggml_cl_buffer prealloc_fa_cm_i8_pk;       // int8 FA: max |K| per dim and split
     ggml_cl_buffer prealloc_fa_cm_i8_pq;       // max |Q| per dim and split
     ggml_cl_buffer prealloc_fa_cm_i8_gain;     // gain per kv head and dim

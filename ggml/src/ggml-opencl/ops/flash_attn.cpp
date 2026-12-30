@@ -4208,6 +4208,15 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(float),    &m0));
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(float),    &m1));
     CL_CHECK(clSetKernelArg(kn, a++, sizeof(int),      &n_head_log2));
+    const cl_int call_id = ++backend_ctx->fa_cm_call_id;
+    const cl_uint a_redo = a + 2;
+    if (!use_vec) {
+        const cl_int redo = 0;
+        backend_ctx->prealloc_fa_cm_nonfinite.allocate(backend_ctx->context, sizeof(cl_int));
+        CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_mem), &backend_ctx->prealloc_fa_cm_nonfinite.buffer));
+        CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_int), &call_id));
+        CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_int), &redo));
+    }
     if (i8) {
         CL_CHECK(clSetKernelArg(kn, a++, sizeof(cl_mem), &backend_ctx->prealloc_fa_cm_i8_k8.buffer));
     }
@@ -4221,6 +4230,36 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
         gws[1] = (size_t) n_head_kv;
     }
     backend_ctx->enqueue_ndrange_kernel(kn, 3, gws, lws, dst);
+
+    // f16 V: a stale inf or nan in a masked row makes O nan (0 * inf). Then run again on a copy of V with those
+    // read as zero; both dispatches return at once if the first pass was finite.
+    if (k->type == GGML_TYPE_F16 && !use_vec) {
+        cl_kernel kd = f8.deq;
+        const cl_int nblk0 = dv / 16, ne1 = (cl_int) v->ne[1], n = nblk0 * ne1 * n_head_kv;
+        backend_ctx->prealloc_fa_cm_v16.allocate(backend_ctx->context, (size_t) n * 16 * sizeof(cl_half));
+        cl_uint ai = 0;
+        CL_CHECK(clSetKernelArg(kd, ai++, sizeof(cl_mem),   &buf_v));
+        CL_CHECK(clSetKernelArg(kd, ai++, sizeof(cl_ulong), &offv));
+        CL_CHECK(clSetKernelArg(kd, ai++, sizeof(cl_ulong), &nbv1));
+        CL_CHECK(clSetKernelArg(kd, ai++, sizeof(cl_ulong), &nbv2));
+        CL_CHECK(clSetKernelArg(kd, ai++, sizeof(cl_int),   &nblk0));
+        CL_CHECK(clSetKernelArg(kd, ai++, sizeof(cl_int),   &ne1));
+        CL_CHECK(clSetKernelArg(kd, ai++, sizeof(cl_int),   &n));
+        CL_CHECK(clSetKernelArg(kd, ai++, sizeof(cl_mem),   &backend_ctx->prealloc_fa_cm_v16.buffer));
+        CL_CHECK(clSetKernelArg(kd, ai++, sizeof(cl_mem),   &backend_ctx->prealloc_fa_cm_nonfinite.buffer));
+        CL_CHECK(clSetKernelArg(kd, ai++, sizeof(cl_int),   &call_id));
+        size_t dgws[3] = { (size_t) (n + 63) / 64 * 64, 1, 1 }, dlws[3] = { 64, 1, 1 };
+        backend_ctx->enqueue_ndrange_kernel(kd, 1, dgws, dlws, dst);
+
+        const cl_ulong off0 = 0, nb1 = (cl_ulong) dv * sizeof(cl_half), nb2 = nb1 * ne1;
+        const cl_int   redo = 1;
+        CL_CHECK(clSetKernelArg(kn,  8, sizeof(cl_mem),   &backend_ctx->prealloc_fa_cm_v16.buffer));
+        CL_CHECK(clSetKernelArg(kn,  9, sizeof(cl_ulong), &off0));
+        CL_CHECK(clSetKernelArg(kn, 10, sizeof(cl_ulong), &nb1));
+        CL_CHECK(clSetKernelArg(kn, 11, sizeof(cl_ulong), &nb2));
+        CL_CHECK(clSetKernelArg(kn, a_redo, sizeof(cl_int), &redo));
+        backend_ctx->enqueue_ndrange_kernel(kn, 3, gws, lws, dst);
+    }
 
     if (n_split > 1) {
         cl_kernel kr = fk.reduce;

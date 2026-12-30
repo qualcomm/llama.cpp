@@ -257,7 +257,7 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
             // all 576 dims. Youtu-LLM-2B pp512 @ d4096 on the 850: 121 -> 181 t/s
             fk.shared_s = ti == 0 && dv == 512;
             const char * shs = fk.shared_s ? " -DFA_SHARED_S" : "";
-            build(shs, &fk.plain, &fk.reduce, dk <= 128 ? &fk.vec : nullptr, ti != 0 ? &fk.deq : nullptr);
+            build(shs, &fk.plain, &fk.reduce, dk <= 128 ? &fk.vec : nullptr, &fk.deq);
             // small-batch build (decode / spec verify): P streamed one chunk at a time into P.V
             build((std::string(" -DFA_STREAM_P") + shs).c_str(), &fk.sb, nullptr);
             // K/V row lists (llama-server's unified KV cache): K and V rows gathered through kv_rows
@@ -277,6 +277,9 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
                     const char * pre_names[5] = { "kernel_fa_i8_kstat", "kernel_fa_i8_qstat", "kernel_fa_i8_gain",
                                                   "kernel_fa_i8_kpack", hd == 512 ? "kernel_fa_i8_qpack" : "kernel_fa_i8_qgain" };
                     CL_CHECK((fk.i8 = clCreateKernel(prog, "kernel_fa_coopmat", &err), err));
+                    if (!fk.deq) {
+                        CL_CHECK((fk.deq = clCreateKernel(prog, "kernel_fa_coopmat_deq", &err), err));
+                    }
                     for (int pi = 0; pi < 5; pi++) {
                         CL_CHECK((fk.i8_pre[pi] = clCreateKernel(prog, pre_names[pi], &err), err));
                     }
