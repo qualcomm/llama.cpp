@@ -9237,7 +9237,7 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
                 } else if (ne00 >= 128 && ne01 >= 8 && ne00%4 == 0) {
                     // Multi-output decode variants when Q is a single row:
                     //   - x8 (Q cached in __local): fast path for KQ where
-                    //     ne00 = DK <= 256 fits the per-WG Q cache.
+                    //     ne00 = DK <= nth0*4 fits the per-WG Q cache.
                     //   - y8 (streaming Q from global): fallback for KQV
                     //     where ne00 = n_kv is large (> 256). Adreno L1
                     //     absorbs the 8× Q-read redundancy across the 8
@@ -9288,7 +9288,7 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
                         backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_x8_pair != nullptr) {
                         kernel = backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_x8_pair;
                         nrows = 1;
-                    } else if (can_multi_out && ne00 <= 256 &&
+                    } else if (can_multi_out && ne00 <= nth0*4 &&
                         backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_x8 != nullptr) {
                         kernel = backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_x8;
                         nrows = 1;
