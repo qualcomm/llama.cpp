@@ -1576,6 +1576,16 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         }
     }
 
+    // head size 96 decode with a long KV cache (Phi-3)
+    for (int64_t kv : { 2048, 2049, 3000, 4096, 4608, }) {
+        for (bool mask : { true, false, }) {
+            for (int64_t nh : { 4, 32, }) {
+                test_cases.emplace_back(new test_flash_attn_ext(96, 96, nh, {1, 1}, kv, 1, mask, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+                test_cases.emplace_back(new test_flash_attn_ext(96, 96, nh, {1, 1}, kv, 1, mask, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+            }
+        }
+    }
+
     // A partial prefill batch with long KV fails the scalar attention check on Adreno 830.
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {4, 1}, 9216, 55, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
 
