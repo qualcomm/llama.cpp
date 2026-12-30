@@ -156,8 +156,15 @@ inline float dot_q4_0_int(const global char * k_block_ptr,
 }
 #endif // FA_HAVE_INT_DOT
 
+// A masked KV row can hold a stale inf or nan scale, and 0 * inf is nan: read it as zero.
+// Compare as int, -cl-finite-math-only drops a float test (or fmin).
+inline float fa_q4_scale(const global char * block_ptr) {
+    const float d = vload_half(0, (const global half *)block_ptr);
+    return (as_int(d) & 0x7f800000) == 0x7f800000 ? 0.0f : d;
+}
+
 inline void dequant_q4_0_f32(const global char * block_ptr, ACC_TYPE4 * out) {
-    float d = vload_half(0, (const global half *)block_ptr);
+    float d = fa_q4_scale(block_ptr);
     const global uchar * qs = (const global uchar *)(block_ptr + 2);
 
     #pragma unroll
@@ -394,7 +401,7 @@ __kernel void flash_attn_f32_q4_0_q1(
 // Dequant one float4 lane (0..7) from a q4_0 block.
 // Lanes 0..3 → low nibbles of qs[0..15], lanes 4..7 → high nibbles.
 inline float4 dequant_q4_0_lane(const global char * block_ptr, int lane) {
-    const float d = vload_half(0, (const global half *)block_ptr);
+    const float d = fa_q4_scale(block_ptr);
     const global uchar * qs = (const global uchar *)(block_ptr + 2);
     const int g     = lane & 3;
     const int shift = (lane < 4) ? 0 : 4;
@@ -1787,7 +1794,7 @@ __kernel void flash_attn_f32_q4_0(
                 if (v_row_idx < n_kv) {
                     const ulong v_row_off = batch_idx * v_nb3 + head_kv_idx * v_nb2 + v_row_idx * v_nb1;
                     const global char * blk_ptr = v_base + v_row_off + blk * Q4_0_BLOCK_SIZE;
-                    const float df = (float) vload_half(0, (const global half *) blk_ptr);
+                    const float df = fa_q4_scale(blk_ptr);
                     const global uchar * qs = (const global uchar *)(blk_ptr + 2);
                     #pragma unroll
                     for (int g = 0; g < 4; ++g) {
