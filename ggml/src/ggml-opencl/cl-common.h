@@ -3622,6 +3622,7 @@ int ggml_opencl_gdn_cols_per_lane_group(int tgpp, bool narrow_shard);
 int ggml_opencl_gdn_lanes_per_column(int S_V, int sg_size, int cpl, int tgpp, bool narrow_shard);
 bool ggml_opencl_is_device_supported(ggml_backend_dev_t dev);
 cl_kernel ggml_cl_fa_kq_p8_dk512(ggml_backend_opencl_context * backend_ctx);
+bool ggml_cl_fa_decompose_q4_ok(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * op);
 bool ggml_cl_flash_attn_sparse(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst);
 void ggml_opencl_ensure_fa_pre_kernels(ggml_backend_opencl_context * backend_ctx, int dk, int dv);
 bool ggml_opencl_ensure_fa_q8_vec_512(ggml_backend_opencl_context * backend_ctx);

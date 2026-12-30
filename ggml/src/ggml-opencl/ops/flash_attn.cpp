@@ -7704,26 +7704,29 @@ static bool ggml_cl_flash_attn_sparse_q8(ggml_backend_t backend, const ggml_tens
 
 // A q4_0 cache has no decomposed path of its own and the fused q4_0 tile dequantizes each block again
 // for every group of queries: take the f16 path over a dequantized copy wherever it is decomposed.
-// pp512 at depth 2048: X2-90 Qwen3-4B 155 -> 718, 840 Qwen3-1.7B 102 -> 566, X1-85 Qwen3.5-4B 226 -> 380.
+// pp512 at depth 2048: X2-90 Qwen3-4B 155 -> 718, 840 Qwen3-1.7B 102 -> 566, X1-85 Qwen3.5-4B 226 -> 380,
+// 740 Llama-3.2-3B 50 (CPU) -> 75.
 // GGML_OPENCL_FA_DECOMPOSE_Q4=0 keeps the q4_0 tile, 1 takes this path on the other generations too.
-static bool ggml_cl_flash_attn_decompose_q4(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst) {
+bool ggml_cl_fa_decompose_q4_ok(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * op) {
     static const int env = []{
         const char * e = getenv("GGML_OPENCL_FA_DECOMPOSE_Q4");
         return (e && e[0]) ? (atoi(e) != 0 ? 1 : 0) : -1;
     }();
-    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
     const bool measured_gen = (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ||
                                backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X ||
+                               backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X ||
                                backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E) && !adreno_art_compiler_quirks(backend_ctx);
     if (env == 0 || (env == -1 && !measured_gen)) {
         return false;
     }
+    const ggml_tensor * q = op->src[0];
+    const ggml_tensor * k = op->src[1];
+    const ggml_tensor * v = op->src[2];
     // a small batch over a short cache does not pay for the copy (8 queries, 256 cells: -8%)
     if (q->ne[1] < 64 && k->ne[1] <= 256) {
         return false;
     }
 
-    const ggml_tensor * v = dst->src[2];
     if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_Q4_0 || v->type != GGML_TYPE_Q4_0 || q->ne[1] < 2 ||
         q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 ||
         k->nb[0] != ggml_type_size(k->type) || v->nb[0] != ggml_type_size(v->type)) {
@@ -7733,7 +7736,12 @@ static bool ggml_cl_flash_attn_decompose_q4(ggml_backend_t backend, const ggml_t
     ggml_tensor k16 = ggml_cl_flash_attn_kv_f16_view(k);
     ggml_tensor v16 = ggml_cl_flash_attn_kv_f16_view(v);
     ggml_opencl_ensure_fa_pre_kernels(backend_ctx, q->ne[0], v->ne[0]);
-    if (!ggml_cl_flash_attn_decompose(nullptr, backend_ctx, q, &k16, &v16, dst->src[3], dst->src[4], dst, /*check_only=*/true)) {
+    return ggml_cl_flash_attn_decompose(nullptr, backend_ctx, q, &k16, &v16, op->src[3], op->src[4],
+                                        const_cast<ggml_tensor *>(op), /*check_only=*/true);
+}
+
+static bool ggml_cl_flash_attn_decompose_q4(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst) {
+    if (!ggml_cl_fa_decompose_q4_ok((ggml_backend_opencl_context *) backend->context, dst)) {
         return false;
     }
 
