@@ -163,6 +163,9 @@ inline float get_alibi_slope(
 #ifndef FA_TILE_NAME
 #define FA_TILE_NAME flash_attn_f32_f16
 #endif
+#if N_SPLIT > 1
+REQD_FA_SG // the split lanes of a query reduce within one subgroup
+#endif
 __kernel void FA_TILE_NAME(
     const global void * q_void, ulong q_offset,
 #ifdef FA_K_IMG
@@ -3608,6 +3611,7 @@ __kernel void flash_attn_f32_f16_q1_vec_mq_split_k_img(
 
 #endif  // !FA_DECODE_ONLY (vec / MQ / local-tile decode variants)
 #if !defined(FA_MQ_ONLY) && !defined(FA_VEC_ONLY)  // q1_split + merge excluded from the MQ-only (g8) and vec-only programs
+REQD_FA_SG
 __kernel void flash_attn_f32_f16_q1_split(
     const global void * q_void, ulong q_offset,
     const global void * k_void, ulong k_offset,
