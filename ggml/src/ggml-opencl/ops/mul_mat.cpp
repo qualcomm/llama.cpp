@@ -856,7 +856,8 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
     }
 
     // mul_mm_f16_f32_skinny
-    if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X) {
+    if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X ||
+        backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E) {
 #ifdef GGML_OPENCL_EMBED_KERNELS
         const std::string kernel_src {
             #include "mul_mm_f16_f32_skinny.cl.h"
@@ -2123,7 +2124,7 @@ static bool ggml_cl_mm_f16_f32(ggml_backend_t backend, const ggml_tensor * src0,
         if (src1_sub != nullptr) { CL_CHECK(clReleaseMemObject(src1_sub)); }
     }
 
-    // Verify-batch KQ / KQV (ne11 <= 8 per head; prefill unchanged). Default on for X2E and A8X,
+    // Verify-batch KQ / KQV (ne11 <= 8 per head; prefill unchanged). Default on for X2E, A8X and X1E,
     // GGML_OPENCL_MM_VERIFY=0/1 forces it:
     //  - GQA fold: the r2 query heads sharing a K/V head have adjacent src1 and
     //    dst columns, so dispatch ne02 batches of ne11*r2 columns and read src0 once.
@@ -2135,7 +2136,8 @@ static bool ggml_cl_mm_f16_f32(ggml_backend_t backend, const ggml_tensor * src0,
         return env && *env ? atoi(env) : -1;
     }();
     const bool mm_verify = ne11 <= 8 && (mm_verify_env >= 0 ? mm_verify_env != 0 :
-        (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X));
+        (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X ||
+         backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E));
 
     const bool gqa_fold = mm_verify && r2 > 1 && r3 == 1 && ne11 >= 2 && ggml_is_contiguous(dst);
     const int ne11_mm = gqa_fold ? ne11 * r2 : ne11;
