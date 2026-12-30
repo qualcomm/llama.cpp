@@ -599,13 +599,23 @@ struct test_flash_attn_ext_masked_v : public test_flash_attn_ext {
                         }
                         continue;
                     }
+                    if (big && t->type == GGML_TYPE_Q4_0) {
+                        // block_q4_0: f16 scale + 32 nibbles, -8 and 7 here
+                        const ggml_fp16_t d = ggml_fp32_to_fp16(v_masked / 8.0f);
+                        for (int64_t b = 0; b < t->ne[0]/32; ++b) {
+                            uint8_t * blk = dst + b*(sizeof(ggml_fp16_t) + 16);
+                            memcpy(blk, &d, sizeof(d));
+                            memset(blk + sizeof(ggml_fp16_t), 0xF0, 16);
+                        }
+                        continue;
+                    }
                     for (int64_t i = 0; i < t->ne[0]; ++i) {
                         row[i] = big ? v_masked : dis(gen);
                     }
                     if (t->type == GGML_TYPE_F16) {
                         ggml_fp32_to_fp16_row(row.data(), (ggml_fp16_t *) dst, t->ne[0]);
                     } else {
-                        GGML_ASSERT(t->type == GGML_TYPE_Q8_0);
+                        GGML_ASSERT(t->type == GGML_TYPE_Q8_0 || t->type == GGML_TYPE_Q4_0);
                         std::vector<uint8_t> q(row_size);
                         ggml_quantize_chunk(t->type, row.data(), q.data(), 0, 1, t->ne[0], nullptr);
                         memcpy(dst, q.data(), row_size);
@@ -2278,7 +2288,7 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 4));
 
     // FLASH_ATTN_EXT: large logits
-    for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+    for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
         for (float v_masked : {30000.0f, INFINITY}) {
             for (int nb : {1, 4, 16, 75, 512}) {
                 test_cases.emplace_back(new test_flash_attn_ext_masked_v(128, 128, 4, {4, 1}, 1024, nb, t, v_masked));
