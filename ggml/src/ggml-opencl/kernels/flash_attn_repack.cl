@@ -86,7 +86,9 @@ __kernel void kernel_repack_v_for_wmm(
     int head_kv_idx = slice % n_head_kv;
 
     ulong row_off = batch_idx * v_nb3 + head_kv_idx * v_nb2 + (ulong)row * v_nb1;
-    half4 v = vload4((row_off / 2 + (ulong)hdim4 * 4) / 4, v_buf);
+    // a masked row can hold a stale inf or nan, and 0 * inf is nan: write it as zero
+    ushort4 h = vload4((row_off / 2 + (ulong)hdim4 * 4) / 4, (const global ushort*)v_buf);
+    half4 v = as_half4(select(h, (ushort4)(0), (h & (ushort4)(0x7c00)) == (ushort4)(0x7c00)));
 
     write_imageh(img_v_wmm, (int4)(row, hdim4, slice, 0), v);
 }

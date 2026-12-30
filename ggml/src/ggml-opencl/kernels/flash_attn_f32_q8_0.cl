@@ -112,8 +112,15 @@ inline float dot_q8_0_int(const global char * k_block_ptr,
 }
 #endif // FA_HAVE_INT_DOT
 
+// A masked KV row can hold a stale inf or nan scale, and 0 * inf is nan: read it as zero.
+// Compare as int, -cl-finite-math-only drops a float test (or fmin). The scale is never negative.
+inline float fa_q8_scale(const global char * block_ptr) {
+    const float d = vload_half(0, (const global half *)block_ptr);
+    return as_int(d) < 0x7f800000 ? d : 0.0f;
+}
+
 inline void dequant_q8_0_f32(const global char * block_ptr, ACC_TYPE4 * out) {
-    float d = vload_half(0, (const global half *)block_ptr);
+    float d = fa_q8_scale(block_ptr);
     const global char * qs = block_ptr + 2;
 
     #pragma unroll
@@ -339,7 +346,7 @@ __kernel void flash_attn_f32_q8_0_q1(
 #define Q1V_DV_PER_THREAD ((DV_VEC + Q1_WG_SIZE - 1) / Q1_WG_SIZE)
 
 inline float4 dequant_q8_0_lane(const global char * block_ptr, int lane) {
-    const float d = vload_half(0, (const global half *)block_ptr);
+    const float d = fa_q8_scale(block_ptr);
     const global char * qs = block_ptr + 2 + lane * 4;
     // Keep the scalar char loads: a vload4/convert_float4 form measured
     // -1.6..-2.8% tg on the X2-90 (DX.50.39) - the compiler does better here
@@ -1435,7 +1442,7 @@ __kernel void flash_attn_f32_q8_0_q1_vec_mq_split_c8(
             const int dv = lic + FA_CL_C * i;
             const global char * vb = v_row + (dv / 8) * Q8_0_BLOCK_SIZE;
             const global char * qs = vb + 2 + (dv % 8) * 4;
-            vpre_d[i] = vload_half(0, (const global half *) vb);
+            vpre_d[i] = fa_q8_scale(vb);
             vpre_q[i] = (char4)(qs[0], qs[1], qs[2], qs[3]);
         }
 #define FA_Q8_VPRE_ON 1
@@ -2000,7 +2007,7 @@ __kernel void flash_attn_f32_q8_0(
                 if (v_row_idx < n_kv) {
                     const ulong v_row_off = batch_idx * v_nb3 + head_kv_idx * v_nb2 + v_row_idx * v_nb1;
                     const global char * blk_ptr = v_base + v_row_off + blk * Q8_0_BLOCK_SIZE;
-                    const float df = (float) vload_half(0, (const global half *) blk_ptr);
+                    const float df = fa_q8_scale(blk_ptr);
                     const global uchar * qs = (const global uchar *)(blk_ptr + 2);
                     l_v_scale[row][blk] = df;
                     #pragma unroll
@@ -2031,7 +2038,7 @@ __kernel void flash_attn_f32_q8_0(
                 if (v_row_idx < n_kv) {
                     const ulong v_row_off = batch_idx * v_nb3 + head_kv_idx * v_nb2 + v_row_idx * v_nb1;
                     const global char * blk_ptr = v_base + v_row_off + blk * Q8_0_BLOCK_SIZE;
-                    const float df = (float) vload_half(0, (const global half *) blk_ptr);
+                    const float df = fa_q8_scale(blk_ptr);
                     const global char * qs = blk_ptr + 2;
                     #pragma unroll
                     for (int j = 0; j < 8; ++j) {
