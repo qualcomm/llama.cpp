@@ -2280,18 +2280,13 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     // FLASH_ATTN_EXT: large logits
     for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
         for (float v_masked : {30000.0f, INFINITY}) {
-            // a non-finite masked V still reaches the fused kernels as 0*inf: q8_0 in this layout
-            // and head size 64 can take them
-            if (t == GGML_TYPE_F16 || std::isfinite(v_masked)) {
-                for (int nb : {4, 16, 75, 512}) {
-                    test_cases.emplace_back(new test_flash_attn_ext_masked_v(128, 128, 4, {4, 1}, 1024, nb, t, v_masked));
-                    test_cases.emplace_back(new test_flash_attn_ext_masked_v(256, 256, 2, {4, 1}, 1024, nb, t, v_masked));
-                }
-                test_cases.emplace_back(new test_flash_attn_ext_masked_v(512, 512, 2, {4, 1}, 1024, 75, t, v_masked));
+            for (int nb : {1, 4, 16, 75, 512}) {
+                test_cases.emplace_back(new test_flash_attn_ext_masked_v(128, 128, 4, {4, 1}, 1024, nb, t, v_masked));
+                test_cases.emplace_back(new test_flash_attn_ext_masked_v(256, 256, 2, {4, 1}, 1024, nb, t, v_masked));
             }
-            if (std::isfinite(v_masked)) {
-                test_cases.emplace_back(new test_flash_attn_ext_masked_v( 64,  64, 8, {4, 1}, 2048, 512, t, v_masked));
-            }
+            test_cases.emplace_back(new test_flash_attn_ext_masked_v(512, 512, 2, {4, 1}, 1024, 75, t, v_masked));
+            test_cases.emplace_back(new test_flash_attn_ext_masked_v( 64,  64, 8, {4, 1}, 2048,   1, t, v_masked));
+            test_cases.emplace_back(new test_flash_attn_ext_masked_v( 64,  64, 8, {4, 1}, 2048, 512, t, v_masked));
             // the KV cache layout, which the fused KQ + softmax kernels need
             for (int64_t kv : {1024, 2048}) {
                 for (int nb : {75, 512}) {
