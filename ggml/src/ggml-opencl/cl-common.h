@@ -1261,6 +1261,10 @@ struct ggml_backend_opencl_context {
     ggml_cl_buffer prealloc_cumsum;
     ggml_cl_buffer prealloc_transpose;
 
+    // K and V of a quantized cache dequantized to f16, one layer
+    ggml_cl_buffer prealloc_fa_k16;
+    ggml_cl_buffer prealloc_fa_v16;
+
     // Scratch for the decomposed prefill flash-attention path: transposed V, the
     // KQ scores (softmaxed in place) and the KQV result before it is permuted into
     // dst. Sized per query chunk, so they do not scale with the ubatch.

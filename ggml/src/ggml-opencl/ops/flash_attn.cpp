@@ -2545,9 +2545,12 @@ static bool ggml_cl_flash_attn_dequant_kv_gpu(
     const cl_int ne2_arg   = (cl_int) tensor->ne[2];
     const cl_int ne3_arg   = (cl_int) tensor->ne[3];
 
-    cl_int err;
-    temp.data = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, out_bytes, NULL, &err);
-    CL_CHECK(err);
+    // the caller may pass a buffer to fill
+    if (temp.data == nullptr) {
+        cl_int err;
+        temp.data = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, out_bytes, NULL, &err);
+        CL_CHECK(err);
+    }
 
     cl_kernel kernel;
     if (target_type == GGML_TYPE_F16) {
@@ -3767,6 +3770,7 @@ static void ggml_cl_flash_attn_prefill_bin(ggml_backend_t backend, const ggml_te
 
 bool ggml_cl_flash_attn_sparse(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst);
 static bool ggml_cl_flash_attn_sparse_q8(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst);
+static bool ggml_cl_flash_attn_decompose_q4(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst);
 
 // coopmat FA kernel set for K / V head sizes dk / dv, -1 if there is none; the order matches the builder in
 // mul_mat_adreno.cpp
@@ -5600,6 +5604,9 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
 
     if (ggml_cl_fa_coopmat_can_use(backend_ctx, dst)) {
         ggml_cl_fa_coopmat_run(backend, dst);
+        return;
+    }
+    if (ggml_cl_flash_attn_decompose_q4(backend, q, k, dst)) {
         return;
     }
 
@@ -7609,6 +7616,61 @@ static void load_cl_kernels_fa_sparse(ggml_backend_opencl_context * backend_ctx)
     backend_ctx->argsort.kernel_fa_sparse_gather  = gather;
 }
 
+// The f16 stand-in of a quantized K or V, rows and heads swapped so that it has the packed
+// [dk, n_head_kv, n_kv] order of the KV cache: the f16 KQ GEMM needs it. No data yet.
+static ggml_tensor ggml_cl_flash_attn_kv_f16_view(const ggml_tensor * t) {
+    ggml_tensor res = *t;
+    res.type      = GGML_TYPE_F16;
+    res.nb[0]     = sizeof(ggml_fp16_t);
+    res.nb[2]     = res.nb[0]*t->ne[0];
+    res.nb[1]     = res.nb[2]*t->ne[2];
+    res.nb[3]     = res.nb[1]*t->ne[1];
+    res.view_src  = nullptr;
+    res.view_offs = 0;
+    res.extra     = nullptr;
+    return res;
+}
+
+// Dequantize a q8_0 / q4_0 K and V to f16 once and run the op over the copies. The scratch holds one
+// layer's K and V and is reused: the queue is in order.
+static void ggml_cl_flash_attn_run_kv_f16(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst) {
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+
+    ggml_cl_flash_attn_temp_buffer aos[2], f16[2];
+    ggml_tensor_extra_cl extra[2] = {};
+    ggml_tensor kv[2];
+    for (int i = 0; i < 2; ++i) {
+        const ggml_tensor * t = i == 0 ? k : dst->src[2];
+        ggml_tensor_extra_cl * extra_t = (ggml_tensor_extra_cl *) t->extra;
+
+        cl_mem   buf = extra_t->data_device;
+        cl_ulong off = extra_t->offset + t->view_offs;
+        cl_ulong nb1 = t->nb[1], nb2 = t->nb[2], nb3 = t->nb[3];
+        ggml_cl_flash_attn_reconstruct_aos(backend_ctx, t, aos[i], buf, off, nb1, nb2, nb3);
+
+        ggml_cl_buffer & scratch = i == 0 ? backend_ctx->prealloc_fa_k16 : backend_ctx->prealloc_fa_v16;
+        scratch.allocate(backend_ctx->context, ggml_nelements(t)*sizeof(ggml_fp16_t));
+        CL_CHECK(clRetainMemObject(scratch.buffer));
+        f16[i].data = scratch.buffer;
+
+        ggml_tensor ts = *t;
+        std::swap(ts.ne[1], ts.ne[2]);
+        const bool done = ggml_cl_flash_attn_dequant_kv_gpu(backend_ctx, &ts, GGML_TYPE_F16, buf, off, nb2, nb1, nb3,
+                                                            f16[i], buf, off, nb2, nb1, nb3);
+        GGML_ASSERT(done);
+
+        extra[i].data_device = buf;
+        extra[i].offset      = off;
+        kv[i]       = ggml_cl_flash_attn_kv_f16_view(t);
+        kv[i].extra = &extra[i];
+    }
+
+    ggml_tensor dst_f16 = *dst;
+    dst_f16.src[1] = &kv[0];
+    dst_f16.src[2] = &kv[1];
+    ggml_cl_flash_attn(backend, q, &kv[0], &dst_f16);
+}
+
 // A prefill batch with a sparse mask over a q8_0 cache: dequantize K and V to f16 once and run the f16
 // path, for the same reason as sparse_f16 in ggml_cl_flash_attn_decompose. Costs one layer's K and V in
 // f16. Head size 256 only: at 128 the int8 path is faster (512 tokens, n_kv 4096: 29.3 vs 39.7 ms).
@@ -7635,42 +7697,46 @@ static bool ggml_cl_flash_attn_sparse_q8(ggml_backend_t backend, const ggml_tens
         return false;
     }
 
-    ggml_cl_flash_attn_temp_buffer aos[2], f16[2];
-    ggml_tensor_extra_cl extra[2] = {};
-    ggml_tensor kv[2] = { *k, *v };
-    for (int i = 0; i < 2; ++i) {
-        const ggml_tensor * t = i == 0 ? k : v;
-        ggml_tensor_extra_cl * extra_t = (ggml_tensor_extra_cl *) t->extra;
+    ggml_cl_flash_attn_run_kv_f16(backend, q, k, dst);
+    return true;
+}
 
-        cl_mem   buf = extra_t->data_device;
-        cl_ulong off = extra_t->offset + t->view_offs;
-        cl_ulong nb1 = t->nb[1], nb2 = t->nb[2], nb3 = t->nb[3];
-        ggml_cl_flash_attn_reconstruct_aos(backend_ctx, t, aos[i], buf, off, nb1, nb2, nb3);
-        // rows and heads swapped, so that the f16 copy has the packed [dk, n_head_kv, n_kv] order of the
-        // KV cache: the f16 KQ GEMM needs it
-        ggml_tensor ts = *t;
-        std::swap(ts.ne[1], ts.ne[2]);
-        const bool done = ggml_cl_flash_attn_dequant_kv_gpu(backend_ctx, &ts, GGML_TYPE_F16, buf, off, nb2, nb1, nb3,
-                                                            f16[i], buf, off, nb2, nb1, nb3);
-        GGML_ASSERT(done);
-
-        extra[i].data_device = buf;
-        extra[i].offset      = off;
-        kv[i].type      = GGML_TYPE_F16;
-        kv[i].nb[0]     = sizeof(ggml_fp16_t);
-        kv[i].nb[1]     = nb1;
-        kv[i].nb[2]     = nb2;
-        kv[i].nb[3]     = nb3;
-        kv[i].view_src  = nullptr;
-        kv[i].view_offs = 0;
-        kv[i].extra     = &extra[i];
+// A q4_0 cache has no decomposed path of its own and the fused q4_0 tile dequantizes each block again
+// for every group of queries: take the f16 path over a dequantized copy wherever it is decomposed.
+// pp512 at depth 2048: X2-90 Qwen3-4B 155 -> 718, 840 Qwen3-1.7B 102 -> 566, X1-85 Qwen3.5-4B 226 -> 380.
+// GGML_OPENCL_FA_DECOMPOSE_Q4=0 keeps the q4_0 tile, 1 takes this path on the other generations too.
+static bool ggml_cl_flash_attn_decompose_q4(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst) {
+    static const int env = []{
+        const char * e = getenv("GGML_OPENCL_FA_DECOMPOSE_Q4");
+        return (e && e[0]) ? (atoi(e) != 0 ? 1 : 0) : -1;
+    }();
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+    const bool measured_gen = (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ||
+                               backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X ||
+                               backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E) && !adreno_art_compiler_quirks(backend_ctx);
+    if (env == 0 || (env == -1 && !measured_gen)) {
+        return false;
+    }
+    // a small batch over a short cache does not pay for the copy (8 queries, 256 cells: -8%)
+    if (q->ne[1] < 64 && k->ne[1] <= 256) {
+        return false;
     }
 
-    ggml_tensor dst_f16 = *dst;
-    dst_f16.src[1] = &kv[0];
-    dst_f16.src[2] = &kv[1];
-    ggml_cl_flash_attn(backend, q, &kv[0], &dst_f16);
-    // the queue keeps the temp buffers alive until the kernels that use them have run
+    const ggml_tensor * v = dst->src[2];
+    if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_Q4_0 || v->type != GGML_TYPE_Q4_0 || q->ne[1] < 2 ||
+        q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 ||
+        k->nb[0] != ggml_type_size(k->type) || v->nb[0] != ggml_type_size(v->type)) {
+        return false;
+    }
+
+    ggml_tensor k16 = ggml_cl_flash_attn_kv_f16_view(k);
+    ggml_tensor v16 = ggml_cl_flash_attn_kv_f16_view(v);
+    ggml_opencl_ensure_fa_pre_kernels(backend_ctx, q->ne[0], v->ne[0]);
+    if (!ggml_cl_flash_attn_decompose(nullptr, backend_ctx, q, &k16, &v16, dst->src[3], dst->src[4], dst, /*check_only=*/true)) {
+        return false;
+    }
+
+    ggml_cl_flash_attn_run_kv_f16(backend, q, k, dst);
     return true;
 }
 
