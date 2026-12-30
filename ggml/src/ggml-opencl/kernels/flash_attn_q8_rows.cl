@@ -75,3 +75,26 @@ kernel void kernel_fa_q8_rows_f32(
         q[i] = (char)clamp((int)rint(v[i]*id), -127, 127);
     }
 }
+
+// q8_0 blocks already hold int8 values and a half scale.
+kernel void kernel_fa_q8_rows_q8_0(
+        global const char * src, ulong off_src, ulong nb1, ulong nb2,
+        global char * dq, global half * dd,
+        int ne0, int nrow, int nhead
+) {
+    const int nblk = ne0 / 32;
+    const int gid  = get_global_id(0);
+    if (gid >= nblk*nrow*nhead) {
+        return;
+    }
+    const int b = gid % nblk;
+    const int r = (gid / nblk) % nrow;
+    const int h = gid / (nblk*nrow);
+
+    global const char * p = src + off_src + (ulong)h*nb2 + (ulong)r*nb1 + (ulong)b*34;
+    const size_t row = (size_t)h*nrow + r;
+    dd[row*nblk + b] = *(global const half *)p;
+    global char * q = dq + row*ne0 + b*32;
+    vstore16(vload16(0, p + 2), 0, q);
+    vstore16(vload16(1, p + 2), 1, q);
+}

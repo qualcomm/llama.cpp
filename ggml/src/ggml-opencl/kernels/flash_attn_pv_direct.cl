@@ -6,6 +6,7 @@
 
 // Read F16 V in its cache layout. Share each V row across the queries and heads of one KV group.
 // P8 and its block scales are expanded in local memory; KV splits write separate partial sums.
+// -DV_Q8_0 reads a q8_0 V.
 __attribute__((qcom_reqd_sub_group_size("half")))
 kernel void kernel_fa_kqv_direct_f16(
         global const char  * v,
@@ -40,7 +41,11 @@ kernel void kernel_fa_kqv_direct_f16(
         acc[c] = (float2)(0.0f);
     }
 
+#ifdef V_Q8_0
+    global const char * vbase = v + off_v + (size_t)head_kv*v_nb2 + (size_t)(d / 32)*34;
+#else
     global const char * vbase = v + off_v + (size_t)head_kv*v_nb2 + (size_t)d*sizeof(half);
+#endif
 
     for (int b = b0; b < b1; ++b) {
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -64,7 +69,12 @@ kernel void kernel_fa_kqv_direct_f16(
 
         global const char * vr = vbase + (size_t)b*32*v_nb1;
         for (int r = 0; r < 32; ++r) {
+#ifdef V_Q8_0
+            global const char * vb = vr + (size_t)r*v_nb1;
+            const float2 x = convert_float2(vload2(0, vb + 2 + d % 32))*vload_half(0, (global const half *)vb);
+#else
             const float2 x = vload_half2(0, (global const half *)(vr + (size_t)r*v_nb1));
+#endif
             #pragma unroll
             for (int c = 0; c < FA_KQVD_MAXC; c += 4) {
                 if (c < ncol) {

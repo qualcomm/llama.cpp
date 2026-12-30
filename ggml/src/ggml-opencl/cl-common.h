@@ -386,10 +386,12 @@ struct ggml_opencl_fa_kernels {
     cl_kernel kernel_mul_mm_q8_f32_kqv = nullptr;
     cl_kernel kernel_fa_p8_fixup = nullptr;
     cl_kernel kernel_fa_kqv_direct_f16 = nullptr;
+    cl_kernel kernel_fa_kqv_direct_q8_0 = nullptr;
     cl_kernel kernel_fa_kqv_direct_reduce = nullptr;
     cl_kernel kernel_fa_v_transpose_q8 = nullptr;
     cl_kernel kernel_fa_q8_rows_f16 = nullptr;
     cl_kernel kernel_fa_q8_rows_f32 = nullptr;
+    cl_kernel kernel_fa_q8_rows_q8_0 = nullptr;
     cl_kernel kernel_mul_mm_q8_kq_p8 = nullptr;
     cl_kernel kernel_mul_mm_q8_kq_p8_dk512 = nullptr;
     // sparse FA (n_kv_max): compact the visible cells, gather them into dense K/V/mask
@@ -635,6 +637,9 @@ struct ggml_backend_opencl_context {
     ggml_cl_buffer prealloc_fa_pq;
     ggml_cl_buffer prealloc_fa_pd;
     ggml_cl_buffer prealloc_fa_bmax;
+    // K and V of a quantized cache as f16, one layer
+    ggml_cl_buffer prealloc_fa_k16;
+    ggml_cl_buffer prealloc_fa_v16;
     ggml_cl_buffer prealloc_fa_bsum;
     ggml_cl_buffer prealloc_fa_k8;
     ggml_cl_buffer prealloc_fa_k8_scale;
@@ -839,9 +844,11 @@ struct ggml_backend_opencl_context {
                 fa.kernel_fa_p8_fixup,
                 fa.kernel_fa_v_transpose_q8,
                 fa.kernel_fa_kqv_direct_f16,
+                fa.kernel_fa_kqv_direct_q8_0,
                 fa.kernel_fa_kqv_direct_reduce,
                 fa.kernel_fa_q8_rows_f16,
                 fa.kernel_fa_q8_rows_f32,
+                fa.kernel_fa_q8_rows_q8_0,
                 fa.kernel_mul_mm_q8_kq_p8,
                 fa.kernel_mul_mm_q8_kq_p8_dk512
         }) {

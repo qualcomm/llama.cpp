@@ -58,6 +58,11 @@ static void ggml_opencl_ensure_fa_p8_kernels(ggml_backend_opencl_context * backe
             CL_CHECK((backend_ctx->fa.kernel_fa_kqv_direct_reduce = clCreateKernel(prog, "kernel_fa_kqv_direct_reduce", &err), err));
             CL_CHECK(clReleaseProgram(prog));
         }
+        prog = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts + " -DV_Q8_0", /*fatal=*/false);
+        if (prog != nullptr) {
+            CL_CHECK((backend_ctx->fa.kernel_fa_kqv_direct_q8_0 = clCreateKernel(prog, "kernel_fa_kqv_direct_f16", &err), err));
+            CL_CHECK(clReleaseProgram(prog));
+        }
         GGML_LOG_CONT(".");
     }
 
@@ -186,6 +191,7 @@ void ggml_cl_load_kernels_flash_attn(ggml_backend_opencl_context * backend_ctx) 
         if (prog != nullptr) {
             CL_CHECK((backend_ctx->fa.kernel_fa_q8_rows_f16 = clCreateKernel(prog, "kernel_fa_q8_rows_f16", &err), err));
             CL_CHECK((backend_ctx->fa.kernel_fa_q8_rows_f32 = clCreateKernel(prog, "kernel_fa_q8_rows_f32", &err), err));
+            CL_CHECK((backend_ctx->fa.kernel_fa_q8_rows_q8_0 = clCreateKernel(prog, "kernel_fa_q8_rows_q8_0", &err), err));
             CL_CHECK(clReleaseProgram(prog));
         }
         prog = build_program_from_source(backend_ctx, kq_src.c_str(), compile_opts, /*fatal=*/false);
@@ -1737,9 +1743,12 @@ static bool ggml_cl_flash_attn_dequant_kv_gpu(
     const cl_int ne2_arg   = (cl_int) tensor->ne[2];
     const cl_int ne3_arg   = (cl_int) tensor->ne[3];
 
-    cl_int err;
-    temp.data = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, out_bytes, NULL, &err);
-    CL_CHECK(err);
+    // the caller may pass a buffer to fill
+    if (temp.data == nullptr) {
+        cl_int err;
+        temp.data = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, out_bytes, NULL, &err);
+        CL_CHECK(err);
+    }
 
     cl_kernel kernel;
     if (target_type == GGML_TYPE_F16) {
@@ -3022,6 +3031,7 @@ static void ggml_cl_fa_q8_rows(
     switch (src->type) {
         case GGML_TYPE_F16:  kernel = backend_ctx->fa.kernel_fa_q8_rows_f16;  break;
         case GGML_TYPE_F32:  kernel = backend_ctx->fa.kernel_fa_q8_rows_f32;  break;
+        case GGML_TYPE_Q8_0: kernel = backend_ctx->fa.kernel_fa_q8_rows_q8_0; break;
         default: GGML_ABORT("unsupported int8 KQ input type");
     }
     cl_uint a = 0;
@@ -3397,7 +3407,7 @@ static void ggml_cl_fa_pv_direct(ggml_backend_t backend, ggml_tensor * dst, int 
     const cl_ulong v_nb1 = v->nb[1];
     const cl_ulong v_nb2 = v->nb[2];
     {
-        cl_kernel kernel = backend_ctx->fa.kernel_fa_kqv_direct_f16;
+        cl_kernel kernel = v->type == GGML_TYPE_Q8_0 ? backend_ctx->fa.kernel_fa_kqv_direct_q8_0 : backend_ctx->fa.kernel_fa_kqv_direct_f16;
         cl_uint a = 0;
         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &extra_v->data_device));
         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &off_v));
@@ -3746,26 +3756,17 @@ bool ggml_opencl_supports_fa_prefill_512(ggml_backend_opencl_context * backend_c
            ggml_opencl_ensure_fa_f32_f16_prefill_512(backend_ctx, /*split=*/false);
 }
 
-static bool ggml_cl_flash_attn_decompose_dispatch(
-    ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst
+// k_q8_0: K comes as q8_0 blocks, so the int8 KQ has nothing to quantize for it.
+static bool ggml_cl_fa_use_kq_int8(
+    ggml_backend_opencl_context * backend_ctx, const ggml_tensor * dst, const ggml_cl_fa_decompose_config & config, bool k_q8_0
 ) {
-    auto * backend_ctx = (ggml_backend_opencl_context *) backend->context;
-    ggml_cl_fa_decompose_config config;
-    if (!ggml_cl_flash_attn_can_decompose(backend_ctx, dst, config)) {
-        return false;
-    }
-    const bool kq_p8 = config.kq_p8;
-    const bool kqv_direct = config.kqv_direct;
-    int64_t n_q_chunk = config.n_q_chunk;
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
     const int64_t dk = q->ne[0];
     const int64_t n_q = q->ne[1];
     const int64_t n_head = q->ne[2];
     const int64_t n_kv = k->ne[1];
     const int64_t n_head_kv = k->ne[2];
-    float scale;
-    float max_bias;
-    memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
-    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
 
     static const int kq_int8_env = [] {
         const char * e = getenv("GGML_OPENCL_FA_KQ_INT8");
@@ -3777,19 +3778,32 @@ static bool ggml_cl_flash_attn_decompose_dispatch(
     }();
     const bool dk512 = dk > 256 && dk <= 512 && n_q >= 32 &&
         (dk512_env == 1 || (dk512_env < 0 && backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E));
-    const bool kq_int8_possible = kq_p8 && (dk <= 256 || dk512) && dk % 32 == 0 &&
-        backend_ctx->fa.kernel_fa_q8_rows_f16 != nullptr && backend_ctx->fa.kernel_fa_q8_rows_f32 != nullptr &&
+    cl_kernel k_rows = k_q8_0 ? backend_ctx->fa.kernel_fa_q8_rows_q8_0 : backend_ctx->fa.kernel_fa_q8_rows_f16;
+    const bool kq_int8_possible = config.kq_p8 && (dk <= 256 || dk512) && dk % 32 == 0 &&
+        k_rows != nullptr && backend_ctx->fa.kernel_fa_q8_rows_f32 != nullptr &&
         n_head <= INT_MAX && n_head_kv <= INT_MAX &&
         n_q <= INT_MAX / n_head / (dk / 32) && n_kv <= INT_MAX / n_head_kv / (dk / 32) &&
         (dst->src[4] == nullptr || dk > 64) &&
-        (kq_int8_env == 1 || (kq_int8_env < 0 && backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E && n_kv >= 2048)) &&
-        backend_ctx->get_kernel_workgroup_size(backend_ctx->fa.kernel_fa_q8_rows_f16) >= 64 &&
+        (kq_int8_env == 1 || (kq_int8_env < 0 && (k_q8_0 || (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E && n_kv >= 2048)))) &&
+        backend_ctx->get_kernel_workgroup_size(k_rows) >= 64 &&
         backend_ctx->get_kernel_workgroup_size(backend_ctx->fa.kernel_fa_q8_rows_f32) >= 64;
     cl_kernel kq_int8_kernel = nullptr;
     if (kq_int8_possible) {
         kq_int8_kernel = dk <= 256 ? backend_ctx->fa.kernel_mul_mm_q8_kq_p8 : backend_ctx->fa.kernel_mul_mm_q8_kq_p8_dk512;
     }
-    const bool kq_int8 = kq_int8_kernel != nullptr && backend_ctx->get_kernel_workgroup_size(kq_int8_kernel) >= 64;
+    return kq_int8_kernel != nullptr && backend_ctx->get_kernel_workgroup_size(kq_int8_kernel) >= 64;
+}
+
+static void ggml_cl_flash_attn_decompose_run(
+    ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst,
+    const ggml_cl_fa_decompose_config & config, bool kq_int8
+) {
+    const int64_t n_q = q->ne[1];
+    int64_t n_q_chunk = config.n_q_chunk;
+    float scale;
+    float max_bias;
+    memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
+    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
 
     // Fewer query tiles per KV block reduce cache pressure in the int8 KQ kernel.
     static const int64_t kq_int8_max_chunk = [] {
@@ -3805,11 +3819,114 @@ static bool ggml_cl_flash_attn_decompose_dispatch(
     const int64_t n_chunks = CEIL_DIV(n_q, n_q_chunk);
     n_q_chunk = MIN(n_q_chunk, ROUND_UP(CEIL_DIV(n_q, n_chunks), 32));
 
-    if (kq_p8) {
-        ggml_cl_flash_attn_decompose_kq_p8(backend, q, k, dst, n_q_chunk, scale, max_bias, kqv_direct, kq_int8);
+    if (config.kq_p8) {
+        ggml_cl_flash_attn_decompose_kq_p8(backend, q, k, dst, n_q_chunk, scale, max_bias, config.kqv_direct, kq_int8);
     } else {
         ggml_cl_flash_attn_decompose(backend, q, k, dst, n_q_chunk, scale, max_bias);
     }
+}
+
+static bool ggml_cl_flash_attn_decompose_dispatch(
+    ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst
+) {
+    auto * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+    ggml_cl_fa_decompose_config config;
+    if (!ggml_cl_flash_attn_can_decompose(backend_ctx, dst, config)) {
+        return false;
+    }
+    ggml_cl_flash_attn_decompose_run(backend, q, k, dst, config, ggml_cl_fa_use_kq_int8(backend_ctx, dst, config, /*k_q8_0=*/false));
+    return true;
+}
+
+// The fused q8_0 / q4_0 tiles dequantize the cache again for every group of queries. Where the f16
+// path is decomposed, dequantize K and V once per op and take that path instead. The int8 KQ takes
+// the blocks of a q8_0 K as they are, and so does the direct KQV of a small batch with a q8_0 V.
+static bool ggml_cl_flash_attn_decompose_quant_kv(
+    ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst
+) {
+    auto * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+    const ggml_tensor * v = dst->src[2];
+
+    if ((k->type != GGML_TYPE_Q8_0 && k->type != GGML_TYPE_Q4_0) || v->type != k->type ||
+        k->nb[0] != ggml_type_size(k->type) || v->nb[0] != ggml_type_size(v->type)) {
+        return false;
+    }
+    // a small batch over a short cache does not pay for the copies
+    if (q->ne[1] < 64 && k->ne[1] <= 256) {
+        return false;
+    }
+
+    // f16 stand-ins, packed [dk, head, row] like the KV cache
+    ggml_tensor kv[2] = { *k, *v };
+    for (ggml_tensor & t : kv) {
+        t.type      = GGML_TYPE_F16;
+        t.nb[0]     = sizeof(ggml_fp16_t);
+        t.nb[2]     = t.nb[0]*t.ne[0];
+        t.nb[1]     = t.nb[2]*t.ne[2];
+        t.nb[3]     = t.nb[1]*t.ne[1];
+        t.view_src  = nullptr;
+        t.view_offs = 0;
+        t.extra     = nullptr;
+    }
+    ggml_tensor dst_f16 = *dst;
+    dst_f16.src[1] = &kv[0];
+    dst_f16.src[2] = &kv[1];
+
+    ggml_cl_fa_decompose_config config;
+    if (!ggml_cl_flash_attn_can_decompose(backend_ctx, &dst_f16, config)) {
+        return false;
+    }
+    const bool k_q8_0  = k->type == GGML_TYPE_Q8_0 && ggml_cl_fa_use_kq_int8(backend_ctx, &dst_f16, config, /*k_q8_0=*/true);
+    const bool v_q8_0  = k_q8_0 && config.kqv_direct && backend_ctx->fa.kernel_fa_kqv_direct_q8_0 != nullptr;
+    // the q8_0 tile is 2% faster on A8X (Adreno 840, gemma-4-E4B)
+    if (k->type == GGML_TYPE_Q8_0 && backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X && !v_q8_0) {
+        return false;
+    }
+    const bool kq_int8 = k_q8_0 || ggml_cl_fa_use_kq_int8(backend_ctx, &dst_f16, config, /*k_q8_0=*/false);
+
+    ggml_cl_flash_attn_temp_buffer aos[2];
+    ggml_cl_flash_attn_temp_buffer f16[2];
+    ggml_tensor_extra_cl extra[2] = {};
+    for (int i = 0; i < 2; ++i) {
+        const ggml_tensor * t = i == 0 ? k : v;
+        ggml_tensor_extra_cl * extra_t = (ggml_tensor_extra_cl *) t->extra;
+
+        cl_mem   buf = extra_t->data_device;
+        cl_ulong off = extra_t->offset + t->view_offs;
+        cl_ulong nb1 = t->nb[1];
+        cl_ulong nb2 = t->nb[2];
+        cl_ulong nb3 = t->nb[3];
+        ggml_cl_flash_attn_reconstruct_aos(backend_ctx, t, aos[i], buf, off, nb1, nb2, nb3);
+
+        if (i == 0 ? k_q8_0 : v_q8_0) {
+            kv[i].type  = t->type;
+            kv[i].nb[0] = t->nb[0];
+            kv[i].nb[1] = nb1;
+            kv[i].nb[2] = nb2;
+            kv[i].nb[3] = nb3;
+            extra[i].data_device = buf;
+            extra[i].offset      = off;
+            kv[i].extra          = &extra[i];
+            continue;
+        }
+
+        ggml_cl_buffer & scratch = i == 0 ? backend_ctx->prealloc_fa_k16 : backend_ctx->prealloc_fa_v16;
+        scratch.allocate(backend_ctx->context, ggml_nelements(t)*sizeof(ggml_fp16_t));
+        CL_CHECK(clRetainMemObject(scratch.buffer));
+        f16[i].data = scratch.buffer;
+
+        ggml_tensor ts = *t;
+        std::swap(ts.ne[1], ts.ne[2]);
+        const bool done = ggml_cl_flash_attn_dequant_kv_gpu(
+            backend_ctx, &ts, GGML_TYPE_F16, buf, off, nb2, nb1, nb3, f16[i], buf, off, nb2, nb1, nb3);
+        GGML_ASSERT(done);
+
+        extra[i].data_device = buf;
+        extra[i].offset      = off;
+        kv[i].extra          = &extra[i];
+    }
+
+    ggml_cl_flash_attn_decompose_run(backend, q, &kv[0], &dst_f16, config, kq_int8);
     return true;
 }
 
@@ -4495,6 +4612,10 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
 
     // per-variant compile for this (dk, dv); the first call is usually the warmup
     ggml_opencl_ensure_fa_pre_kernels(backend_ctx, d_head_q, d_head_v);
+
+    if (n_q > 1 && ggml_cl_flash_attn_decompose_quant_kv(backend, q, k, dst)) {
+        return;
+    }
 
     cl_kernel kernel = NULL;
     bool use_prefill_k_img = false;  //  K is image1d_buffer_t for DK=512 prefill
