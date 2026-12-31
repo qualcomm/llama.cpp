@@ -5097,6 +5097,16 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             false, 16, 8, false, false, true, false, { 1, 1 }));
     }
 
+    // q8_0 gate/up/GLU of one token, the shared expert of a MoE
+    for (ggml_glu_op glu_op : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU, GGML_GLU_OP_REGLU, GGML_GLU_OP_GEGLU_ERF, GGML_GLU_OP_GEGLU_QUICK}) {
+        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q8_0, glu_op, 1, 512, 2048, {0, 1}));
+    }
+    for (int64_t rows : {512, 520, 576, 1024, 1000}) {
+        for (int64_t k : {512, 1056, 2560}) {
+            test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q8_0, GGML_GLU_OP_SWIGLU, 1, rows, k, {0, 1}));
+        }
+    }
+
     // Single-token q4_K gate/up + GLU on weights the OpenCL backend keeps in the bin layout
     // (rows % 64 == 0, k % 256 == 0): a padded grid (2112 % 128 == 64), an E4B-sized FFN, and k >= 4096.
     {
