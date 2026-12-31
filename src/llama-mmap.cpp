@@ -1128,9 +1128,13 @@ void llama_prefetch(llama_memory_ranges mr) {
 #else
     for (const auto & range : mr) {
         // TODO: in a follow-up, use posix_madvise(.., POSIX_MADV_WILLNEED) to match the rest of this file
-        if (madvise(const_cast<void *>(range.addr), range.size, MADV_WILLNEED) != 0) {
-            LLAMA_LOG_WARN("llama_prefetch: madvise(MADV_WILLNEED) failed: %s\n", strerror(errno));
-            return;
+        // in small steps: Linux reads at most the read-ahead limit of the disk per call and ignores the rest
+        constexpr size_t n_step = 128*1024;
+        for (size_t offs = 0; offs < range.size; offs += n_step) {
+            if (madvise((char *) const_cast<void *>(range.addr) + offs, std::min(n_step, range.size - offs), MADV_WILLNEED) != 0) {
+                LLAMA_LOG_WARN("llama_prefetch: madvise(MADV_WILLNEED) failed: %s\n", strerror(errno));
+                return;
+            }
         }
     }
 #endif
