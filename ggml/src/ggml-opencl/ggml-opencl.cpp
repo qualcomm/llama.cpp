@@ -5480,19 +5480,25 @@ void ggml_cl_unary_mul_fused(ggml_backend_t backend, const ggml_tensor * un, ggm
 // Short-chain fusions for the qwen4exp decode step. Each chain is two to four launches over a
 // few hundred floats; folding them removes ~400 launches per token. GGML_OPENCL_FUSE_TINY is a
 // bitmask (default all on, 0 = off): 1 sigmoid+scale into DSV4_HC_POST, 2 scale+silu,
-// 4 rms_norm+scale, 8 GDN gate+beta, 16 shared-expert sigmoid+mul+add.
+// 4 rms_norm+scale, 8 GDN gate+beta, 16 shared-expert sigmoid+mul+add, 32 the delta net's conv step
+// (state, conv, silu, q/k norm), 64 hc gate projection+HC_PRE, 128 hc down projection+scale+silu,
+// 256 the shared-expert gate's dot product into 16.
 enum {
     GGML_CL_TINY_HC_POST   = 1,
     GGML_CL_TINY_SCALE_SILU = 2,
     GGML_CL_TINY_RMS_SCALE = 4,
     GGML_CL_TINY_GDN_GATE  = 8,
     GGML_CL_TINY_SHEXP     = 16,
+    GGML_CL_TINY_CONV_STEP = 32,
+    GGML_CL_TINY_HC_PRE    = 64,
+    GGML_CL_TINY_HC_DOWN   = 128,
+    GGML_CL_TINY_SHEXP_DOT = 256,
 };
 
 static int ggml_cl_fuse_tiny_mask() {
     static const int mask = [] {
         const char * e = getenv("GGML_OPENCL_FUSE_TINY");
-        return (e && e[0]) ? atoi(e) : 31;
+        return (e && e[0]) ? atoi(e) : 511;
     }();
     return mask;
 }
@@ -5526,6 +5532,11 @@ static cl_ulong ggml_cl_off(const ggml_tensor * t) {
 
 static cl_mem ggml_cl_mem(const ggml_tensor * t) {
     return ((const ggml_tensor_extra_cl *) t->extra)->data_device;
+}
+
+// x is a dense f32 tensor whose data starts on a float4
+static bool ggml_cl_is_f32x4(const ggml_tensor * x) {
+    return x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && ggml_nelements(x) % 4 == 0 && ggml_cl_off(x) % 16 == 0;
 }
 
 // SIGMOID -> SCALE -> DSV4_HC_POST (the scale result is the post weights). Returns the last node.
@@ -5807,6 +5818,241 @@ static int ggml_cl_try_fuse_shexp_gate(ggml_backend_t backend, const struct ggml
     return k;
 }
 
+// MUL_MAT(w, x) with a single output -> SIGMOID(g) -> MUL(b, .) -> ADD(a, .): as above, with the gate's dot product
+static int ggml_cl_try_fuse_shexp_dot(ggml_backend_t backend, const struct ggml_cgraph * cgraph, int i) {
+    auto * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+    cl_kernel kernel = backend_ctx->sigmoid.kernel_dot_sigmoid_mul_add_f32_4;
+    ggml_tensor * mm = cgraph->nodes[i];
+    if (mm->op != GGML_OP_MUL_MAT || ggml_nelements(mm) != 1 || kernel == nullptr) {
+        return -1;
+    }
+    const int j = ggml_cl_next_compute_node(cgraph, i);
+    const int k = j < 0 ? -1 : ggml_cl_next_compute_node(cgraph, j);
+    const int l = k < 0 ? -1 : ggml_cl_next_compute_node(cgraph, k);
+    if (l < 0) {
+        return -1;
+    }
+    ggml_tensor * sig = cgraph->nodes[j];
+    ggml_tensor * mul = cgraph->nodes[k];
+    ggml_tensor * add = cgraph->nodes[l];
+    if (!ggml_cl_is_unary(sig, GGML_UNARY_OP_SIGMOID) || sig->src[0] != mm || mul->op != GGML_OP_MUL || add->op != GGML_OP_ADD ||
+        (mul->src[0] != sig && mul->src[1] != sig) || (add->src[0] != mul && add->src[1] != mul)) {
+        return -1;
+    }
+    const ggml_tensor * w = mm->src[0];
+    const ggml_tensor * x = mm->src[1];
+    const ggml_tensor * b = mul->src[0] == sig ? mul->src[1] : mul->src[0];
+    const ggml_tensor * a = add->src[0] == mul ? add->src[1] : add->src[0];
+    if (!ggml_cl_is_f32x4(w) || !ggml_cl_is_f32x4(x) || !ggml_cl_is_f32x4(a) || !ggml_cl_is_f32x4(b) || !ggml_cl_is_f32x4(add) ||
+        !ggml_are_same_shape(a, b) || !ggml_are_same_shape(add, b)) {
+        return -1;
+    }
+    const int idxs[4] = { i, j, k, l };
+    const enum ggml_op ops[4] = { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+    const int outs[1] = { l };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 4, ops, outs, 1) ||
+        ggml_cl_tensors_overlap(add, w) || ggml_cl_tensors_overlap(add, x) ||
+        (ggml_cl_tensors_overlap(add, a) && !ggml_cl_tensors_same_range(add, a)) ||
+        (ggml_cl_tensors_overlap(add, b) && !ggml_cl_tensors_same_range(add, b))) {
+        return -1;
+    }
+    const ggml_tensor * ts[] = { a, b, x, w, add };
+    int n = 0;
+    for (const ggml_tensor * t : ts) {
+        const cl_mem   m = ggml_cl_mem(t);
+        const cl_ulong o = ggml_cl_off(t);
+        CL_CHECK(clSetKernelArg(kernel, n++, sizeof(cl_mem),   &m));
+        CL_CHECK(clSetKernelArg(kernel, n++, sizeof(cl_ulong), &o));
+    }
+    const int nx4 = (int) (ggml_nelements(x)/4);
+    const int n4  = (int) (ggml_nelements(add)/4);
+    CL_CHECK(clSetKernelArg(kernel, n++, sizeof(int), &nx4));
+    CL_CHECK(clSetKernelArg(kernel, n++, sizeof(int), &n4));
+    size_t lws[] = { 256, 1, 1 };
+    size_t gws[] = { 256, 1, 1 };
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, gws, lws, add);
+    return l;
+}
+
+// MUL_MAT(gate weight, x) -> DSV4_HC_PRE (gated by it), or MUL_MAT(down weight, x) -> SCALE -> SILU over its first rows
+static int ggml_cl_try_fuse_hc_proj(ggml_backend_t backend, const struct ggml_cgraph * cgraph, int i, int tiny) {
+    ggml_tensor * mm = cgraph->nodes[i];
+    if (mm->op != GGML_OP_MUL_MAT || mm->src[0]->type != GGML_TYPE_Q8_0 || !ggml_cl_is_f32x4(mm->src[1]) ||
+        mm->src[1]->ne[0] != ggml_nelements(mm->src[1])) {
+        return -1;
+    }
+    const int j = ggml_cl_next_compute_node(cgraph, i);
+    if (j < 0) {
+        return -1;
+    }
+    ggml_tensor * next = cgraph->nodes[j];
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+    if ((tiny & GGML_CL_TINY_HC_PRE) && next->op == GGML_OP_DSV4_HC_PRE && ggml_get_op_params_i32(next, 1) != 0) {
+        const ggml_tensor * x = next->src[0];
+        const ggml_tensor * g = next->src[1];
+        int i_g = -1;
+        for (int n = i + 1; n < j; ++n) {
+            if (cgraph->nodes[n] == g) {
+                i_g = n;
+            }
+        }
+        if (i_g < 0 || g->op != GGML_OP_RESHAPE || g->src[0] != mm || x->ne[1] != 4 || !ggml_are_same_shape(g, x) ||
+            ggml_nelements(x) != ggml_nelements(mm) || !ggml_cl_is_f32x4(x) || !ggml_cl_is_f32x4(next)) {
+            return -1;
+        }
+        const int idxs[3] = { i, i_g, j };
+        const enum ggml_op ops[3] = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
+        const int outs[1] = { j };
+        if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 3, ops, outs, 1) ||
+            ggml_cl_tensors_overlap(next, x) || ggml_cl_tensors_overlap(next, mm->src[1])) {
+            return -1;
+        }
+        return ggml_cl_mul_mat_q8_0_hc_pre_fused(backend, mm, next) ? j : -1;
+    }
+#endif
+#ifdef GGML_OPENCL_SOA_Q
+    if ((tiny & GGML_CL_TINY_HC_DOWN) && next->op == GGML_OP_SCALE && next->src[0] == mm) {
+        const int k = ggml_cl_next_compute_node(cgraph, j);
+        if (k < 0) {
+            return -1;
+        }
+        ggml_tensor * su = cgraph->nodes[k];
+        if (!ggml_cl_is_unary(su, GGML_UNARY_OP_SILU)) {
+            return -1;
+        }
+        const ggml_tensor * v = su->src[0];
+        if (v->op != GGML_OP_VIEW || v->view_src != next || v->view_offs != 0 || !ggml_is_contiguous(v) ||
+            !ggml_cl_is_f32x4(next) || !ggml_cl_is_f32x4(su)) {
+            return -1;
+        }
+        const int idxs[3] = { i, j, k };
+        const enum ggml_op ops[3] = { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_UNARY };
+        const int outs[2] = { j, k };
+        if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 3, ops, outs, 2) || ggml_cl_tensors_overlap(su, next) ||
+            ggml_cl_tensors_overlap(next, mm->src[1]) || ggml_cl_tensors_overlap(su, mm->src[1])) {
+            return -1;
+        }
+        return ggml_cl_mul_mat_q8_0_scale_silu_fused(backend, mm, next, su) ? k : -1;
+    }
+#endif
+    GGML_UNUSED(tiny);
+    return -1;
+}
+
+// One token of a delta net's conv: CONCAT(state, x^T) -> CPY(newest 3 columns -> cell) -> SSM_CONV -> SILU, and the
+// RMS_NORM -> SCALE of q and of k (rows of 128 at the start of the output) when they follow
+static int ggml_cl_try_fuse_conv_step(ggml_backend_t backend, const struct ggml_cgraph * cgraph, int i) {
+    auto * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+    cl_kernel kernel = backend_ctx->ssm_conv.kernel_ssm_conv_step_f32_4;
+    ggml_tensor * cat = cgraph->nodes[i];
+    if (cat->op != GGML_OP_CONCAT || cat->ne[0] != 4 || cat->ne[2] != 1 || cat->ne[3] != 1 || kernel == nullptr ||
+        ggml_get_op_params_i32(cat, 0) != 0) {
+        return -1;
+    }
+    int n[8] = { i };
+    int cnt = 1;
+    for (; cnt < 8; ++cnt) {
+        n[cnt] = ggml_cl_next_compute_node(cgraph, n[cnt - 1]);
+        if (n[cnt] < 0) {
+            break;
+        }
+    }
+    if (cnt < 4) {
+        return -1;
+    }
+    ggml_tensor * cpy  = cgraph->nodes[n[1]];
+    ggml_tensor * conv = cgraph->nodes[n[2]];
+    ggml_tensor * su   = cgraph->nodes[n[3]];
+    if (cpy->op != GGML_OP_CPY || conv->op != GGML_OP_SSM_CONV || conv->src[0] != cat ||
+        !ggml_cl_is_unary(su, GGML_UNARY_OP_SILU) || su->src[0] != conv) {
+        return -1;
+    }
+    const ggml_tensor * st   = cat->src[0];
+    const ggml_tensor * x    = cat->src[1];
+    const ggml_tensor * last = cpy->src[0];
+    const ggml_tensor * w    = conv->src[1];
+    const int64_t C = cat->ne[1];
+    int i_last = -1;
+    for (int m = i + 1; m < n[1]; ++m) {
+        if (cgraph->nodes[m] == last) {
+            i_last = m;
+        }
+    }
+    if (i_last < 0 || last->op != GGML_OP_VIEW || last->view_src != cat || last->view_offs != sizeof(float) ||
+        last->ne[0] != 3 || last->ne[1] != C || last->nb[1] != cat->nb[1] ||
+        C % 256 != 0 || st->ne[0] != 3 || !ggml_cl_is_f32x4(st) || !ggml_is_contiguous(cat) ||
+        x->type != GGML_TYPE_F32 || x->ne[0] != 1 || x->nb[1] != sizeof(float) || w->ne[0] != 4 || !ggml_cl_is_f32x4(w) ||
+        !ggml_cl_is_f32x4(cpy) || ggml_nelements(cpy) != 3*C || !ggml_cl_is_f32x4(su) || ggml_nelements(su) != C) {
+        return -1;
+    }
+    if ((ggml_cl_tensors_overlap(cpy, st) && !ggml_cl_tensors_same_range(cpy, st)) || ggml_cl_tensors_overlap(cpy, x) ||
+        ggml_cl_tensors_overlap(cpy, w) || ggml_cl_tensors_overlap(su, st) || ggml_cl_tensors_overlap(su, x) ||
+        ggml_cl_tensors_overlap(su, w) || ggml_cl_tensors_overlap(su, cpy)) {
+        return -1;
+    }
+
+    // q and k
+    const ggml_tensor * qk[2] = { su, su };
+    int   n_norm = 0;
+    float eps    = 0.0f;
+    float oscale = 0.0f;
+    if (cnt == 8) {
+        bool ok = true;
+        for (int s = 0; s < 2 && ok; ++s) {
+            const ggml_tensor * rms = cgraph->nodes[n[4 + 2*s]];
+            const ggml_tensor * sc  = cgraph->nodes[n[5 + 2*s]];
+            const ggml_tensor * v   = rms->src[0];
+            ok = rms->op == GGML_OP_RMS_NORM && sc->op == GGML_OP_SCALE && sc->src[0] == rms && ggml_get_op_params_f32(sc, 1) == 0.0f &&
+                 v->op == GGML_OP_VIEW && v->view_src == su && v->ne[0] == 128 && ggml_is_contiguous(v) && ggml_cl_is_f32x4(sc);
+            if (!ok) {
+                break;
+            }
+            if (s == 0) {
+                n_norm = (int) (2*ggml_nelements(v)/128);
+                eps    = ggml_get_op_params_f32(rms, 0);
+                oscale = ggml_get_op_params_f32(sc,  0);
+            }
+            ok = v->view_offs == s*ggml_nbytes(v) && ggml_nelements(v)*2 == (int64_t) n_norm*128 && (int64_t) n_norm*128 <= C &&
+                 ggml_get_op_params_f32(rms, 0) == eps && ggml_get_op_params_f32(sc, 0) == oscale &&
+                 !ggml_cl_tensors_overlap(sc, st) && !ggml_cl_tensors_overlap(sc, x) && !ggml_cl_tensors_overlap(sc, w) &&
+                 !ggml_cl_tensors_overlap(sc, cpy) && !ggml_cl_tensors_overlap(sc, su);
+            qk[s] = sc;
+        }
+        if (!ok || ggml_cl_tensors_overlap(qk[0], qk[1])) {
+            n_norm = 0;
+            qk[0] = qk[1] = su;
+        }
+    }
+
+    const int idxs[9] = { i, i_last, n[1], n[2], n[3], n[4], n[5], n[6], n[7] };
+    const enum ggml_op ops[9] = { GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_UNARY,
+                                  GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_RMS_NORM, GGML_OP_SCALE };
+    const int outs[4] = { n[1], n[3], n[5], n[7] };
+    if (n_norm > 0 && !ggml_can_fuse_subgraph_ext(cgraph, idxs, 9, ops, outs, 4)) {
+        n_norm = 0;
+        qk[0] = qk[1] = su;
+    }
+    if (n_norm == 0 && !ggml_can_fuse_subgraph_ext(cgraph, idxs, 5, ops, outs, 2)) {
+        return -1;
+    }
+
+    const ggml_tensor * ts[] = { st, x, w, cpy, su, qk[0], qk[1] };
+    int a = 0;
+    for (const ggml_tensor * t : ts) {
+        const cl_mem   m = ggml_cl_mem(t);
+        const cl_ulong o = ggml_cl_off(t);
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &m));
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &o));
+    }
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),   &n_norm));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(float), &eps));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(float), &oscale));
+    size_t lws[] = { 64, 1, 1 };
+    size_t gws[] = { (size_t) C/4, 1, 1 };
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, gws, lws, su);
+    return n_norm > 0 ? n[7] : n[3];
+}
+
 // Walk the cgraph and dispatch each node's kernels. When backend_ctx->rec_active
 // is set, the per-op enqueue helper records into the recordable queue instead of
 // the live queue (so this same path both executes normally and captures a
@@ -5945,6 +6191,9 @@ static void ggml_backend_opencl_exec_graph_nodes(ggml_backend_t backend, ggml_cg
             const int tiny = ggml_cl_fuse_tiny_mask();
             int last = -1;
             if (last < 0 && (tiny & GGML_CL_TINY_HC_POST))    { last = ggml_cl_try_fuse_hc_post_sig(backend, cgraph, i); }
+            if (last < 0 && (tiny & GGML_CL_TINY_CONV_STEP))  { last = ggml_cl_try_fuse_conv_step(backend, cgraph, i); }
+            if (last < 0 && (tiny & (GGML_CL_TINY_HC_PRE | GGML_CL_TINY_HC_DOWN))) { last = ggml_cl_try_fuse_hc_proj(backend, cgraph, i, tiny); }
+            if (last < 0 && (tiny & GGML_CL_TINY_SHEXP_DOT))  { last = ggml_cl_try_fuse_shexp_dot(backend, cgraph, i); }
             if (last < 0 && (tiny & GGML_CL_TINY_SHEXP))      { last = ggml_cl_try_fuse_shexp_gate(backend, cgraph, i); }
             if (last < 0 && (tiny & GGML_CL_TINY_SCALE_SILU)) { last = ggml_cl_try_fuse_scale_silu(backend, cgraph, i); }
             if (last < 0 && (tiny & GGML_CL_TINY_RMS_SCALE))  { last = ggml_cl_try_fuse_rms_scale(backend, cgraph, i); }

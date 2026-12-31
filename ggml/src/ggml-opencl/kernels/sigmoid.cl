@@ -1,5 +1,12 @@
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 
+#ifdef cl_qcom_reqd_sub_group_size
+#pragma OPENCL EXTENSION cl_khr_subgroups : enable
+#pragma OPENCL EXTENSION cl_qcom_reqd_sub_group_size : enable
+#define ADRENO_GPU 1
+#define REQD_SUBGROUP_SIZE_64 __attribute__((qcom_reqd_sub_group_size("half")))
+#endif
+
 //------------------------------------------------------------------------------
 // sigmoid
 //------------------------------------------------------------------------------
@@ -125,3 +132,50 @@ kernel void kernel_sigmoid_mul_add_f32_4(
     const float4 bv = ((global const float4 *)(b + offset_b))[i];
     ((global float4 *)(dst + offset_d))[i] = av + bv * s;
 }
+
+// dst = a + b * sigmoid(dot(x, w)) for one token: the shared expert and its gate.
+// One workgroup, so the dot product is reduced once. nx4 and n4 are counts of float4.
+#ifdef ADRENO_GPU
+REQD_SUBGROUP_SIZE_64
+kernel void kernel_dot_sigmoid_mul_add_f32_4(
+        global const char * a,
+        ulong               offset_a,
+        global const char * b,
+        ulong               offset_b,
+        global const char * x,
+        ulong               offset_x,
+        global const char * w,
+        ulong               offset_w,
+        global       char * dst,
+        ulong               offset_d,
+        int                 nx4,
+        int                 n4
+) {
+    local float part[16];
+
+    global const float4 * xv = (global const float4 *)(x + offset_x);
+    global const float4 * wv = (global const float4 *)(w + offset_w);
+
+    float g = 0.0f;
+    for (int i = get_local_id(0); i < nx4; i += get_local_size(0)) {
+        g += dot(xv[i], wv[i]);
+    }
+    g = sub_group_reduce_add(g);
+    if (get_sub_group_local_id() == 0) {
+        part[get_sub_group_id()] = g;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    g = 0.0f;
+    for (uint i = 0; i < get_num_sub_groups(); ++i) {
+        g += part[i];
+    }
+    const float s = 1.0f / (1.0f + exp(-g));
+
+    global const float4 * av = (global const float4 *)(a + offset_a);
+    global const float4 * bv = (global const float4 *)(b + offset_b);
+    global       float4 * dv = (global       float4 *)(dst + offset_d);
+    for (int i = get_local_id(0); i < n4; i += get_local_size(0)) {
+        dv[i] = av[i] + bv[i] * s;
+    }
+}
+#endif

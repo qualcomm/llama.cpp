@@ -323,6 +323,59 @@ __kernel void kernel_gemv_noshuffle_q8_0_f32_r4(
         vstore4(sum, 0, (global float *)((global char *)dst + offsetd) + row);
     }
 }
+
+// The gate projection of a hyper connection with the gated sum that follows it, for one token:
+//   g = A*B has n_hc = 4 streams of n_embd rows, dst[i] = scale * sum_h x[h][i] * sigmoid(g[h][i])
+// A workgroup makes 128 values of dst: 32 lanes of 4 rows x 4 streams x 4 parts of K.
+#ifdef ADRENO_GPU
+REQD_SUBGROUP_SIZE_64
+#endif
+__kernel void kernel_gemv_noshuffle_q8_0_f32_hc_pre(
+        __read_only  image1d_buffer_t src0_q,   // quantized A, RGBA
+        global half  * src0_d,                  // A scales
+        __read_only  image1d_buffer_t src1,     // B
+        global const float * x,
+        ulong offsetx,
+        global float * dst,
+        ulong offsetd,
+        int ne00,                               // K
+        int n_embd,
+        float scale)
+{
+    const int lid  = get_local_id(0);
+    const int lane = lid % 32;
+    const int h    = (lid / 32) % 4;
+    const int kp   = lid / 128;
+    const int M    = n_embd * 4;
+    const int col  = (get_group_id(0) * 32 + lane) * 4;
+    const int row  = col + h * n_embd;
+
+    float4 sum = 0.0f;
+    for (int k = kp; k < ne00 / QK8_0; k += 4) {
+        float4 acc = 0.0f;
+        Q8_R4_ACC(0) Q8_R4_ACC(1) Q8_R4_ACC(2) Q8_R4_ACC(3)
+        Q8_R4_ACC(4) Q8_R4_ACC(5) Q8_R4_ACC(6) Q8_R4_ACC(7)
+        sum += acc * convert_float4(vload4(0, src0_d + row + k * M));
+    }
+
+    __local float4 lm[512];
+    lm[lid] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 128) {
+        const float4 g = lm[lid] + lm[lid + 128] + lm[lid + 256] + lm[lid + 384];
+        const float4 v = vload4(0, (global const float *)((global const char *)x + offsetx) + row);
+        sum = v * (1.0f / (1.0f + exp(-g)));
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 128) {
+        lm[lid] = sum;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 32) {
+        const float4 r = lm[lid] + lm[lid + 32] + lm[lid + 64] + lm[lid + 96];
+        vstore4(r * scale, 0, (global float *)((global char *)dst + offsetd) + col);
+    }
+}
 #undef Q8_R4_ACC
 
 // Multi-column (n_cols in [2..4]) variant of the decode GEMV below, for the spec/MTP

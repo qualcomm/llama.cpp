@@ -1795,6 +1795,7 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
         CL_CHECK((backend_ctx->mul_mat.kernel_gemv_noshuffle_q8_0_f32_mc = clCreateKernel(prog, "kernel_gemv_noshuffle_q8_0_f32_mc", &err), err));
         CL_CHECK((backend_ctx->mul_mat.kernel_gemv_noshuffle_q8_0_f32_glu = clCreateKernel(prog, "kernel_gemv_noshuffle_q8_0_f32_glu", &err), err));
         CL_CHECK((backend_ctx->mul_mat.kernel_gemv_noshuffle_q8_0_f32_r4 = clCreateKernel(prog, "kernel_gemv_noshuffle_q8_0_f32_r4", &err), err));
+        CL_CHECK((backend_ctx->mul_mat.kernel_gemv_noshuffle_q8_0_f32_hc_pre = clCreateKernel(prog, "kernel_gemv_noshuffle_q8_0_f32_hc_pre", &err), err));
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -7952,6 +7953,73 @@ static cl_mem ggml_cl_sub_buffer_from(cl_mem buf, size_t offset) {
     cl_mem res = clCreateSubBuffer(parent ? parent : buf, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
     CL_CHECK(err);
     return res;
+}
+
+// mul_mat(gate weight, x) + DSV4_HC_PRE(gated) for one token, see kernel_gemv_noshuffle_q8_0_f32_hc_pre
+bool ggml_cl_mul_mat_q8_0_hc_pre_fused(ggml_backend_t backend, const ggml_tensor * mm, ggml_tensor * dst) {
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
+    const ggml_tensor * src0 = mm->src[0];
+    const ggml_tensor * src1 = mm->src[1];
+    const ggml_tensor * x    = dst->src[0];
+
+    const int   K      = src0->ne[0];
+    const int   n_embd = x->ne[0];
+    cl_kernel   kernel = backend_ctx->mul_mat.kernel_gemv_noshuffle_q8_0_f32_hc_pre;
+
+    ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *)src1->extra;
+    ggml_tensor_extra_cl * extrax = (ggml_tensor_extra_cl *)x->extra;
+    ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *)dst->extra;
+    const cl_ulong offset1 = extra1->offset + src1->view_offs;
+    const cl_ulong offsetx = extrax->offset + x->view_offs;
+    const cl_ulong offsetd = extrad->offset + dst->view_offs;
+
+    if (backend_ctx->adreno_gen != ADRENO_GPU_GEN::X2E || backend_ctx->adreno_wave_size != 64 || kernel == nullptr ||
+        src0->type != GGML_TYPE_Q8_0 || !enable_adreno_trans_weight(backend_ctx, src0) ||
+        src0->ne[1] != n_embd*4 || n_embd % 128 != 0 || offset1 % backend_ctx->alignment != 0 ||
+        (size_t)K*n_embd/4 > backend_ctx->image_max_buffer_size ||
+        backend_ctx->get_kernel_workgroup_size(kernel) < 512) {
+        return false;
+    }
+    ggml_tensor_extra_cl_q8_0 * extra0_q8_0 = (ggml_tensor_extra_cl_q8_0 *)src0->extra;
+
+    cl_int err;
+    cl_image_format img_fmt = { CL_RGBA, CL_UNSIGNED_INT32 };
+    cl_image_desc   img_desc = {};
+    img_desc.image_type  = CL_MEM_OBJECT_IMAGE1D_BUFFER;
+    img_desc.image_width = (size_t)K*n_embd/4;
+    img_desc.buffer      = extra0_q8_0->q;
+    cl_mem q_img = clCreateImage(backend_ctx->context, CL_MEM_READ_ONLY, &img_fmt, &img_desc, NULL, &err);
+    CL_CHECK(err);
+
+    cl_buffer_region region = { (size_t)offset1, K*sizeof(float) };
+    cl_mem b_sub = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
+    CL_CHECK(err);
+    img_fmt = { CL_RGBA, CL_FLOAT };
+    img_desc.image_width = K/4;
+    img_desc.buffer      = b_sub;
+    cl_mem b_img = clCreateImage(backend_ctx->context, CL_MEM_READ_ONLY, &img_fmt, &img_desc, NULL, &err);
+    CL_CHECK(err);
+
+    const float scale = ggml_get_op_params_f32(dst, 0);
+    CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &q_img));
+    CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_mem),   &extra0_q8_0->d));
+    CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem),   &b_img));
+    CL_CHECK(clSetKernelArg(kernel, 3, sizeof(cl_mem),   &extrax->data_device));
+    CL_CHECK(clSetKernelArg(kernel, 4, sizeof(cl_ulong), &offsetx));
+    CL_CHECK(clSetKernelArg(kernel, 5, sizeof(cl_mem),   &extrad->data_device));
+    CL_CHECK(clSetKernelArg(kernel, 6, sizeof(cl_ulong), &offsetd));
+    CL_CHECK(clSetKernelArg(kernel, 7, sizeof(int),      &K));
+    CL_CHECK(clSetKernelArg(kernel, 8, sizeof(int),      &n_embd));
+    CL_CHECK(clSetKernelArg(kernel, 9, sizeof(float),    &scale));
+
+    size_t gws[] = { (size_t)n_embd*4, 1, 1 };
+    size_t lws[] = { 512, 1, 1 };
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, gws, lws, dst);
+
+    CL_CHECK(clReleaseMemObject(b_img));
+    CL_CHECK(clReleaseMemObject(b_sub));
+    CL_CHECK(clReleaseMemObject(q_img));
+    return true;
 }
 
 void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {

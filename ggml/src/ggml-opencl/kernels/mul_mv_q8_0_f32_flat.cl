@@ -257,4 +257,60 @@ kernel void kernel_mul_mv_q8_0_f32_flat_r4(
         vstore4(tot, 0, dst + first_row);
     }
 }
+
+// The same with the scale and the silu that follow in a hyper connection: dst = scale*A*B + bias,
+// dst_u = silu(dst) over the first n_u rows. ne01 and n_u are multiples of 4.
+REQD_SUBGROUP_SIZE_64
+kernel void kernel_mul_mv_q8_0_f32_flat_r4_silu(
+    global char * src0_q,
+    global half * src0_d,
+    __read_only image1d_buffer_t src1,
+    global float * dst,
+    ulong         offsetd,
+    global float * dst_u,
+    ulong         offsetu,
+    int           ne00,
+    int           ne01,
+    int           n_u,
+    float         scale,
+    float         bias
+) {
+    dst   = (global float *)((global char *)dst   + offsetd);
+    dst_u = (global float *)((global char *)dst_u + offsetu);
+
+    const uint nb = ne00/QK8_0;
+
+    // the last group slides back over rows the previous one also stores (same values)
+    const uint first_row = min((int)get_group_id(0)*4, ne01 - 4);
+    const uint blk0      = first_row*nb;
+
+    const uint ix = get_sub_group_local_id()/2;
+    const uint il = get_sub_group_local_id()%2;
+
+    float4 sumf = 0.f;
+    for (uint ib = ix; ib < nb; ib += N_SIMDWIDTH/2) {
+        const int p = (ib*2 + il)*4;
+        const float16 y = (float16)(read_imagef(src1, p), read_imagef(src1, p + 1),
+                                    read_imagef(src1, p + 2), read_imagef(src1, p + 3));
+        ROW_Q8_0(sumf.s0, 0);
+        ROW_Q8_0(sumf.s1, 1);
+        ROW_Q8_0(sumf.s2, 2);
+        ROW_Q8_0(sumf.s3, 3);
+    }
+
+    const float4 tot = (float4)(
+        sub_group_reduce_add(sumf.s0),
+        sub_group_reduce_add(sumf.s1),
+        sub_group_reduce_add(sumf.s2),
+        sub_group_reduce_add(sumf.s3)
+    );
+
+    if (get_sub_group_local_id() == 0) {
+        const float4 s = tot * scale + bias;
+        vstore4(s, 0, dst + first_row);
+        if (first_row < n_u) {
+            vstore4(s / (1.0f + exp(-s)), 0, dst_u + first_row);
+        }
+    }
+}
 #endif

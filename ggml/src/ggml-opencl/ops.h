@@ -107,6 +107,7 @@ struct ggml_opencl_sigmoid_kernels {
     // x2ue
     cl_kernel kernel_sigmoid_mul_f32;
     cl_kernel kernel_sigmoid_mul_add_f32_4;
+    cl_kernel kernel_dot_sigmoid_mul_add_f32_4 = nullptr;
     cl_kernel kernel_silu_mul_f32;
 };
 
@@ -476,6 +477,7 @@ struct ggml_opencl_ssm_conv_kernels {
     // x2ue
     cl_kernel kernel_ssm_conv_f32_f32_tpi;
     cl_kernel kernel_ssm_conv_f32_f32_lt;
+    cl_kernel kernel_ssm_conv_step_f32_4 = nullptr;
 };
 
 struct ggml_opencl_gated_delta_net_kernels {
@@ -705,6 +707,7 @@ struct ggml_opencl_mul_mat_kernels {
     cl_kernel kernel_mul_mv_q8_0_f32;
     cl_kernel kernel_mul_mv_q8_0_f32_flat;
     cl_kernel kernel_mul_mv_q8_0_f32_flat_r4 = nullptr;
+    cl_kernel kernel_mul_mv_q8_0_f32_flat_r4_silu = nullptr;
     cl_kernel kernel_mul_mv_iq4_nl_f32;
     cl_kernel kernel_mul_mv_iq4_nl_f32_flat;
     cl_kernel kernel_mul_mm_f32_f32_l4_lm;
@@ -767,6 +770,7 @@ struct ggml_opencl_mul_mat_kernels {
     cl_kernel kernel_gemv_noshuffle_q8_0_f32_mc;
     cl_kernel kernel_gemv_noshuffle_q8_0_f32_glu = nullptr;
     cl_kernel kernel_gemv_noshuffle_q8_0_f32_r4 = nullptr;
+    cl_kernel kernel_gemv_noshuffle_q8_0_f32_hc_pre = nullptr;
     cl_kernel kernel_gemm_noshuffle_q1_0_f32;
     cl_kernel kernel_gemv_noshuffle_q1_0_f32;
     cl_kernel kernel_gemv_noshuffle_q1_0_f32_nsg1;

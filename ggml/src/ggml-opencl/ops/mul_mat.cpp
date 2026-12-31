@@ -1013,6 +1013,8 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
         CL_CHECK((backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat = clCreateKernel(prog, "kernel_mul_mv_q8_0_f32_flat", &err), err));
         backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat_r4 = clCreateKernel(prog, "kernel_mul_mv_q8_0_f32_flat_r4", &err);
         if (err != CL_SUCCESS) { backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat_r4 = nullptr; }
+        backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat_r4_silu = clCreateKernel(prog, "kernel_mul_mv_q8_0_f32_flat_r4_silu", &err);
+        if (err != CL_SUCCESS) { backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat_r4_silu = nullptr; }
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -4847,9 +4849,10 @@ static void ggml_cl_mv_iq_aos_f32(ggml_backend_t backend, const ggml_tensor * sr
 
 #ifdef GGML_OPENCL_SOA_Q
 // Single-column GEMV on a flat q8_0 weight, activation read through an image.
+// With silu, dst is the SCALE of the product and silu the SILU over its first rows.
 static bool ggml_cl_mv_q8_0_flat_r4(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src0, const ggml_tensor * src1,
-                                    ggml_tensor * dst, ggml_tensor_extra_cl_q8_0 * extra0_q8_0) {
-    cl_kernel kernel = backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat_r4;
+                                    ggml_tensor * dst, ggml_tensor_extra_cl_q8_0 * extra0_q8_0, const ggml_tensor * silu = nullptr) {
+    cl_kernel kernel = silu ? backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat_r4_silu : backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat_r4;
     ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *)src1->extra;
     ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *)dst->extra;
     const cl_ulong offset1 = extra1->offset + src1->view_offs;
@@ -4880,8 +4883,23 @@ static bool ggml_cl_mv_q8_0_flat_r4(ggml_backend_opencl_context * backend_ctx, c
     CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem),   &src1_img));
     CL_CHECK(clSetKernelArg(kernel, 3, sizeof(cl_mem),   &extrad->data_device));
     CL_CHECK(clSetKernelArg(kernel, 4, sizeof(cl_ulong), &offsetd));
-    CL_CHECK(clSetKernelArg(kernel, 5, sizeof(int),      &ne00));
-    CL_CHECK(clSetKernelArg(kernel, 6, sizeof(int),      &ne01));
+    cl_uint arg = 5;
+    if (silu) {
+        ggml_tensor_extra_cl * extrau = (ggml_tensor_extra_cl *)silu->extra;
+        const cl_ulong offsetu = extrau->offset + silu->view_offs;
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &extrau->data_device));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &offsetu));
+    }
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int), &ne00));
+    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int), &ne01));
+    if (silu) {
+        const int   n_u   = ggml_nelements(silu);
+        const float scale = ggml_get_op_params_f32(dst, 0);
+        const float bias  = ggml_get_op_params_f32(dst, 1);
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),   &n_u));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(float), &scale));
+        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(float), &bias));
+    }
 
     size_t global_work_size[] = {(size_t)CEIL_DIV(ne01, 4)*64, 1, 1};
     size_t local_work_size[]  = {64, 1, 1};
@@ -4890,6 +4908,21 @@ static bool ggml_cl_mv_q8_0_flat_r4(ggml_backend_opencl_context * backend_ctx, c
     CL_CHECK(clReleaseMemObject(src1_img));
     CL_CHECK(clReleaseMemObject(src1_sub));
     return true;
+}
+
+// mul_mat + scale + silu over the first rows of the scale, for one token on a flat q8_0 weight
+bool ggml_cl_mul_mat_q8_0_scale_silu_fused(ggml_backend_t backend, const ggml_tensor * mm, ggml_tensor * scale, const ggml_tensor * silu) {
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
+    const ggml_tensor * src0 = mm->src[0];
+    if (backend_ctx->adreno_gen != ADRENO_GPU_GEN::X2E || src0->type != GGML_TYPE_Q8_0 || src0->ne[1] % 4 != 0) {
+        return false;
+    }
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+    if (enable_adreno_trans_weight(backend_ctx, src0)) {
+        return false;
+    }
+#endif
+    return ggml_cl_mv_q8_0_flat_r4(backend_ctx, src0, mm->src[1], scale, (ggml_tensor_extra_cl_q8_0 *)src0->extra, silu);
 }
 #endif // GGML_OPENCL_SOA_Q
 
