@@ -1048,6 +1048,11 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     if (const char * env = getenv("GGML_OPENCL_FUSE_MM_GLU")) {
         backend_ctx->fuse_mm_glu = atoi(env) != 0;
     }
+    backend_ctx->fuse_moe_glu = backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ||
+                                backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X;
+    if (const char * env = getenv("GGML_OPENCL_FUSE_MOE_GLU")) {
+        backend_ctx->fuse_moe_glu = atoi(env) != 0;
+    }
     if (const char * env = getenv("GGML_OPENCL_FUSE_RMS_ADD")) {
         backend_ctx->fuse_rms_add = atoi(env) != 0;
     }
@@ -1414,6 +1419,49 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
         return true;
     }
 
+    // glu(mul_mat_id(Wg,x,ids), mul_mat_id(Wu,x,ids)) - the same for the experts of a MoE FFN
+    if (ops.size() == 3 && ops.begin()[0] == GGML_OP_MUL_MAT_ID &&
+        ops.begin()[1] == GGML_OP_MUL_MAT_ID && ops.begin()[2] == GGML_OP_GLU) {
+        const enum ggml_op glu_ops[] = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
+        const int          glu_out[] = { node_idx + 2 };
+        if (!ggml_can_fuse_subgraph(cgraph, node_idx, 3, glu_ops, glu_out, 1)) {
+            return false;
+        }
+
+        const ggml_tensor *gate = cgraph->nodes[node_idx];
+        const ggml_tensor *up   = cgraph->nodes[node_idx+1];
+        const ggml_tensor *glu  = cgraph->nodes[node_idx+2];
+
+        if (gate->src[0]->type != GGML_TYPE_Q4_K || up->src[0]->type != GGML_TYPE_Q4_K ||
+            gate->src[1]->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32) {
+            return false;
+        }
+        // single token, same activation and same experts
+        if (gate->src[1]->ne[2] != 1 || gate->src[1] != up->src[1] || gate->src[2] != up->src[2]) {
+            return false;
+        }
+        if (!ggml_are_same_shape(gate->src[0], up->src[0]) ||
+            !use_adreno_moe_kernels(backend_ctx, gate->src[0]) ||
+            !use_adreno_moe_kernels(backend_ctx, up->src[0])) {
+            return false;
+        }
+        if (glu->src[0] != gate || glu->src[1] != up || ggml_get_op_params_i32(glu, 1) /* swapped */) {
+            return false;
+        }
+        switch (ggml_get_glu_op(glu)) {
+            case GGML_GLU_OP_REGLU:
+            case GGML_GLU_OP_GEGLU:
+            case GGML_GLU_OP_SWIGLU:
+            case GGML_GLU_OP_GEGLU_ERF:
+            case GGML_GLU_OP_GEGLU_QUICK:
+                break;
+            default:
+                return false;
+        }
+        // the allocator may place the GLU output over an input of the GEMVs, see above
+        return !ggml_cl_tensors_overlap(gate->src[1], glu) && !ggml_cl_tensors_overlap(gate->src[2], glu);
+    }
+
     if (!ggml_can_fuse(cgraph, node_idx, ops)) {
         return false;
     }
@@ -1724,6 +1772,13 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
         if (backend_ctx->fuse_mm_glu && !backend_ctx->disable_fusion &&
             ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU })) {
             ggml_cl_mul_mat_q4_K_glu_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
+            i += 2;
+            continue;
+        }
+        // The same for the experts of a MoE FFN, GGML_OPENCL_FUSE_MOE_GLU=0/1.
+        if (backend_ctx->fuse_moe_glu && !backend_ctx->disable_fusion &&
+            ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU })) {
+            ggml_cl_mul_mat_id_q4_K_glu_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
             i += 2;
             continue;
         }

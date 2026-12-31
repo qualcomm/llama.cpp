@@ -925,6 +925,7 @@ struct ggml_opencl_mul_mat_id_kernels {
     cl_kernel kernel_gemm_moe_q4_k_f32_ns;
     cl_kernel kernel_gemm_moe_q4_k_f32_ns_bin;
     cl_kernel kernel_gemv_moe_q4_k_f32_ns_wimg;
+    cl_kernel kernel_gemv_moe_q4_k_f32_ns_glu;
     cl_kernel kernel_gemm_moe_q4_k_q8_1_dp4a;
     cl_kernel kernel_gemm_moe_q4_k_q8_1_dp4a_rb2 = nullptr; // two rows per lane (-DMOE_RB2), ne01 % 128 == 0
     cl_kernel kernel_gemm_moe_q4_k_q8_1_dp4a_bin;
@@ -1157,6 +1158,7 @@ void ggml_cl_moe_bias_glu_fused(ggml_backend_t backend, ggml_tensor * gate_mm, c
 void ggml_cl_moe_bias_combine_fused(ggml_backend_t backend, const ggml_tensor * add,
                                     const ggml_tensor * mul, const ggml_tensor * dst);
 void ggml_cl_mul_mat_q4_K_glu_fused(ggml_backend_t backend, ggml_tensor * gate_tensor, ggml_tensor * up_tensor, ggml_tensor * glu_tensor);
+void ggml_cl_mul_mat_id_q4_K_glu_fused(ggml_backend_t backend, ggml_tensor * gate_tensor, ggml_tensor * up_tensor, ggml_tensor * glu_tensor);
 
 // gated_delta_net fused with its neighbouring graph nodes; matchers and dispatch are defined with the op.
 struct ggml_opencl_gdn_fused {
