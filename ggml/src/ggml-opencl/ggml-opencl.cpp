@@ -2507,7 +2507,7 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
     // (qwen3-moe, granite-moe, olmoe, ...): two distinct expert weights over the same
     // activation and expert list, joined by one GLU, with no per-expert bias. Non-linear
     // subgraph (up does not consume gate), so it needs ggml_can_fuse_subgraph with the
-    // GLU as sole output. q4_K decode only; byte-identical to the per-op path.
+    // GLU as sole output. q4_K, q5_K and iq4_xs, decode only.
     if (ops.size() == 3 && ops.begin()[0] == GGML_OP_MUL_MAT_ID &&
         ops.begin()[1] == GGML_OP_MUL_MAT_ID && ops.begin()[2] == GGML_OP_GLU) {
         const enum ggml_op mg_ops[] = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
@@ -2523,16 +2523,26 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
             return false;
         }
 
-        // both expert weights q4_K, f32 activation/output
-        if (gate->src[0]->type != GGML_TYPE_Q4_K || up->src[0]->type != GGML_TYPE_Q4_K ||
+        // both expert weights of one type, q4_K, q5_K or iq4_xs, f32 activation/output
+        const ggml_type wtype = gate->src[0]->type;
+        if ((wtype != GGML_TYPE_Q4_K && wtype != GGML_TYPE_Q5_K && wtype != GGML_TYPE_IQ4_XS) || up->src[0]->type != wtype ||
             gate->src[1]->type != GGML_TYPE_F32  || gate->type != GGML_TYPE_F32 ||
             up->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32) {
             return false;
         }
-        // decode GEMV path only (single token) and the noshuffle MoE layout
-        if (gate->src[1]->ne[2] != 1 ||
-            !use_adreno_moe_kernels(backend_ctx, gate->src[0]) ||
-            !use_adreno_moe_kernels(backend_ctx, up->src[0])) {
+        // decode GEMV path only (single token)
+        if (gate->src[1]->ne[2] != 1) {
+            return false;
+        }
+        if (wtype == GGML_TYPE_IQ4_XS) {
+            // AoS experts; the kernel takes rows of 1, 2, 4 or a multiple of 8 super blocks
+            const int64_t nb = gate->src[0]->ne[0] / 256;
+            if (backend_ctx->mul_mat_id.kernel_mul_mv_id_iq4_xs_f32_glu2 == nullptr ||
+                (nb != 1 && nb != 2 && nb != 4 && nb % 8 != 0)) {
+                return false;
+            }
+        } else if (!use_adreno_moe_kernels(backend_ctx, gate->src[0]) || // the noshuffle MoE layout
+                   !use_adreno_moe_kernels(backend_ctx, up->src[0])) {
             return false;
         }
         // both matmuls must share the activation and the expert selection
@@ -2556,7 +2566,7 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
             return false;
         }
         // the fused kernel reads the plain noshuffle layout, not the tiled one
-        if (use_q4k_tiled(backend_ctx, gate->src[0]) || use_q4k_tiled(backend_ctx, up->src[0])) {
+        if (wtype == GGML_TYPE_Q4_K && (use_q4k_tiled(backend_ctx, gate->src[0]) || use_q4k_tiled(backend_ctx, up->src[0]))) {
             return false;
         }
         return true;
@@ -4363,17 +4373,84 @@ void ggml_cl_mul_mat_id_q4_k_glu_fused(ggml_backend_t backend, ggml_tensor * mmi
 #endif
 }
 
-// Fused separate gate/up MoE FFN: {MUL_MAT_ID(gate), MUL_MAT_ID(up), GLU} -> one q4_K
-// MoE GEMV that computes both projections and applies the GLU in its epilogue, so the
-// two [n_ff, n_expert_used] intermediates never reach memory. Byte-identical to the
-// per-op path. Covers qwen3-moe / granite-moe / olmoe style FFNs (no per-expert bias).
-void ggml_cl_mul_mat_id_q4_k_glu2_fused(ggml_backend_t backend, ggml_tensor * gate_mm,
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+// iq4_xs experts of the fused separate gate/up MoE FFN, AoS weights
+static void ggml_cl_mul_mat_id_iq4_xs_glu2_fused(ggml_backend_t backend, ggml_tensor * gate_mm,
+                                                 ggml_tensor * up_mm, ggml_tensor * glu_tensor) {
+    ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
+
+    const ggml_tensor * gw   = gate_mm->src[0];
+    const ggml_tensor * uw   = up_mm->src[0];
+    const ggml_tensor * src1 = gate_mm->src[1];
+    const ggml_tensor * src2 = gate_mm->src[2];
+
+    ggml_tensor_extra_cl * extrag = (ggml_tensor_extra_cl *)gw->extra;
+    ggml_tensor_extra_cl * extrau = (ggml_tensor_extra_cl *)uw->extra;
+    ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *)src1->extra;
+    ggml_tensor_extra_cl * extra2 = (ggml_tensor_extra_cl *)src2->extra;
+    ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *)glu_tensor->extra;
+
+    const cl_ulong offsetg = extrag->offset + gw->view_offs;
+    const cl_ulong offsetu = extrau->offset + uw->view_offs;
+    const cl_ulong offset1 = extra1->offset + src1->view_offs;
+    const cl_ulong offset2 = extra2->offset + src2->view_offs;
+    const cl_ulong offsetd = extrad->offset + glu_tensor->view_offs;
+
+    const int      ne00   = gw->ne[0];
+    const int      ne01   = gw->ne[1];
+    const cl_ulong nb01   = gw->nb[1];
+    const cl_ulong nb02   = gw->nb[2];
+    const int      ne11   = src1->ne[1];
+    const cl_ulong nb11   = src1->nb[1];
+    const int      ne20   = src2->ne[0];
+    const int      glu_op = (int)ggml_get_glu_op(glu_tensor);
+
+    cl_kernel kernel = backend_ctx->mul_mat_id.kernel_mul_mv_id_iq4_xs_f32_glu2;
+
+    CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extrag->data_device));
+    CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &offsetg));
+    CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),   &extrau->data_device));
+    CL_CHECK(clSetKernelArg(kernel,  3, sizeof(cl_ulong), &offsetu));
+    CL_CHECK(clSetKernelArg(kernel,  4, sizeof(cl_mem),   &extra1->data_device));
+    CL_CHECK(clSetKernelArg(kernel,  5, sizeof(cl_ulong), &offset1));
+    CL_CHECK(clSetKernelArg(kernel,  6, sizeof(cl_mem),   &extra2->data_device));
+    CL_CHECK(clSetKernelArg(kernel,  7, sizeof(cl_ulong), &offset2));
+    CL_CHECK(clSetKernelArg(kernel,  8, sizeof(cl_mem),   &extrad->data_device));
+    CL_CHECK(clSetKernelArg(kernel,  9, sizeof(cl_ulong), &offsetd));
+    CL_CHECK(clSetKernelArg(kernel, 10, sizeof(int),      &ne00));
+    CL_CHECK(clSetKernelArg(kernel, 11, sizeof(int),      &ne01));
+    CL_CHECK(clSetKernelArg(kernel, 12, sizeof(cl_ulong), &nb01));
+    CL_CHECK(clSetKernelArg(kernel, 13, sizeof(cl_ulong), &nb02));
+    CL_CHECK(clSetKernelArg(kernel, 14, sizeof(int),      &ne11));
+    CL_CHECK(clSetKernelArg(kernel, 15, sizeof(cl_ulong), &nb11));
+    CL_CHECK(clSetKernelArg(kernel, 16, sizeof(int),      &glu_op));
+
+    // two subgroups of 64 per workgroup, 8 rows each, more on rows under 8 super blocks
+    const int ndst = 2 * 8 * (8 / std::min(ne00 / 256, 8));
+    size_t local_size[3]  = {64, 2, 1};
+    size_t global_size[3] = {(size_t)((ne01 + ndst - 1) / ndst) * 64, 2, (size_t)ne20};
+
+    ggml_cl_moe_zero_skipped_rows(backend_ctx, src2, glu_tensor);
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_size, local_size, glu_tensor);
+}
+#endif // GGML_OPENCL_USE_ADRENO_KERNELS
+
+// Fused separate gate/up MoE FFN: {MUL_MAT_ID(gate), MUL_MAT_ID(up), GLU} -> one MoE
+// GEMV that computes both projections and applies the GLU in its epilogue, so the
+// two [n_ff, n_expert_used] intermediates never reach memory.
+// Covers qwen3-moe / granite-moe / olmoe style FFNs (no per-expert bias).
+void ggml_cl_mul_mat_id_glu2_fused(ggml_backend_t backend, ggml_tensor * gate_mm,
                                                ggml_tensor * up_mm, ggml_tensor * glu_tensor) {
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     GGML_ASSERT(gate_mm && up_mm && glu_tensor);
 
-    const ggml_tensor * gw   = gate_mm->src[0];   // gate expert weights (q4_K)
-    const ggml_tensor * uw   = up_mm->src[0];     // up   expert weights (q4_K)
+    if (gate_mm->src[0]->type == GGML_TYPE_IQ4_XS) {
+        ggml_cl_mul_mat_id_iq4_xs_glu2_fused(backend, gate_mm, up_mm, glu_tensor);
+        return;
+    }
+
+    const ggml_tensor * gw   = gate_mm->src[0];   // gate expert weights (q4_K or q5_K)
+    const ggml_tensor * uw   = up_mm->src[0];     // up   expert weights
     const ggml_tensor * src1 = gate_mm->src[1];   // activation (f32)
     const ggml_tensor * src2 = gate_mm->src[2];   // selected_experts (i32)
     const ggml_tensor * dst  = glu_tensor;
@@ -4382,8 +4459,6 @@ void ggml_cl_mul_mat_id_q4_k_glu2_fused(ggml_backend_t backend, ggml_tensor * ga
 
     const ggml_tensor * gw_src = gw->view_src != nullptr ? gw->view_src : gw;
     const ggml_tensor * uw_src = uw->view_src != nullptr ? uw->view_src : uw;
-    ggml_tensor_extra_cl_q4_K * eg = (ggml_tensor_extra_cl_q4_K *)gw_src->extra;
-    ggml_tensor_extra_cl_q4_K * eu = (ggml_tensor_extra_cl_q4_K *)uw_src->extra;
     ggml_tensor_extra_cl       * extra1 = (ggml_tensor_extra_cl *)src1->extra;
     ggml_tensor_extra_cl       * extra2 = (ggml_tensor_extra_cl *)src2->extra;
     ggml_tensor_extra_cl       * extrad = (ggml_tensor_extra_cl *)dst->extra;
@@ -4429,14 +4504,25 @@ void ggml_cl_mul_mat_id_q4_k_glu2_fused(ggml_backend_t backend, ggml_tensor * ga
         kernel = backend_ctx->mul_mat.kernel_gemv_moe_q4_k_f32_ns_glu2_cs;
     }
     int arg_idx = 0;
-    CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(cl_mem),    &eg->q));
-    CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(cl_mem),    &eg->d));
-    CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(cl_mem),    &eg->dm));
-    CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(cl_mem),    &eg->s));
-    CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(cl_mem),    &eu->q));
-    CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(cl_mem),    &eu->d));
-    CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(cl_mem),    &eu->dm));
-    CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(cl_mem),    &eu->s));
+    if (gw->type == GGML_TYPE_Q5_K) {
+        kernel = backend_ctx->mul_mat_id.kernel_gemv_moe_q5_k_f32_ns_glu2;
+        for (const ggml_tensor * w : { gw_src, uw_src }) {
+            ggml_tensor_extra_cl_q5_K * e = (ggml_tensor_extra_cl_q5_K *)w->extra;
+            CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(cl_mem), &e->q));
+            CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(cl_mem), &e->qh));
+            CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(cl_mem), &e->d));
+            CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(cl_mem), &e->dm));
+            CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(cl_mem), &e->s));
+        }
+    } else {
+        for (const ggml_tensor * w : { gw_src, uw_src }) {
+            ggml_tensor_extra_cl_q4_K * e = (ggml_tensor_extra_cl_q4_K *)w->extra;
+            CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(cl_mem), &e->q));
+            CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(cl_mem), &e->d));
+            CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(cl_mem), &e->dm));
+            CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(cl_mem), &e->s));
+        }
+    }
     CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(cl_mem),    &buf_src1_image));
     CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(cl_mem),    &buf_src2));
     CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(cl_mem),    &extrad->data_device));
@@ -4468,7 +4554,7 @@ void ggml_cl_mul_mat_id_q4_k_glu2_fused(ggml_backend_t backend, ggml_tensor * ga
     GGML_UNUSED(gate_mm);
     GGML_UNUSED(up_mm);
     GGML_UNUSED(glu_tensor);
-    GGML_ABORT("q4_K separate gate/up MoE GLU fusion requires GGML_OPENCL_USE_ADRENO_KERNELS");
+    GGML_ABORT("separate gate/up MoE GLU fusion requires GGML_OPENCL_USE_ADRENO_KERNELS");
 #endif
 }
 
@@ -5842,13 +5928,13 @@ static void ggml_backend_opencl_exec_graph_nodes(ggml_backend_t backend, ggml_cg
         }
 
         // Fuse the separate gate/up MoE FFN: mul_mat_id(gate) + mul_mat_id(up) + glu ->
-        // one q4_K MoE GEMV with the GLU folded into the epilogue. This is the shape most
+        // one MoE GEMV with the GLU folded into the epilogue. This is the shape most
         // MoE models emit (qwen3-moe, granite-moe, olmoe); the arm above handles the
-        // merged gate_up weight. q4_K decode only, byte-identical to the per-op path.
+        // merged gate_up weight. q4_K, q5_K and iq4_xs, decode only.
         // Default on the X2E and A8X, GGML_OPENCL_FUSE_MOE_GLU2=0/1 overrides.
         if (backend_ctx->fuse_moe_glu2 && !backend_ctx->disable_fusion &&
             ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU })) {
-            ggml_cl_mul_mat_id_q4_k_glu2_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
+            ggml_cl_mul_mat_id_glu2_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
             i += 2;
             continue;
         }

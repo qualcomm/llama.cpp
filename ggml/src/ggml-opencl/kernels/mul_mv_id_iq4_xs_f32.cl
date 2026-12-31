@@ -380,3 +380,137 @@ kernel void kernel_gemm_moe_iq4_xs_f32_aos(
         write_imagef(dst, out_idx[0] + m, c_lo.s0);
     }
 }
+
+// ---- separate gate/up MoE FFN with the GLU in the epilogue ----
+#if defined(ADRENO_GPU) && IQID_SHUFFLE && N_DST == 8
+#define GLU_GEGLU_COEF_A      0.044715f
+#define GLU_SQRT_2_OVER_PI    0.79788456080286535587989211986876f
+#define GLU_SQRT_2_INV        0.70710678118654752440084436210484f
+#define GLU_QUICK_COEF       -1.702f
+
+static inline float moe_glu_apply(int glu_op, float g, float u) {
+    float act;
+    if (glu_op == 1) {
+        act = 0.5f*g*(1.0f + tanh(GLU_SQRT_2_OVER_PI*g*(1.0f + GLU_GEGLU_COEF_A*g*g)));
+    } else if (glu_op == 2) {
+        act = g / (1.0f + exp(-g));
+    } else if (glu_op == 0) {
+        return g*u*(g > 0.0f);
+    } else if (glu_op == 4) {
+        act = 0.5f*g*(1.0f + erf(g*GLU_SQRT_2_INV));
+    } else {
+        act = g*(1.0f/(1.0f + exp(GLU_QUICK_COEF*g)));
+    }
+    return act*u;
+}
+
+// one row's sub block against the lane's 32 activations
+inline float iq4xs_id_row(global block_iq4_xs * xb, int it, private float * yl) {
+    const int ls = ((xb->scales_l[it/2] >> (4*(it%2))) & 0xf) | (((xb->scales_h >> (2*it)) & 3) << 4);
+    const float dl = (float)xb->d * (float)(ls - 32);
+
+    global uint2 * q2 = (global uint2 *)(xb->qs + 16*it);
+    const uint2 wa = q2[0];
+    const uint2 wb = q2[1];
+    float acc = 0.f;
+    acc += iq4xs_word(wa.s0, yl +  0);
+    acc += iq4xs_word(wa.s1, yl +  4);
+    acc += iq4xs_word(wb.s0, yl +  8);
+    acc += iq4xs_word(wb.s1, yl + 12);
+    return dl * acc;
+}
+
+// the reduce-scatter of kernel_mul_mv_id_iq4_xs_f32: lane l ends up with row bitrev3(l & 7)
+inline float iq4xs_id_reduce(float4 lo4, float4 hi4, int nbs) {
+    const uint lane = get_sub_group_local_id();
+    const bool   u1  = (lane & 1u) != 0;
+    const float4 k4  = u1 ? hi4 : lo4;
+    const float4 x4  = u1 ? lo4 : hi4;
+    const float4 s4  = k4 + (float4)(iqid_shx(x4.s0, 1u), iqid_shx(x4.s1, 1u), iqid_shx(x4.s2, 1u), iqid_shx(x4.s3, 1u));
+    const bool   u2  = (lane & 2u) != 0;
+    const float2 k2  = u2 ? s4.hi : s4.lo;
+    const float2 x2  = u2 ? s4.lo : s4.hi;
+    const float2 s2  = k2 + (float2)(iqid_shx(x2.s0, 2u), iqid_shx(x2.s1, 2u));
+    const bool   u3  = (lane & 4u) != 0;
+    float s1 = (u3 ? s2.s1 : s2.s0) + iqid_shx(u3 ? s2.s0 : s2.s1, 4u);
+    const float f8  = iqid_shx(s1, 8u);
+    s1 += nbs >= 2 ? f8  : 0.f;
+    const float f16 = iqid_shx(s1, 16u);
+    s1 += nbs >= 4 ? f16 : 0.f;
+    const float f32 = iqid_shx(s1, 32u);
+    s1 += nbs >= 8 ? f32 : 0.f;
+    return s1;
+}
+
+// one token; the host only sends rows of 1, 2, 4 or a multiple of 8 super blocks
+REQD_SUBGROUP_SIZE_64
+kernel void kernel_mul_mv_id_iq4_xs_f32_glu2(
+    global char * gate,
+    ulong         offsetg,
+    global char * up,
+    ulong         offsetu,
+    global char * src1,
+    ulong         offset1,
+    global char * src2,
+    ulong         offset2,
+    global char * dst,
+    ulong         offsetd,
+    int           ne00,
+    int           ne01,
+    ulong         nb01,
+    ulong         nb02,
+    int           ne11,
+    ulong         nb11,
+    int           glu_op
+) {
+    const int idx = get_group_id(2);
+    const int i02 = ((global int *) (src2 + offset2))[idx];
+    if (i02 == -1) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst
+        return;
+    }
+
+    global float * y       = (global float *) (src1 + offset1 + (ulong)(idx % ne11)*nb11);
+    global float * dst_f32 = (global float *) (dst + offsetd) + idx*ne01;
+
+    int       ix = get_sub_group_local_id()/8;  // super block index
+    const int it = get_sub_group_local_id()%8;  // sub block inside the super block
+
+    const int nb  = ne00/QK_K;
+    const int nbs = nb < BLOCK_STRIDE ? nb : BLOCK_STRIDE;
+    const int rpg = BLOCK_STRIDE / nbs;
+    const int ixr = ix / nbs;
+    ix = ix % nbs;
+
+    const int first_row = ((get_group_id(0)*N_SG + get_sub_group_id()) * rpg + ixr) * N_DST;
+
+    global char * xg = gate + offsetg + (ulong)i02*nb02 + (ulong)first_row*nb01;
+    global char * xu = up   + offsetu + (ulong)i02*nb02 + (ulong)first_row*nb01;
+
+    float yl[32];
+    float sumg[N_DST] = {0.f};
+    float sumu[N_DST] = {0.f};
+
+    global float * y4 = y + ix * QK_K + 32 * it;
+
+    for (int ib = ix; ib < nb; ib += nbs) {
+        for (int i = 0; i < 32; ++i) {
+            yl[i] = y4[i];
+        }
+        for (int row = 0; row < N_DST && first_row + row < ne01; row++) {
+            const ulong off = row*nb01 + ib*sizeof(block_iq4_xs);
+            sumg[row] += iq4xs_id_row((global block_iq4_xs *)(xg + off), it, yl);
+            sumu[row] += iq4xs_id_row((global block_iq4_xs *)(xu + off), it, yl);
+        }
+        y4 += nbs * QK_K;
+    }
+
+    const float g = iq4xs_id_reduce((float4)(sumg[0], sumg[1], sumg[2], sumg[3]), (float4)(sumg[4], sumg[5], sumg[6], sumg[7]), nbs);
+    const float u = iq4xs_id_reduce((float4)(sumu[0], sumu[1], sumu[2], sumu[3]), (float4)(sumu[4], sumu[5], sumu[6], sumu[7]), nbs);
+
+    const uint lane = get_sub_group_local_id();
+    const int r = first_row + (int)(((lane & 1u) << 2) | (lane & 2u) | ((lane >> 2) & 1u));
+    if (ix == 0 && r < ne01) {
+        dst_f32[r] = moe_glu_apply(glu_op, g, u);
+    }
+}
+#endif

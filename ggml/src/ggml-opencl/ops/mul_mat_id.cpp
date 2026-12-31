@@ -399,6 +399,8 @@ void ggml_cl_load_kernels_mul_mat_id(ggml_backend_opencl_context * backend_ctx) 
         CL_CHECK((backend_ctx->mul_mat_id.kernel_mul_mv_id_iq4_xs_f32 = clCreateKernel(prog, "kernel_mul_mv_id_iq4_xs_f32", &err), err));
         backend_ctx->mul_mat_id.kernel_gemm_moe_iq4_xs_f32_aos = clCreateKernel(prog, "kernel_gemm_moe_iq4_xs_f32_aos", &err);
         if (err != CL_SUCCESS) { backend_ctx->mul_mat_id.kernel_gemm_moe_iq4_xs_f32_aos = nullptr; }
+        backend_ctx->mul_mat_id.kernel_mul_mv_id_iq4_xs_f32_glu2 = clCreateKernel(prog, "kernel_mul_mv_id_iq4_xs_f32_glu2", &err);
+        if (err != CL_SUCCESS) { backend_ctx->mul_mat_id.kernel_mul_mv_id_iq4_xs_f32_glu2 = nullptr; }
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }

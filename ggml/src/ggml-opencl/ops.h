@@ -1165,6 +1165,7 @@ struct ggml_opencl_mul_mat_id_kernels {
     cl_kernel kernel_gemm_moe_q8_1_dp4a_q50;
     cl_kernel kernel_gemm_moe_q8_1_dp4a_q5k;
     cl_kernel kernel_gemv_moe_q5_k_f32_ns;
+    cl_kernel kernel_gemv_moe_q5_k_f32_ns_glu2 = nullptr;
     cl_kernel kernel_gemm_moe_q5_k_f32_ns;
     cl_kernel kernel_gemv_moe_q6_k_f32_ns;
     cl_kernel kernel_gemm_moe_q6_k_f32_ns;
@@ -1220,6 +1221,7 @@ struct ggml_opencl_mul_mat_id_kernels {
     cl_kernel kernel_mul_mv_id_q8_0_f32;
     cl_kernel kernel_mul_mv_id_q8_0_f32_flat;
     cl_kernel kernel_mul_mv_id_iq4_xs_f32 = nullptr;
+    cl_kernel kernel_mul_mv_id_iq4_xs_f32_glu2 = nullptr;
     // built from the dense mul_mv_<type>_f32 programs (same file, same options)
     cl_kernel kernel_mul_mv_id_iq2_xxs_f32 = nullptr;
     cl_kernel kernel_mul_mv_id_iq2_xs_f32  = nullptr;
