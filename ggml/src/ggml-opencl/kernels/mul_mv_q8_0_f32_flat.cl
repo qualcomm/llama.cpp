@@ -205,84 +205,56 @@ kernel void kernel_mul_mv_q8_0_f32_flat(
     }
 }
 
-// Wide variant for single-column GEMV over a large flat q8_0 weight (a vocab-scale lm_head that
-// is past the transposed layout's image limit). Each lane reads 16 quants (one 16-byte load)
-// per row per block and 2 lanes share a block, against 8 quants and 4 lanes above; a subgroup
-// covers 8 rows so the activation slice in registers is reused 8 times. Same flat SoA layout
-// and argument list as kernel_mul_mv_q8_0_f32_flat; the host grid uses 8 rows per subgroup.
-#define N_R0_Q8_0_W16 8
+#ifdef ADRENO_GPU
+// Single column, 4 rows per workgroup of one subgroup. Each lane reads 16 quants of a row at
+// a time, 2 lanes share a block, and the activation comes from an image.
+#define ROW_Q8_0(acc, r) { \
+    const uint   b  = blk0 + (r)*nb + ib; \
+    const float16 qv = convert_float16(vload16(b*2 + il, src0_q)); \
+    acc += (dot(qv.s0123, y.s0123) + dot(qv.s4567, y.s4567) + \
+            dot(qv.s89ab, y.s89ab) + dot(qv.scdef, y.scdef)) * (float)src0_d[b]; }
 
-#ifdef INTEL_GPU
-REQD_SUBGROUP_SIZE_16
-#elif defined (ADRENO_GPU)
 REQD_SUBGROUP_SIZE_64
-#endif
-kernel void kernel_mul_mv_q8_0_f32_flat_w16(
+kernel void kernel_mul_mv_q8_0_f32_flat_r4(
     global char * src0_q,
     global half * src0_d,
-    global char * src1,
-    ulong         offset1,
-    global char * dst,
+    __read_only image1d_buffer_t src1,
+    global float * dst,
     ulong         offsetd,
     int           ne00,
-    int           ne01,
-    ulong         nb01,
-    ulong         nb02,
-    ulong         nb03,
-    int           ne12,
-    ulong         nb11,
-    ulong         nb12,
-    ulong         nb13,
-    int           ne0,
-    int           ne1,
-    int           r2,
-    int           r3
+    int           ne01
 ) {
-    src1 = (global char*)((global char*)src1 + offset1);
-    dst  = (global char*)((global char*)dst  + offsetd);
+    dst = (global float *)((global char *)dst + offsetd);
 
-    const int nb = ne00/QK8_0;
+    const uint nb = ne00/QK8_0;
 
-    const int r1 = get_group_id(1);
-    const int im = get_group_id(2);
+    // the last group slides back over rows the previous one also stores (same values)
+    const uint first_row = min((int)get_group_id(0)*4, ne01 - 4);
+    const uint blk0      = first_row*nb;
 
-    int first_row = (get_group_id(0)*N_SG_Q8_0 + get_sub_group_id()) * N_R0_Q8_0_W16;
-    // the padded tail slides back over rows another subgroup also stores (same values)
-    first_row = min(first_row, max(ne01 - N_R0_Q8_0_W16, 0));
+    const uint ix = get_sub_group_local_id()/2;
+    const uint il = get_sub_group_local_id()%2;
 
-    const uint i12 = im%ne12;
-    const uint i13 = im/ne12;
-
-    global float * y = (global float *) (src1 + r1*nb11 + i12*nb12 + i13*nb13);
-
-    // block index of row first_row in the flat q / d planes
-    const ulong blk0 = ((ulong)first_row*nb01 + (i12/r2)*nb02 + (i13/r3)*nb03) / 34;
-    const ulong bpr  = nb01 / 34; // blocks per row
-
-    const int ix = get_sub_group_local_id()/2;   // block slot, 0..N_SIMDWIDTH/2-1
-    const int il = get_sub_group_local_id()%2;   // which 16 quants of the block
-
-    float sumf[N_R0_Q8_0_W16];
-    for (int r = 0; r < N_R0_Q8_0_W16; ++r) {
-        sumf[r] = 0.f;
+    float4 sumf = 0.f;
+    for (uint ib = ix; ib < nb; ib += N_SIMDWIDTH/2) {
+        const int p = (ib*2 + il)*4;
+        const float16 y = (float16)(read_imagef(src1, p), read_imagef(src1, p + 1),
+                                    read_imagef(src1, p + 2), read_imagef(src1, p + 3));
+        ROW_Q8_0(sumf.s0, 0);
+        ROW_Q8_0(sumf.s1, 1);
+        ROW_Q8_0(sumf.s2, 2);
+        ROW_Q8_0(sumf.s3, 3);
     }
 
-    for (int ib = ix; ib < nb; ib += N_SIMDWIDTH/2) {
-        const float16 yl = vload16(0, y + ib*QK8_0 + il*16);
-        for (int r = 0; r < N_R0_Q8_0_W16; ++r) {
-            const ulong b = blk0 + r*bpr + ib;
-            const float16 qv = convert_float16(vload16(0, src0_q + b*QK8_0 + il*16));
-            float s = dot(qv.s0123, yl.s0123) + dot(qv.s4567, yl.s4567)
-                    + dot(qv.s89ab, yl.s89ab) + dot(qv.scdef, yl.scdef);
-            sumf[r] += s * (float)src0_d[b];
-        }
-    }
+    const float4 tot = (float4)(
+        sub_group_reduce_add(sumf.s0),
+        sub_group_reduce_add(sumf.s1),
+        sub_group_reduce_add(sumf.s2),
+        sub_group_reduce_add(sumf.s3)
+    );
 
-    global float * dst_f32 = (global float *) dst + (ulong)im*ne0*ne1 + (ulong)r1*ne0;
-    for (int r = 0; r < N_R0_Q8_0_W16; ++r) {
-        const float tot = sub_group_reduce_add(sumf[r]);
-        if (get_sub_group_local_id() == 0 && first_row + r < ne01) {
-            dst_f32[first_row + r] = tot;
-        }
+    if (get_sub_group_local_id() == 0) {
+        vstore4(tot, 0, dst + first_row);
     }
 }
+#endif
