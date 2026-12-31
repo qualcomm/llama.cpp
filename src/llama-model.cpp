@@ -1902,8 +1902,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    // RAM to leave free when a lazy tensor is read ahead, a small margin is enough because these pages can be reclaimed
+    constexpr size_t lazy_ahead_margin = 1024ull*1024*1024;
+
     // resolve AUTO on systems without mmap support (e.g. iGPUs): fall back to OFF unless mmap is in use; see #28160, #31943
-    if (ml.lazy.mode == LLAMA_LAZY_MODE_AUTO && !ml.use_mmap) {
+    // or unless the model fits in the available RAM, then the lazy tensors are read ahead after loading
+    if (ml.lazy.mode == LLAMA_LAZY_MODE_AUTO && !ml.use_mmap && ml.n_bytes + lazy_ahead_margin > llama_get_memory_available()) {
         for (const auto & dev : devices) {
             ggml_backend_dev_props props;
             ggml_backend_dev_get_props(dev.dev, &props);
@@ -2229,8 +2233,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         const size_t n_avail = llama_get_memory_available();
 
         // the available RAM includes the page cache that the mapped weights need
-        // a small margin is enough, the pages read ahead can be reclaimed
-        if (n_bytes + n_bytes_mapped + 1024ull*1024*1024 <= n_avail) {
+        if (n_bytes + n_bytes_mapped + lazy_ahead_margin <= n_avail) {
             const int64_t t_start_us = ggml_time_us();
 
             constexpr size_t n_step = 256ull*1024*1024;
