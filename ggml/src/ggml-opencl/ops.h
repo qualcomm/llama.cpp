@@ -766,6 +766,7 @@ struct ggml_opencl_mul_mat_kernels {
     cl_kernel kernel_gemv_noshuffle_q8_0_f32_splitk;
     cl_kernel kernel_gemv_noshuffle_q8_0_f32_mc;
     cl_kernel kernel_gemv_noshuffle_q8_0_f32_glu = nullptr;
+    cl_kernel kernel_gemv_noshuffle_q8_0_f32_r4 = nullptr;
     cl_kernel kernel_gemm_noshuffle_q1_0_f32;
     cl_kernel kernel_gemv_noshuffle_q1_0_f32;
     cl_kernel kernel_gemv_noshuffle_q1_0_f32_nsg1;
