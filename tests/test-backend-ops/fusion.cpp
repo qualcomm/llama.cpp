@@ -1534,6 +1534,10 @@ struct test_snake_fuse : public test_case {
 //   rms_scale:  the gated delta net's q/k l2 norm, rms_norm then scale, over a strided view
 //   gdn_gate:   gate = softplus(alpha + dt) * a and beta = sigmoid(beta), both views of one matmul output
 //   shexp_gate: routed + shared * sigmoid(shared gate)
+//   shexp_dot:  the same with the gate = one row of f32 weights * x
+//   conv_step:  the delta net's conv state moved up by the new column, conv, silu, and the q/k l2 norms
+//   hc_down:    q8_0 down/inject projection, then scale_silu
+//   hc_pre:     q8_0 gate projection, then DSV4_HC_PRE gated by it
 struct test_qwen4exp_chain : public test_case {
     const std::string mode;
     const int64_t n_tokens;
@@ -1545,6 +1549,11 @@ struct test_qwen4exp_chain : public test_case {
 
     std::string vars() override {
         return VARS_TO_STR2(mode, n_tokens);
+    }
+
+    double max_nmse_err() override {
+        // the hc_down and hc_pre chains start with q8_0 matrix multiplications
+        return mode == "hc_down" || mode == "hc_pre" ? 5e-4 : 1e-7;
     }
 
     bool run_whole_graph() override { return true; }
@@ -1592,6 +1601,63 @@ struct test_qwen4exp_chain : public test_case {
             ggml_tensor * g = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, T);
             ggml_set_name(g, "g");
             out = ggml_add(ctx, routed, ggml_mul(ctx, shared, ggml_sigmoid(ctx, g)));
+        } else if (mode == "shexp_dot") {
+            ggml_tensor * routed = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, T);
+            ggml_set_name(routed, "routed");
+            ggml_tensor * shared = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, T);
+            ggml_set_name(shared, "shared");
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, T);
+            ggml_set_name(x, "x");
+            ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 1);
+            ggml_set_name(w, "w");
+            out = ggml_add(ctx, routed, ggml_mul(ctx, shared, ggml_sigmoid(ctx, ggml_mul_mat(ctx, w, x))));
+        } else if (mode == "conv_step") {
+            const int64_t C  = 8192;
+            const int64_t Hk = 16;
+            ggml_tensor * cell = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3 * C);
+            ggml_set_name(cell, "cell");
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C + 4096, T);
+            ggml_set_name(x, "x");
+            ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, C);
+            ggml_set_name(w, "w");
+            ggml_tensor * xv   = ggml_view_2d(ctx, x, C, T, x->nb[1], 0);
+            ggml_tensor * cat  = ggml_concat(ctx, ggml_reshape_2d(ctx, cell, 3, C), ggml_transpose(ctx, xv), 0);
+            ggml_tensor * last = ggml_view_2d(ctx, cat, 3, C, cat->nb[1], T * ggml_element_size(cat));
+            ggml_tensor * st   = ggml_cpy(ctx, last, ggml_view_1d(ctx, cell, 3 * C, 0));
+            if (gf) {
+                ggml_build_forward_expand(gf, st);
+            }
+            ggml_tensor * u = ggml_silu(ctx, ggml_ssm_conv(ctx, cat, w));
+            ggml_tensor * n[2];
+            for (int i = 0; i < 2; ++i) {
+                n[i] = ggml_view_3d(ctx, u, 128, Hk, T, ggml_row_size(u->type, 128), u->nb[1], i * Hk * ggml_row_size(u->type, 128));
+                n[i] = ggml_scale(ctx, ggml_rms_norm(ctx, n[i], 1e-6f / 128), 1.0f / sqrtf(128.0f));
+                if (gf) {
+                    ggml_build_forward_expand(gf, n[i]);
+                }
+            }
+            out = ggml_concat(ctx, ggml_reshape_1d(ctx, ggml_cont(ctx, n[0]), 128 * Hk * T), ggml_reshape_1d(ctx, ggml_cont(ctx, n[1]), 128 * Hk * T), 0);
+            out = ggml_concat(ctx, out, ggml_reshape_1d(ctx, u, C * T), 0);
+            out = ggml_concat(ctx, out, st, 0);
+        } else if (mode == "hc_down") {
+            ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 8192, 260);
+            ggml_set_name(w, "w");
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8192, T);
+            ggml_set_name(x, "x");
+            ggml_tensor * s  = ggml_scale(ctx, ggml_mul_mat(ctx, w, x), 0.25f);
+            ggml_tensor * lo = ggml_view_2d(ctx, s, 256, T, s->nb[1], 0);
+            if (!ggml_is_contiguous(lo)) {
+                lo = ggml_cont(ctx, lo);
+            }
+            out = ggml_concat(ctx, ggml_silu(ctx, lo), ggml_sigmoid(ctx, ggml_view_2d(ctx, s, 4, T, s->nb[1], 256 * ggml_element_size(s))), 0);
+        } else if (mode == "hc_pre") {
+            ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 256, 8192);
+            ggml_set_name(w, "w");
+            ggml_tensor * u = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, T);
+            ggml_set_name(u, "u");
+            ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2048, 4, T);
+            ggml_set_name(x, "x");
+            out = ggml_dsv4_hc_pre_gated(ctx, x, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w, u), 2048, 4, T), 0.25f);
         } else {
             GGML_ABORT("unknown mode");
         }
@@ -5375,7 +5441,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     }
 
     // qwen4exp decode chains
-    for (const char * mode : { "scale_silu", "rms_scale", "gdn_gate", "shexp_gate" }) {
+    for (const char * mode : { "scale_silu", "rms_scale", "gdn_gate", "shexp_gate", "shexp_dot", "conv_step", "hc_down", "hc_pre" }) {
         for (int64_t n_tokens : { 1, 3 }) {
             test_cases.emplace_back(new test_qwen4exp_chain(mode, n_tokens));
         }
