@@ -1170,6 +1170,7 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     if (const char * env = getenv("GGML_OPENCL_FUSE_MOE_GLU_MXFP4")) {
         backend_ctx->fuse_moe_glu_mxfp4 = atoi(env) != 0;
     }
+    backend_ctx->fuse_moe_glu2 = backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E;
     if (const char * env = getenv("GGML_OPENCL_FUSE_MOE_GLU2")) {
         backend_ctx->fuse_moe_glu2 = atoi(env) != 0;
     }
@@ -5843,7 +5844,7 @@ static void ggml_backend_opencl_exec_graph_nodes(ggml_backend_t backend, ggml_cg
         // one q4_K MoE GEMV with the GLU folded into the epilogue. This is the shape most
         // MoE models emit (qwen3-moe, granite-moe, olmoe); the arm above handles the
         // merged gate_up weight. q4_K decode only, byte-identical to the per-op path.
-        // Default OFF - it measures as a loss on X2; opt in with GGML_OPENCL_FUSE_MOE_GLU2=1.
+        // Default on the X2E, GGML_OPENCL_FUSE_MOE_GLU2=0/1 overrides.
         if (backend_ctx->fuse_moe_glu2 && !backend_ctx->disable_fusion &&
             ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU })) {
             ggml_cl_mul_mat_id_q4_k_glu2_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);

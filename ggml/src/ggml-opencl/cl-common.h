@@ -1115,12 +1115,8 @@ struct ggml_backend_opencl_context {
     bool f16_mrow = true;            // opt-out GGML_OPENCL_F16_MROW=0 (multi-row-per-WG f16 decode GEMV for attn proj + lm_head)
     int  f16_mrow_rpt = 1;           // GGML_OPENCL_F16_MROW_RPT={1,2,4} rows-per-subgroup register blocking for the mrow GEMV
     bool fuse_moe_glu = true;        // opt-out GGML_OPENCL_FUSE_MOE_GLU=0 (byte-identical combined gate_up MoE GEMV + GLU, q4_K)
-    // Separate gate/up MoE GEMV + GLU (q4_K). Correct and numerically clean, but a
-    // measured LOSS on X2: Qwen3-30B-A3B tg128 36.08 -> 34.93 (-3.2%, arms disjoint),
-    // granite-3.0-3b-a800m neutral (95.3 vs 95.1). Folding both projections into one
-    // workgroup halves the workgroup count while doubling the register and local-memory
-    // footprint per thread, and that occupancy loss outweighs the saved intermediate
-    // traffic. Kept opt-in (GGML_OPENCL_FUSE_MOE_GLU2=1) pending a split-work variant.
+    // Separate gate/up MoE GEMV + GLU (q4_K). Default on the X2E, GGML_OPENCL_FUSE_MOE_GLU2=0/1
+    // overrides. X2-90 tg with contiguous K chunks: Qwen3-30B-A3B +6%, Qwen3.5-35B-A3B +13%.
     bool fuse_moe_glu2 = false;
     bool fuse_moe_glu_mxfp4 = true;  // opt-out GGML_OPENCL_FUSE_MOE_GLU_MXFP4=0 (byte-identical separate gate/up + bias + swiglu_oai MoE GEMV, gpt-oss mxfp4)
     bool fuse_moe_bias_glu = true;   // opt-out GGML_OPENCL_FUSE_MOE_BIAS_GLU=0 (fold both add_id bias passes into swiglu_oai on the MoE prefill path, gpt-oss)

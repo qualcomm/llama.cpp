@@ -9753,9 +9753,10 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
             }
 
             // single column over a vocab-scale flat q8_0 weight (lm_head past the transposed
-            // layout's image limit): 16-byte loads, 8 rows per subgroup. Opt-in for now:
-            // GGML_OPENCL_Q8_FLAT_W16=1.
-            static const bool q8_flat_w16 = ggml_cl_env_int("GGML_OPENCL_Q8_FLAT_W16", 0) != 0;
+            // layout's image limit): 16-byte loads, 8 rows per subgroup. Default on the X2E,
+            // GGML_OPENCL_Q8_FLAT_W16=0/1 overrides.
+            static const bool q8_flat_w16 = ggml_cl_env_int("GGML_OPENCL_Q8_FLAT_W16",
+                backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ? 1 : 0) != 0;
             if (q8_flat_w16 && backend_ctx->gpu_family == ADRENO && ne11 == 1 && ne01 >= 8192 &&
                 backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat_w16 != nullptr) {
                 kernel = backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat_w16;
