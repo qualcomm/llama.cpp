@@ -5348,12 +5348,20 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
 
     // separate gate/up MoE FFN + GLU (qwen3-moe / granite-moe shape)
     for (int bs : {1, 4, 512}) {
-        for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K}) {
+        for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_IQ4_XS}) {
             test_cases.emplace_back(new test_mul_mat_id_glu_fusion(type_a, GGML_TYPE_F32, 128, 8, 768, bs, 2048));
         }
     }
     for (ggml_glu_op glu_op : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU, GGML_GLU_OP_REGLU}) {
         test_cases.emplace_back(new test_mul_mat_id_glu_fusion(GGML_TYPE_Q4_K, GGML_TYPE_F32, 32, 4, 512, 1, 1536, glu_op));
+    }
+    // rows that are not a multiple of the workgroup, short and long rows
+    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_IQ4_XS}) {
+        for (int64_t k : {256, 512, 768, 1024, 2048, 4096}) {
+            test_cases.emplace_back(new test_mul_mat_id_glu_fusion(type_a, GGML_TYPE_F32, 16, 4, 512, 1, k));
+            test_cases.emplace_back(new test_mul_mat_id_glu_fusion(type_a, GGML_TYPE_F32, 16, 4, 77, 1, k));
+        }
+        test_cases.emplace_back(new test_mul_mat_id_glu_fusion(type_a, GGML_TYPE_F32, 256, 8, 512, 1, 2048));
     }
 
     // qwen4exp decode chains
