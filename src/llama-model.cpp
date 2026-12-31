@@ -1908,8 +1908,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    // RAM to leave free when a lazy tensor is read ahead, a small margin is enough because these pages can be reclaimed
+    constexpr size_t lazy_ahead_margin = 1024ull*1024*1024;
+
     // resolve AUTO on systems without mmap support (e.g. iGPUs): fall back to OFF unless mmap is in use; see #28160, #31943
-    if (ml.lazy.mode == LLAMA_LAZY_MODE_AUTO && !ml.use_mmap) {
+    // or unless the model fits in the available RAM, then the lazy tensors are read ahead after loading
+    if (ml.lazy.mode == LLAMA_LAZY_MODE_AUTO && !ml.use_mmap && ml.n_bytes + lazy_ahead_margin > llama_get_memory_available()) {
         for (const auto & dev : devices) {
             ggml_backend_dev_props props;
             ggml_backend_dev_get_props(dev.dev, &props);
@@ -2083,6 +2087,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     //     across disjoint ranges of a file (see get_mapping_ranges)
     pimpl->ctxs_bufs.reserve(ml.ctx_map.size() * ml.files.size());
 
+    size_t n_bytes_mapped = 0; // weights used from the page cache, without the lazy tensors
+
     for (auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
         ggml_backend_buffer_type_t buft = ctx_key.buft;
         ggml_context * ctx = ctx_ptr.get();
@@ -2134,6 +2140,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                         throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
                     }
                     bufs.emplace_back(buf);
+                    if (!ctx_key.lazy) {
+                        n_bytes_mapped += range.last - range.first;
+                    }
                 }
             }
         } else {
@@ -2230,6 +2239,29 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         for (size_t idx = 0; idx < ml.mappings.size(); idx++) {
             pimpl->mapping_paths.emplace_back(ml.files.at(idx)->path());
             pimpl->mappings.emplace_back(std::move(ml.mappings[idx]));
+        }
+    }
+
+    // read the lazy tensor ahead if it fits in the RAM that is left: an idle disk makes the row reads of each token slow
+    // after the upload of the other weights, which would push it out of the page cache
+    if (ml.lazy.mode == LLAMA_LAZY_MODE_AUTO && can_prefetch.count(per_layer_tok_embd)) {
+        const size_t n_bytes = ggml_nbytes(per_layer_tok_embd);
+        const size_t n_avail = llama_get_memory_available();
+
+        // the available RAM includes the page cache that the mapped weights need
+        if (n_bytes + n_bytes_mapped + lazy_ahead_margin <= n_avail) {
+            const int64_t t_start_us = ggml_time_us();
+
+            constexpr size_t n_step = 256ull*1024*1024;
+            for (size_t offs = 0; offs < n_bytes; offs += n_step) {
+                llama_prefetch({ { (const char *) per_layer_tok_embd->data + offs, std::min(n_step, n_bytes - offs) } });
+            }
+
+            LLAMA_LOG_INFO("%s: read '%s' ahead in %.2f s (%zu MiB, use --lazy-mode on to skip)\n", __func__,
+                    per_layer_tok_embd->name, (ggml_time_us() - t_start_us)/1e6, n_bytes/1024/1024);
+        } else {
+            LLAMA_LOG_INFO("%s: '%s' is read on demand (%zu MiB and %zu MiB of mapped weights, %zu MiB of RAM available)\n", __func__,
+                    per_layer_tok_embd->name, n_bytes/1024/1024, n_bytes_mapped/1024/1024, n_avail/1024/1024);
         }
     }
 
