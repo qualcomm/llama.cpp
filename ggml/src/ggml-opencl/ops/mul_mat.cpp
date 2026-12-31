@@ -1015,6 +1015,11 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
         if (err != CL_SUCCESS) { backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat_r4 = nullptr; }
         backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat_r4_silu = clCreateKernel(prog, "kernel_mul_mv_q8_0_f32_flat_r4_silu", &err);
         if (err != CL_SUCCESS) { backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat_r4_silu = nullptr; }
+        for (int n = 2; n <= 4; ++n) {
+            const std::string name = "kernel_mul_mv_q8_0_f32_flat_r4_mc" + std::to_string(n);
+            cl_kernel k = clCreateKernel(prog, name.c_str(), &err);
+            backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat_r4_mc[n] = err == CL_SUCCESS ? k : nullptr;
+        }
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -4848,11 +4853,17 @@ static void ggml_cl_mv_iq_aos_f32(ggml_backend_t backend, const ggml_tensor * sr
 }
 
 #ifdef GGML_OPENCL_SOA_Q
-// Single-column GEMV on a flat q8_0 weight, activation read through an image.
+// GEMV of 1..4 columns on a flat q8_0 weight, activation read through an image.
 // With silu, dst is the SCALE of the product and silu the SILU over its first rows.
 static bool ggml_cl_mv_q8_0_flat_r4(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src0, const ggml_tensor * src1,
                                     ggml_tensor * dst, ggml_tensor_extra_cl_q8_0 * extra0_q8_0, const ggml_tensor * silu = nullptr) {
-    cl_kernel kernel = silu ? backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat_r4_silu : backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat_r4;
+    const int n_cols = src1->ne[1];
+    if (n_cols > (silu ? 1 : 4)) {
+        return false;
+    }
+    cl_kernel kernel = silu       ? backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat_r4_silu :
+                       n_cols > 1 ? backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat_r4_mc[n_cols] :
+                                    backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat_r4;
     ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *)src1->extra;
     ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *)dst->extra;
     const cl_ulong offset1 = extra1->offset + src1->view_offs;
@@ -4861,19 +4872,19 @@ static bool ggml_cl_mv_q8_0_flat_r4(ggml_backend_opencl_context * backend_ctx, c
     const int ne01 = src0->ne[1];
 
     if (kernel == nullptr || src1->type != GGML_TYPE_F32 || src1->nb[0] != sizeof(float) ||
-        ggml_nelements(src1) != ne00 || src0->ne[2] != 1 || src0->ne[3] != 1 || ne01 < 4 ||
-        offset1 % backend_ctx->alignment != 0 || (size_t)ne00/4 > backend_ctx->image_max_buffer_size) {
+        ggml_nelements(src1) != (int64_t)ne00*n_cols || !ggml_is_contiguous(src1) || src0->ne[2] != 1 || src0->ne[3] != 1 || ne01 < 4 ||
+        offset1 % backend_ctx->alignment != 0 || (size_t)ne00*n_cols/4 > backend_ctx->image_max_buffer_size) {
         return false;
     }
 
     cl_int err;
-    cl_buffer_region region = { (size_t)offset1, ne00*sizeof(float) };
+    cl_buffer_region region = { (size_t)offset1, ne00*n_cols*sizeof(float) };
     cl_mem src1_sub = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
     CL_CHECK(err);
     cl_image_format format = { CL_RGBA, CL_FLOAT };
     cl_image_desc desc = {};
     desc.image_type  = CL_MEM_OBJECT_IMAGE1D_BUFFER;
-    desc.image_width = ne00/4;
+    desc.image_width = (size_t)ne00*n_cols/4;
     desc.buffer      = src1_sub;
     cl_mem src1_img = clCreateImage(backend_ctx->context, CL_MEM_READ_ONLY, &format, &desc, NULL, &err);
     CL_CHECK(err);
@@ -9833,11 +9844,11 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
                 }
             }
 
-            // single column: 4 rows per workgroup, activation through an image. Default on the X2E,
-            // GGML_OPENCL_Q8_FLAT_R4=0/1 overrides.
+            // up to 4 columns: 4 rows per workgroup, activation through an image. One column: default on
+            // the X2E, GGML_OPENCL_Q8_FLAT_R4=0/1 overrides; 2..4 columns: see ggml_cl_q8_0_r4_mc.
             static const bool q8_flat_r4 = ggml_cl_env_int("GGML_OPENCL_Q8_FLAT_R4",
                 backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ? 1 : 0) != 0;
-            if (q8_flat_r4 && ggml_cl_mv_q8_0_flat_r4(backend_ctx, src0, src1, dst, extra0_q8_0)) {
+            if ((ne11 == 1 ? q8_flat_r4 : ggml_cl_q8_0_r4_mc(backend_ctx)) && ggml_cl_mv_q8_0_flat_r4(backend_ctx, src0, src1, dst, extra0_q8_0)) {
                 return;
             }
 

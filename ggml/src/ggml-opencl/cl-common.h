@@ -3602,6 +3602,8 @@ bool ggml_cl_iq3s_is_split(const ggml_backend_opencl_context * backend_ctx, cons
 bool ggml_cl_iq3xxs_is_split(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t);
 bool ggml_cl_iq4xs_is_split(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t);
 bool ggml_cl_mc_gemv_ok(const ggml_backend_opencl_context * backend_ctx);
+// q8_0 weight times 2..4 columns with the kernels that take 4 rows per lane (kernel_*_r4_mc<n>)
+bool ggml_cl_q8_0_r4_mc(const ggml_backend_opencl_context * backend_ctx);
 bool ggml_cl_q2_0_is_trans(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
 bool ggml_cl_q2k_is_split(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t);
 bool ggml_cl_q3k_is_split(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t);

@@ -817,6 +817,14 @@ bool ggml_cl_mc_gemv_ok(const ggml_backend_opencl_context * backend_ctx) {
     return !adreno_art_compiler_quirks(backend_ctx);
 }
 
+// Default on the X1E, X2E and A8X, GGML_OPENCL_Q8_R4_MC=0/1 forces it.
+bool ggml_cl_q8_0_r4_mc(const ggml_backend_opencl_context * backend_ctx) {
+    static const int env = ggml_cl_env_int("GGML_OPENCL_Q8_R4_MC", -1);
+    return env >= 0 ? env != 0 : backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E ||
+                                 backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ||
+                                 backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X;
+}
+
 
 // Same contract as ggml_cl_iq4xs_is_split: the conversion and every consumer
 // share ONE predicate so they cannot disagree about the layout of a tensor.

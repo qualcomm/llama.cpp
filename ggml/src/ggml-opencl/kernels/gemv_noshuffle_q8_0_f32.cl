@@ -324,6 +324,85 @@ __kernel void kernel_gemv_noshuffle_q8_0_f32_r4(
     }
 }
 
+// The same for NC = 2..4 activation columns: every weight texel is read once. A workgroup has n_lane
+// lanes along the rows and splits K over the rest, so that a narrow weight still fills the device.
+#define Q8_R4_COL(acc, c, j) { \
+    const float4 y = read_imagef(src1, (c) * (ne00 / 4) + k * 8 + j); \
+    acc += (float4)(dot(w0, y), dot(w1, y), dot(w2, y), dot(w3, y)); }
+
+#define Q8_R4_MC_ACC(j, NC) { \
+    const uint4  w  = read_imageui(src0_q, (row + (k * 8 + j) * M) / 4); \
+    const float4 w0 = convert_float4(as_char4(w.s0)), w1 = convert_float4(as_char4(w.s1)); \
+    const float4 w2 = convert_float4(as_char4(w.s2)), w3 = convert_float4(as_char4(w.s3)); \
+    Q8_R4_COL(a0, 0, j) Q8_R4_COL(a1, 1, j) \
+    if (NC > 2) Q8_R4_COL(a2, 2, j) \
+    if (NC > 3) Q8_R4_COL(a3, 3, j) }
+
+#define Q8_R4_MC_KERNEL(NC) \
+__kernel void kernel_gemv_noshuffle_q8_0_f32_r4_mc##NC( \
+        __read_only  image1d_buffer_t src0_q,   /* quantized A, RGBA */ \
+        global half  * src0_d,                  /* A scales */ \
+        __read_only  image1d_buffer_t src1,     /* B */ \
+        global float * dst, \
+        ulong offsetd, \
+        int ne00,                               /* K */ \
+        int ne01,                               /* M */ \
+        int n_lane) \
+{ \
+    const int lid  = get_local_id(0); \
+    const int lane = lid % n_lane; \
+    const int nkp  = get_local_size(0) / n_lane;    /* parts of K */ \
+    const int kp   = lid / n_lane; \
+    const int M    = ne01; \
+    const int row0 = (get_group_id(0) * n_lane + lane) * 4; \
+    const int row  = min(row0, M - 4);          /* the grid is padded: read a valid row, guard the store */ \
+\
+    float4 s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f; \
+    for (int k = kp; k < ne00 / QK8_0; k += nkp) { \
+        float4 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f; \
+        Q8_R4_MC_ACC(0, NC) Q8_R4_MC_ACC(1, NC) Q8_R4_MC_ACC(2, NC) Q8_R4_MC_ACC(3, NC) \
+        Q8_R4_MC_ACC(4, NC) Q8_R4_MC_ACC(5, NC) Q8_R4_MC_ACC(6, NC) Q8_R4_MC_ACC(7, NC) \
+        const float4 d = convert_float4(vload4(0, src0_d + row + k * M)); \
+        s0 += a0 * d; \
+        s1 += a1 * d; \
+        if (NC > 2) s2 += a2 * d; \
+        if (NC > 3) s3 += a3 * d; \
+    } \
+\
+    __local float4 lm[256 * NC]; \
+    lm[lid * NC + 0] = s0; \
+    lm[lid * NC + 1] = s1; \
+    if (NC > 2) lm[lid * NC + 2] = s2; \
+    if (NC > 3) lm[lid * NC + 3] = s3; \
+    barrier(CLK_LOCAL_MEM_FENCE); \
+    if (kp == 0 && row0 < M) { \
+        for (int i = lid + n_lane; i < (int)get_local_size(0); i += n_lane) { \
+            s0 += lm[i * NC + 0]; \
+            s1 += lm[i * NC + 1]; \
+            if (NC > 2) s2 += lm[i * NC + 2]; \
+            if (NC > 3) s3 += lm[i * NC + 3]; \
+        } \
+        global float * o = (global float *)((global char *)dst + offsetd) + row; \
+        vstore4(s0, 0, o); \
+        vstore4(s1, 0, o + M); \
+        if (NC > 2) vstore4(s2, 0, o + 2 * M); \
+        if (NC > 3) vstore4(s3, 0, o + 3 * M); \
+    } \
+}
+
+#ifdef ADRENO_GPU
+REQD_SUBGROUP_SIZE_64
+#endif
+Q8_R4_MC_KERNEL(2)
+#ifdef ADRENO_GPU
+REQD_SUBGROUP_SIZE_64
+#endif
+Q8_R4_MC_KERNEL(3)
+#ifdef ADRENO_GPU
+REQD_SUBGROUP_SIZE_64
+#endif
+Q8_R4_MC_KERNEL(4)
+
 // The gate projection of a hyper connection with the gated sum that follows it, for one token:
 //   g = A*B has n_hc = 4 streams of n_embd rows, dst[i] = scale * sum_h x[h][i] * sigmoid(g[h][i])
 // A workgroup makes 128 values of dst: 32 lanes of 4 rows x 4 streams x 4 parts of K.

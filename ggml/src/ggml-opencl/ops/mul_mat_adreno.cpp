@@ -1795,6 +1795,10 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
         CL_CHECK((backend_ctx->mul_mat.kernel_gemv_noshuffle_q8_0_f32_mc = clCreateKernel(prog, "kernel_gemv_noshuffle_q8_0_f32_mc", &err), err));
         CL_CHECK((backend_ctx->mul_mat.kernel_gemv_noshuffle_q8_0_f32_glu = clCreateKernel(prog, "kernel_gemv_noshuffle_q8_0_f32_glu", &err), err));
         CL_CHECK((backend_ctx->mul_mat.kernel_gemv_noshuffle_q8_0_f32_r4 = clCreateKernel(prog, "kernel_gemv_noshuffle_q8_0_f32_r4", &err), err));
+        for (int n = 2; n <= 4; ++n) {
+            const std::string name = "kernel_gemv_noshuffle_q8_0_f32_r4_mc" + std::to_string(n);
+            CL_CHECK((backend_ctx->mul_mat.kernel_gemv_noshuffle_q8_0_f32_r4_mc[n] = clCreateKernel(prog, name.c_str(), &err), err));
+        }
         CL_CHECK((backend_ctx->mul_mat.kernel_gemv_noshuffle_q8_0_f32_hc_pre = clCreateKernel(prog, "kernel_gemv_noshuffle_q8_0_f32_hc_pre", &err), err));
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
@@ -8082,9 +8086,10 @@ void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
     }
 
     // Multi-column verify GEMV for ne1 2..4, reuses the ne1 == 1 image setup.
-    // Default on for X2E, GGML_OPENCL_Q8_0_MC=0/1 forces it.
+    // Default on for X2E and with ggml_cl_q8_0_r4_mc, GGML_OPENCL_Q8_0_MC=0/1 forces it.
     static const char * q8_mc_env = getenv("GGML_OPENCL_Q8_0_MC");
-    const bool q8_mc = q8_mc_env ? atoi(q8_mc_env) != 0 : backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E;
+    const bool q8_r4_mc = ggml_cl_q8_0_r4_mc(backend_ctx) && M % 4 == 0 && backend_ctx->adreno_wave_size == 64;
+    const bool q8_mc = q8_mc_env ? atoi(q8_mc_env) != 0 : backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || q8_r4_mc;
     const bool use_q8_mc = q8_mc && ne1 >= 2 && ne1 <= 4 && backend_ctx->mul_mat.kernel_gemv_noshuffle_q8_0_f32_mc != nullptr;
 
     if (ne1 == 1 || use_q8_mc) {
@@ -8112,6 +8117,40 @@ void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         img_desc.image_width = K * N / 4;
         img_desc.buffer = b_sub_buf;
         CL_CHECK((b_img = clCreateImage(context, CL_MEM_READ_ONLY, &img_fmt, &img_desc, NULL, &err), err));
+
+        // 2..4 columns with 4 rows per lane
+        if (use_q8_mc && q8_r4_mc) {
+            img_fmt = { CL_RGBA, CL_UNSIGNED_INT32 };
+            memset(&img_desc, 0, sizeof(img_desc));
+            img_desc.image_type  = CL_MEM_OBJECT_IMAGE1D_BUFFER;
+            img_desc.image_width = (size_t)M * K / 16;
+            img_desc.buffer      = extra0_q8_0->q;
+            CL_CHECK(clReleaseMemObject(q_img));
+            CL_CHECK((q_img = clCreateImage(context, CL_MEM_READ_ONLY, &img_fmt, &img_desc, NULL, &err), err));
+
+            // fewer rows per workgroup on narrow weights, to have at least 16 workgroups down to 1024 rows
+            const int    n_lane = M >= 4096 ? 64 : M >= 2048 ? 32 : 16;
+            const size_t n_loc  = 256;
+
+            kernel = backend_ctx->mul_mat.kernel_gemv_noshuffle_q8_0_f32_r4_mc[ne1];
+            CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &q_img));
+            CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_mem),   &extra0_q8_0->d));
+            CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem),   &b_img));
+            CL_CHECK(clSetKernelArg(kernel, 3, sizeof(cl_mem),   &extrad->data_device));
+            CL_CHECK(clSetKernelArg(kernel, 4, sizeof(cl_ulong), &offsetd));
+            CL_CHECK(clSetKernelArg(kernel, 5, sizeof(int),      &ne00));
+            CL_CHECK(clSetKernelArg(kernel, 6, sizeof(int),      &ne01));
+            CL_CHECK(clSetKernelArg(kernel, 7, sizeof(int),      &n_lane));
+
+            size_t lws[] = { n_loc, 1, 1 };
+            size_t gws[] = { (size_t)CEIL_DIV(M, n_lane * 4) * n_loc, 1, 1 };
+            backend_ctx->enqueue_ndrange_kernel(kernel, 3, gws, lws, dst);
+
+            CL_CHECK(clReleaseMemObject(q_img));
+            CL_CHECK(clReleaseMemObject(b_img));
+            CL_CHECK(clReleaseMemObject(b_sub_buf));
+            return;
+        }
 
         if (use_q8_mc) {
             kernel = backend_ctx->mul_mat.kernel_gemv_noshuffle_q8_0_f32_mc;

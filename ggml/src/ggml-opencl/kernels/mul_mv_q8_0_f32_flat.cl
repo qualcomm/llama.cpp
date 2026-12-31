@@ -258,6 +258,69 @@ kernel void kernel_mul_mv_q8_0_f32_flat_r4(
     }
 }
 
+// The same for NC = 2..4 columns: every weight block is read once.
+#define DOT_Q8_0(c) (dot(q0, y0##c) + dot(q1, y1##c) + dot(q2, y2##c) + dot(q3, y3##c))
+
+#define COL_Q8_0(c, i) \
+    const float4 y0##c = read_imagef(src1, p + i*stride),     y1##c = read_imagef(src1, p + i*stride + 1), \
+                 y2##c = read_imagef(src1, p + i*stride + 2), y3##c = read_imagef(src1, p + i*stride + 3);
+
+#define ROW_MC_Q8_0(acc, r, NC) { \
+    const uint   b  = blk0 + (r)*nb + ib; \
+    const char16 qc = vload16(b*2 + il, src0_q); \
+    const float4 q0 = convert_float4(qc.s0123), q1 = convert_float4(qc.s4567); \
+    const float4 q2 = convert_float4(qc.s89ab), q3 = convert_float4(qc.scdef); \
+    acc += (float4)(DOT_Q8_0(0), DOT_Q8_0(1), NC > 2 ? DOT_Q8_0(2) : 0.0f, NC > 3 ? DOT_Q8_0(3) : 0.0f) * (float)src0_d[b]; }
+
+#define STORE_MC_Q8_0(c, s) { \
+    const float4 tot = (float4)(sub_group_reduce_add(a0.s), sub_group_reduce_add(a1.s), \
+                                sub_group_reduce_add(a2.s), sub_group_reduce_add(a3.s)); \
+    if (get_sub_group_local_id() == 0) { \
+        vstore4(tot, 0, dst + c*ne01 + first_row); \
+    } }
+
+#define FLAT_R4_MC_KERNEL(NC) \
+REQD_SUBGROUP_SIZE_64 \
+kernel void kernel_mul_mv_q8_0_f32_flat_r4_mc##NC( \
+    global char * src0_q, \
+    global half * src0_d, \
+    __read_only image1d_buffer_t src1, \
+    global float * dst, \
+    ulong         offsetd, \
+    int           ne00, \
+    int           ne01 \
+) { \
+    dst = (global float *)((global char *)dst + offsetd); \
+\
+    const uint nb     = ne00/QK8_0; \
+    const int  stride = ne00/4; \
+\
+    const uint first_row = min((int)get_group_id(0)*4, ne01 - 4); \
+    const uint blk0      = first_row*nb; \
+\
+    const uint ix = get_sub_group_local_id()/2; \
+    const uint il = get_sub_group_local_id()%2; \
+\
+    float4 a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;  /* row r, component = column */ \
+    for (uint ib = ix; ib < nb; ib += N_SIMDWIDTH/2) { \
+        const int p = (ib*2 + il)*4; \
+        COL_Q8_0(0, 0) COL_Q8_0(1, 1) COL_Q8_0(2, (NC > 2 ? 2 : 0)) COL_Q8_0(3, (NC > 3 ? 3 : 0)) \
+        ROW_MC_Q8_0(a0, 0, NC) \
+        ROW_MC_Q8_0(a1, 1, NC) \
+        ROW_MC_Q8_0(a2, 2, NC) \
+        ROW_MC_Q8_0(a3, 3, NC) \
+    } \
+\
+    STORE_MC_Q8_0(0, s0) \
+    STORE_MC_Q8_0(1, s1) \
+    if (NC > 2) STORE_MC_Q8_0(2, s2) \
+    if (NC > 3) STORE_MC_Q8_0(3, s3) \
+}
+
+FLAT_R4_MC_KERNEL(2)
+FLAT_R4_MC_KERNEL(3)
+FLAT_R4_MC_KERNEL(4)
+
 // The same with the scale and the silu that follow in a hyper connection: dst = scale*A*B + bias,
 // dst_u = silu(dst) over the first n_u rows. ne01 and n_u are multiples of 4.
 REQD_SUBGROUP_SIZE_64
