@@ -201,6 +201,55 @@ __kernel void kernel_gemv_noshuffle_q8_0_f32_splitk(
     }
 }
 
+// 4 rows per lane: the weight image is read as RGBA, one texel = 4 quants of 4 rows, and each
+// lane reads the activation itself. No subgroup ops. M must be a multiple of 4.
+#define Q8_R4_ACC(j) { \
+    const uint4  w = read_imageui(src0_q, (row + (k * 8 + j) * M) / 4); \
+    const float4 y = read_imagef(src1, k * 8 + j); \
+    acc += (float4)(dot(convert_float4(as_char4(w.s0)), y), dot(convert_float4(as_char4(w.s1)), y), \
+                    dot(convert_float4(as_char4(w.s2)), y), dot(convert_float4(as_char4(w.s3)), y)); }
+
+#ifdef ADRENO_GPU
+REQD_SUBGROUP_SIZE_64
+#endif
+__kernel void kernel_gemv_noshuffle_q8_0_f32_r4(
+        __read_only  image1d_buffer_t src0_q,   // quantized A, RGBA
+        global half  * src0_d,                  // A scales
+        __read_only  image1d_buffer_t src1,     // B
+        global float * dst,
+        ulong offsetd,
+        int ne00,                               // K
+        int ne01)                               // M
+{
+    const int lid  = get_local_id(0);
+    const int sgid = get_local_id(1);
+    const int nsg  = get_local_size(1);         // <= 8
+    const int M    = ne01;
+    const int row0 = get_global_id(0) * 4;
+    const int row  = min(row0, M - 4);          // the grid is padded: read a valid row, guard the store
+
+    float4 sum = 0.0f;
+    for (int k = sgid; k < ne00 / QK8_0; k += nsg) {
+        float4 acc = 0.0f;
+        Q8_R4_ACC(0) Q8_R4_ACC(1) Q8_R4_ACC(2) Q8_R4_ACC(3)
+        Q8_R4_ACC(4) Q8_R4_ACC(5) Q8_R4_ACC(6) Q8_R4_ACC(7)
+        sum += acc * convert_float4(vload4(0, src0_d + row + k * M));
+    }
+
+    __local float4 lm[64 * 7];
+    if (sgid > 0) {
+        lm[(sgid - 1) * 64 + lid] = sum;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sgid == 0 && row0 < M) {
+        for (int i = 0; i < nsg - 1; ++i) {
+            sum += lm[i * 64 + lid];
+        }
+        vstore4(sum, 0, (global float *)((global char *)dst + offsetd) + row);
+    }
+}
+#undef Q8_R4_ACC
+
 // Multi-column (n_cols in [2..4]) variant of the decode GEMV below, for the spec/MTP
 // verify batch: each block's weights are loaded once and reused across the columns.
 // Per column the operand order matches the decode GEMV.

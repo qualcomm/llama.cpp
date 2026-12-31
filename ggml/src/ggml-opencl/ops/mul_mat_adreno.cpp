@@ -2451,6 +2451,7 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
         CL_CHECK((backend_ctx->mul_mat.kernel_gemv_noshuffle_q8_0_f32 = clCreateKernel(prog, "kernel_gemv_noshuffle_q8_0_f32", &err), err));
         CL_CHECK((backend_ctx->mul_mat.kernel_gemv_noshuffle_q8_0_f32_splitk = clCreateKernel(prog, "kernel_gemv_noshuffle_q8_0_f32_splitk", &err), err));
         CL_CHECK((backend_ctx->mul_mat.kernel_gemv_noshuffle_q8_0_f32_mc = clCreateKernel(prog, "kernel_gemv_noshuffle_q8_0_f32_mc", &err), err));
+        CL_CHECK((backend_ctx->mul_mat.kernel_gemv_noshuffle_q8_0_f32_r4 = clCreateKernel(prog, "kernel_gemv_noshuffle_q8_0_f32_r4", &err), err));
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -7299,6 +7300,40 @@ void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             size_t lr[3] = { 64, 1, 1 };
             size_t gr[3] = { (size_t) CEIL_DIV(ne01, 64) * 64, 1, 1 };
             backend_ctx->enqueue_ndrange_kernel(kr, 3, gr, lr, dst);
+
+            CL_CHECK(clReleaseMemObject(q_img));
+            CL_CHECK(clReleaseMemObject(b_img));
+            CL_CHECK(clReleaseMemObject(b_sub_buf));
+            return;
+        }
+
+        // 4 rows per lane. Default on the X2E and the 850, GGML_OPENCL_Q8_GEMV_R4=0/1 forces it.
+        static const char * q8_r4_env = getenv("GGML_OPENCL_Q8_GEMV_R4");
+        const bool q8_r4 = q8_r4_env ? atoi(q8_r4_env) != 0
+                                     : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || strstr(backend_ctx->device_name.c_str(), "850"));
+        if (q8_r4 && M % 4 == 0 && backend_ctx->adreno_wave_size == 64) {
+            img_fmt = { CL_RGBA, CL_UNSIGNED_INT32 };
+            memset(&img_desc, 0, sizeof(img_desc));
+            img_desc.image_type  = CL_MEM_OBJECT_IMAGE1D_BUFFER;
+            img_desc.image_width = (size_t)M * K / 16;
+            img_desc.buffer      = extra0_q8_0->q;
+            CL_CHECK(clReleaseMemObject(q_img));
+            CL_CHECK((q_img = clCreateImage(context, CL_MEM_READ_ONLY, &img_fmt, &img_desc, NULL, &err), err));
+
+            kernel = backend_ctx->mul_mat.kernel_gemv_noshuffle_q8_0_f32_r4;
+            CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &q_img));
+            CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_mem),   &extra0_q8_0->d));
+            CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem),   &b_img));
+            CL_CHECK(clSetKernelArg(kernel, 3, sizeof(cl_mem),   &extrad->data_device));
+            CL_CHECK(clSetKernelArg(kernel, 4, sizeof(cl_ulong), &offsetd));
+            CL_CHECK(clSetKernelArg(kernel, 5, sizeof(int),      &ne00));
+            CL_CHECK(clSetKernelArg(kernel, 6, sizeof(int),      &ne01));
+
+            // under 4096 rows there are fewer than 16 workgroups: more subgroups in each
+            const size_t nsg = M >= 4096 ? 4 : 8;
+            size_t lws[] = { 64, nsg, 1 };
+            size_t gws[] = { (size_t)CEIL_DIV(M, 256) * 64, nsg, 1 };
+            backend_ctx->enqueue_ndrange_kernel(kernel, 3, gws, lws, dst);
 
             CL_CHECK(clReleaseMemObject(q_img));
             CL_CHECK(clReleaseMemObject(b_img));
