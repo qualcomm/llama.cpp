@@ -2239,6 +2239,19 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
         // GGML_OPENCL_FUSE_MM_GLU_Q40=1 forces on, =0 forces off. q4_K stays default-on.
         const bool wg_q4_0 = gate->src[0]->type == GGML_TYPE_Q4_0;
         const bool wg_q4_k = gate->src[0]->type == GGML_TYPE_Q4_K;
+        const bool wg_q8_0 = gate->src[0]->type == GGML_TYPE_Q8_0;
+        if (wg_q8_0) {
+            // narrow FFNs (shared experts), default on the X2E and A8X; GGML_OPENCL_FUSE_MM_GLU_Q80=0/1 forces it
+            static const char * env = getenv("GGML_OPENCL_FUSE_MM_GLU_Q80");
+            const bool gen_ok = backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X;
+            if (env ? atoi(env) == 0 : (!gen_ok || gate->src[0]->ne[1] > 1024)) {
+                return false;
+            }
+            if (backend_ctx->mul_mat.kernel_gemv_noshuffle_q8_0_f32_glu == nullptr || backend_ctx->adreno_wave_size != 64 || gate->src[0]->ne[1] % 4 != 0 ||
+                gate->src[1]->ne[2] != 1 || gate->src[1]->ne[3] != 1 || gate->src[0]->ne[2] != 1 || gate->src[0]->ne[3] != 1) {
+                return false;
+            }
+        }
         static const int fuse_glu_q40_env = []{ const char*e=std::getenv("GGML_OPENCL_FUSE_MM_GLU_Q40"); return (e && e[0] != '\0') ? (e[0] != '0' ? 1 : 0) : -1; }();
         const bool fuse_glu_q40_on = fuse_glu_q40_env < 0
             ? (backend_ctx->gen_level >= GEN_LEVEL_X1E)
@@ -2334,7 +2347,7 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
                 return false;
             }
         }
-        if ((!wg_q4_0 && !wg_q4_k && !wg_iq2_s && !wg_iq1_s && !wg_iq1_m && !wg_iq4_xs && !wg_iq2_xxs && !wg_iq3_s) ||
+        if ((!wg_q4_0 && !wg_q4_k && !wg_q8_0 && !wg_iq2_s && !wg_iq1_s && !wg_iq1_m && !wg_iq4_xs && !wg_iq2_xxs && !wg_iq3_s) ||
             up->src[0]->type != gate->src[0]->type ||
             gate->src[1]->type != GGML_TYPE_F32  || up->src[1]->type != GGML_TYPE_F32  ||
             gate->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32) {
@@ -4374,6 +4387,71 @@ void ggml_cl_mul_mat_id_q4_k_glu_fused(ggml_backend_t backend, ggml_tensor * mmi
 }
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+// {MUL_MAT(gate), MUL_MAT(up), GLU} with noshuffle q8_0 weights, one token
+static void ggml_cl_mul_mat_q8_0_glu_fused(ggml_backend_t backend, ggml_tensor * gate, ggml_tensor * up, ggml_tensor * glu) {
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
+
+    const ggml_tensor * src1 = gate->src[1];
+    ggml_tensor_extra_cl_q8_0 * extra_g = (ggml_tensor_extra_cl_q8_0 *)(gate->src[0]->view_src ? gate->src[0]->view_src : gate->src[0])->extra;
+    ggml_tensor_extra_cl_q8_0 * extra_u = (ggml_tensor_extra_cl_q8_0 *)(up->src[0]->view_src ? up->src[0]->view_src : up->src[0])->extra;
+    ggml_tensor_extra_cl      * extra1  = (ggml_tensor_extra_cl *)src1->extra;
+    ggml_tensor_extra_cl      * extrad  = (ggml_tensor_extra_cl *)glu->extra;
+
+    const cl_ulong offsetd = extrad->offset + glu->view_offs;
+    const int K = gate->src[0]->ne[0];
+    const int M = gate->src[0]->ne[1];
+    const int glu_op = (int)ggml_get_glu_op(glu);
+
+    cl_context context = backend_ctx->context;
+    cl_int     err;
+
+    cl_image_format img_fmt = { CL_RGBA, CL_UNSIGNED_INT32 };
+    cl_image_desc   img_desc;
+    memset(&img_desc, 0, sizeof(img_desc));
+    img_desc.image_type  = CL_MEM_OBJECT_IMAGE1D_BUFFER;
+    img_desc.image_width = (size_t)M * K / 16;
+    img_desc.buffer      = extra_g->q;
+    cl_mem qg_img = clCreateImage(context, CL_MEM_READ_ONLY, &img_fmt, &img_desc, NULL, &err);
+    CL_CHECK(err);
+    img_desc.buffer      = extra_u->q;
+    cl_mem qu_img = clCreateImage(context, CL_MEM_READ_ONLY, &img_fmt, &img_desc, NULL, &err);
+    CL_CHECK(err);
+
+    cl_buffer_region region;
+    region.origin = extra1->offset + src1->view_offs;
+    region.size   = K * sizeof(float);
+    cl_mem b_sub_buf = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
+    CL_CHECK(err);
+    img_fmt = { CL_RGBA, CL_FLOAT };
+    img_desc.image_width = K / 4;
+    img_desc.buffer      = b_sub_buf;
+    cl_mem b_img = clCreateImage(context, CL_MEM_READ_ONLY, &img_fmt, &img_desc, NULL, &err);
+    CL_CHECK(err);
+
+    cl_kernel kernel = backend_ctx->mul_mat.kernel_gemv_noshuffle_q8_0_f32_glu;
+    CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &qg_img));
+    CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_mem),   &extra_g->d));
+    CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem),   &qu_img));
+    CL_CHECK(clSetKernelArg(kernel, 3, sizeof(cl_mem),   &extra_u->d));
+    CL_CHECK(clSetKernelArg(kernel, 4, sizeof(cl_mem),   &b_img));
+    CL_CHECK(clSetKernelArg(kernel, 5, sizeof(cl_mem),   &extrad->data_device));
+    CL_CHECK(clSetKernelArg(kernel, 6, sizeof(cl_ulong), &offsetd));
+    CL_CHECK(clSetKernelArg(kernel, 7, sizeof(cl_int),   &K));
+    CL_CHECK(clSetKernelArg(kernel, 8, sizeof(cl_int),   &M));
+    CL_CHECK(clSetKernelArg(kernel, 9, sizeof(cl_int),   &glu_op));
+
+    size_t local_size[3]  = { 64, 4, 1 };
+    size_t global_size[3] = { (size_t)CEIL_DIV(M, 64) * 64, 4, 1 };
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_size, local_size, glu);
+
+    CL_CHECK(clReleaseMemObject(b_img));
+    CL_CHECK(clReleaseMemObject(b_sub_buf));
+    CL_CHECK(clReleaseMemObject(qu_img));
+    CL_CHECK(clReleaseMemObject(qg_img));
+}
+#endif // GGML_OPENCL_USE_ADRENO_KERNELS
+
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 // iq4_xs experts of the fused separate gate/up MoE FFN, AoS weights
 static void ggml_cl_mul_mat_id_iq4_xs_glu2_fused(ggml_backend_t backend, ggml_tensor * gate_mm,
                                                  ggml_tensor * up_mm, ggml_tensor * glu_tensor) {
@@ -5907,6 +5985,8 @@ static void ggml_backend_opencl_exec_graph_nodes(ggml_backend_t backend, ggml_cg
                 ggml_cl_mul_mat_iq4_xs_glu_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
             } else if (node->src[0]->type == GGML_TYPE_IQ2_S) {
                 ggml_cl_mul_mat_iq2_s_glu_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
+            } else if (node->src[0]->type == GGML_TYPE_Q8_0) {
+                ggml_cl_mul_mat_q8_0_glu_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
             } else if (node->src[0]->type == GGML_TYPE_Q4_0) {
                 ggml_cl_mul_mat_q4_0_glu_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
             } else {

@@ -203,6 +203,79 @@ __kernel void kernel_gemv_noshuffle_q8_0_f32_splitk(
     }
 }
 
+// Gate and up of one FFN over one activation, with the GLU in the epilogue. A workgroup holds
+// 64 rows, 4 per lane; its 16 lanes of the same rows split K. The weight images are read as
+// RGBA, one texel = 4 quants of 4 rows. No subgroup ops. M must be a multiple of 4.
+//   glu_op: REGLU=0, GEGLU=1, SWIGLU=2, GEGLU_ERF=4, GEGLU_QUICK=5 (ggml_glu_op)
+#define Q8_GLU_DOT(w, y) \
+    (float4)(dot(convert_float4(as_char4((w).s0)), y), dot(convert_float4(as_char4((w).s1)), y), \
+             dot(convert_float4(as_char4((w).s2)), y), dot(convert_float4(as_char4((w).s3)), y))
+#define Q8_GLU_ACC(j) { \
+    const float4 y  = read_imagef(src1, k * 8 + j); \
+    const uint4  wg = read_imageui(gate_q, (row + (k * 8 + j) * M) / 4); \
+    const uint4  wu = read_imageui(up_q,   (row + (k * 8 + j) * M) / 4); \
+    ag += Q8_GLU_DOT(wg, y); \
+    au += Q8_GLU_DOT(wu, y); }
+
+#ifdef ADRENO_GPU
+REQD_SUBGROUP_SIZE_64
+#endif
+__kernel void kernel_gemv_noshuffle_q8_0_f32_glu(
+        __read_only  image1d_buffer_t gate_q,   // RGBA
+        global half  * gate_d,
+        __read_only  image1d_buffer_t up_q,     // RGBA
+        global half  * up_d,
+        __read_only  image1d_buffer_t src1,
+        global float * dst,
+        ulong offsetd,
+        int ne00,                               // K
+        int ne01,                               // M
+        int glu_op)
+{
+    const int lid  = get_local_id(1) * 64 + get_local_id(0);
+    const int M    = ne01;
+    const int row0 = (get_group_id(0) * 16 + lid % 16) * 4;
+    const int row  = min(row0, M - 4);          // the grid is padded: read a valid row, guard the store
+
+    float4 sg = 0.0f;
+    float4 su = 0.0f;
+    for (int k = lid / 16; k < ne00 / QK8_0; k += 16) {
+        float4 ag = 0.0f;
+        float4 au = 0.0f;
+        Q8_GLU_ACC(0) Q8_GLU_ACC(1) Q8_GLU_ACC(2) Q8_GLU_ACC(3)
+        Q8_GLU_ACC(4) Q8_GLU_ACC(5) Q8_GLU_ACC(6) Q8_GLU_ACC(7)
+        sg += ag * convert_float4(vload4(0, gate_d + row + k * M));
+        su += au * convert_float4(vload4(0, up_d   + row + k * M));
+    }
+
+    __local float8 lm[64 * N_SIMDGROUP];
+    lm[lid] = (float8)(sg, su);
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (lid < 16 && row0 < M) {
+        float8 sum = 0.0f;
+        for (int i = 0; i < 16; ++i) {
+            sum += lm[i * 16 + lid];
+        }
+        const float4 g = sum.lo;
+        float4 act;
+        if (glu_op == 1) {
+            act = 0.5f*g*(1.0f + tanh(0.79788456080286535587989211986876f*g*(1.0f + 0.044715f*g*g)));
+        } else if (glu_op == 2) {
+            act = g / (1.0f + exp(-g));
+        } else if (glu_op == 0) {
+            act = fmax(g, 0.0f);
+        } else if (glu_op == 4) {
+            act = 0.5f*g*(1.0f + erf(g*0.70710678118654752440084436210484f));
+        } else {
+            act = g*(1.0f/(1.0f + exp(-1.702f*g)));
+        }
+        vstore4(act * sum.hi, 0, (global float *)((global char *)dst + offsetd) + row);
+    }
+}
+#undef Q8_GLU_ACC
+#undef Q8_GLU_DOT
+
 // Multi-column (n_cols in [2..4]) variant of the decode GEMV below, for the spec/MTP
 // verify batch: each block's weights are loaded once and reused across the columns.
 // Per column the operand order matches the decode GEMV.
