@@ -6440,6 +6440,7 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
         static const char * mm_kqv_gqa_img_env = getenv("GGML_OPENCL_MM_KQV_GQA_IMG");
         static const bool mm_kqv_gqa_img_on = (mm_kqv_gqa_img_env != nullptr && mm_kqv_gqa_img_env[0] != '0');
         if (mm_kqv_gqa_img_on &&
+            backend_ctx->adreno_gen != ADRENO_GPU_GEN::A7X && // wrong results on the 740, as _y8_gqa
             backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_y8_gqa_img != nullptr &&
             ne11 == 1 && ne01 == 128 &&
             (ne12 % ne02) == 0 && (ne12 / ne02) == 8 && (ne13 / ne03) == 1) {
@@ -9426,6 +9427,7 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
                         nrows = 1;
                     } else if (can_multi_out && r2 == 8 && r3 == 1 &&
                         (ne01 == 128 || ne01 == 256) && !mm_kqv_gqa_off &&
+                        backend_ctx->adreno_gen != ADRENO_GPU_GEN::A7X && // wrong results on the 740
                         ne00 >= mm_kqv_gqa_min_kv &&
                         backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_y8_gqa != nullptr) {
                         // y8_gqa is DV-agnostic (emits 8 DV-rows/WG over ne01/8
