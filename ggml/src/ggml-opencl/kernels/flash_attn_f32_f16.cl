@@ -155,6 +155,18 @@ inline float get_alibi_slope(
 
     return pow(base, exph);
 }
+
+// A masked KV row can hold a stale inf or nan, and 0 * inf is nan: read such V values as zero.
+inline half4 fa_load_v4(const global half4 * v) {
+    const ushort4 h = *(const global ushort4 *) v;
+    return as_half4(select(h, (ushort4)(0), (h & (ushort4)(0x7c00)) == (ushort4)(0x7c00)));
+}
+
+inline half fa_load_v(const global half * v) {
+    const ushort h = *(const global ushort *) v;
+    return (h & 0x7c00) == 0x7c00 ? (half) 0.0f : as_half(h);
+}
+
 // FA_DECODE_ONLY: built for DK=512 (Gemma-4 global layers) where compiling the
 // full program OOMs the Adreno shader compiler (CL_OUT_OF_HOST_MEMORY). The
 // decode-only build keeps just q1 + q1_split + merge; the heavy BM-tile prefill
@@ -162,6 +174,9 @@ inline float get_alibi_slope(
 #if !defined(FA_DECODE_ONLY) && !defined(FA_MQ_ONLY)
 #ifndef FA_TILE_NAME
 #define FA_TILE_NAME flash_attn_f32_f16
+#endif
+#if N_SPLIT > 1
+REQD_FA_SG // the split lanes of a query reduce within one subgroup
 #endif
 __kernel void FA_TILE_NAME(
     const global void * q_void, ulong q_offset,
@@ -429,7 +444,7 @@ __kernel void FA_TILE_NAME(
             const int v_row_idx = k_tile_start + row;
             if (use_kv_pad || v_row_idx < n_kv) {
                 const ulong v_row_offset = batch_idx * v_tile_nb3 + head_kv_idx * v_tile_nb2 + v_row_idx * v_nb1;
-                FA_LV(row, col) = ((__global KV_DATA_TYPE4*)(v_tile_base + v_row_offset))[col];
+                FA_LV(row, col) = fa_load_v4((const __global half4*)(v_tile_base + v_row_offset) + col);
             } else {
                 FA_LV(row, col) = (KV_DATA_TYPE4)(0.0h);
             }
@@ -1009,7 +1024,7 @@ __kernel void flash_attn_f32_f16_q1(
         l_i += p;
         FA_UNROLL
         for (int i = 0; i < DV_VEC; i++) {
-            o_acc[i] = mad(p, CONVERT_KV_ACC4(v_ptr[i]), o_acc[i]);
+            o_acc[i] = mad(p, CONVERT_KV_ACC4(fa_load_v4(v_ptr + i)), o_acc[i]);
         }
     }
 
@@ -1193,7 +1208,7 @@ __kernel void flash_attn_f32_f16_q1_vec(
         for (int idx = 0; idx < Q1V_DV_PER_THREAD; ++idx) {
             const int dv_idx = tid_sg + idx * Q1_WG_SIZE;
             if (dv_idx < DV_VEC) {
-                o_acc[idx] = mad(p, CONVERT_KV_ACC4(v_ptr[dv_idx]), o_acc[idx] * scale_prev);
+                o_acc[idx] = mad(p, CONVERT_KV_ACC4(fa_load_v4(v_ptr + dv_idx)), o_acc[idx] * scale_prev);
             }
         }
         l_i = l_i * scale_prev + p;
@@ -1351,7 +1366,7 @@ __kernel void flash_attn_f32_f16_q1_local_tile(
                                         batch_idx * v_nb3 + head_kv_idx * v_nb2 +
                                         (ulong) kv_idx * v_nb1;
             k_tile[j * DK + d] = ((const global half *) k_row)[d];
-            v_tile[j * DV + d] = ((const global half *) v_row)[d];
+            v_tile[j * DV + d] = fa_load_v((const global half *) v_row + d);
         }
         barrier(CLK_LOCAL_MEM_FENCE);
 
@@ -1552,7 +1567,7 @@ __kernel void flash_attn_f32_f16_q1_local_mq_split(
             const global char * k_row = k_base + batch_idx * k_nb3 + head_kv_idx * k_nb2 + (ulong) kv_idx * k_nb1;
             const global char * v_row = v_base + batch_idx * v_nb3 + head_kv_idx * v_nb2 + (ulong) kv_idx * v_nb1;
             k_tile[j * DK + d] = ((const global half *) k_row)[d];
-            v_tile[j * DV + d] = ((const global half *) v_row)[d];
+            v_tile[j * DV + d] = fa_load_v((const global half *) v_row + d);
         }
         barrier(CLK_LOCAL_MEM_FENCE);
 
@@ -1817,7 +1832,7 @@ __kernel void flash_attn_f32_f16_q1_vec_mq(
 
         int idx = 0;
         for (int dv_idx = tid_sg; dv_idx < DV_VEC; dv_idx += Q1_WG_SIZE, ++idx) {
-            const ACC_TYPE4 v_vec = CONVERT_KV_ACC4(v_ptr[dv_idx]);
+            const ACC_TYPE4 v_vec = CONVERT_KV_ACC4(fa_load_v4(v_ptr + dv_idx));
             #pragma unroll
             for (int h = 0; h < MQ_GQA; ++h) {
                 o_acc[h][idx] = mad(p_h[h], v_vec, o_acc[h][idx] * sp_h[h]);
@@ -2069,7 +2084,7 @@ __kernel void flash_attn_f32_f16_q1_vec_mq_split(
         #pragma unroll
         for (int i = 0; i < Q1V_DV_PER_THREAD; ++i) {
             const int dv = tid_sg + i * Q1_WG_SIZE;
-            v_pre[i] = (dv < DV_VEC) ? CONVERT_KV_ACC4(v_ptr[dv]) : (ACC_TYPE4)(0.0f);
+            v_pre[i] = (dv < DV_VEC) ? CONVERT_KV_ACC4(fa_load_v4(v_ptr + dv)) : (ACC_TYPE4)(0.0f);
         }
 #endif
 
@@ -2155,7 +2170,7 @@ __kernel void flash_attn_f32_f16_q1_vec_mq_split(
 #else
         int idx = 0;
         for (int dv_idx = tid_sg; dv_idx < DV_VEC; dv_idx += Q1_WG_SIZE, ++idx) {
-            const ACC_TYPE4 v_vec = CONVERT_KV_ACC4(v_ptr[dv_idx]);
+            const ACC_TYPE4 v_vec = CONVERT_KV_ACC4(fa_load_v4(v_ptr + dv_idx));
             #pragma unroll
             for (int h = 0; h < MQ_GQA; ++h) {
                 o_acc[h][idx] = mad(p_h[h], v_vec, o_acc[h][idx] * sp_h[h]);
@@ -2475,7 +2490,7 @@ __kernel void flash_attn_f32_f16_q1_vec_mq_split_c8(
 #else
         const ACC_TYPE4 k_vec_1 = CONVERT_KV_ACC4(k_ptr[lic]);
 #endif
-        const ACC_TYPE4 v_vec_1 = CONVERT_KV_ACC4(v_ptr[lic]);
+        const ACC_TYPE4 v_vec_1 = CONVERT_KV_ACC4(fa_load_v4(v_ptr + lic));
 
 #if defined(FA_CL_MHRED) && MQ_GQA == 2 && FA_CL_C == 16
         // Multi-head fused cluster reduce, MQ_GQA=2 form: 2 values per lane fold
@@ -2663,7 +2678,7 @@ __kernel void flash_attn_f32_f16_q1_vec_mq_split_c8(
         // Held as raw half4 until use; the arithmetic is unchanged.
         KV_DATA_TYPE4 v_pre[FA_CL_DV];
         #pragma unroll
-        for (int i = 0; i < FA_CL_DV; ++i) v_pre[i] = v_ptr[lic + FA_CL_C * i];
+        for (int i = 0; i < FA_CL_DV; ++i) v_pre[i] = fa_load_v4(v_ptr + lic + FA_CL_C * i);
 #endif
         // Dot: this lane covers DK elements {lic + FA_CL_C*i} of the cluster's row.
         ACC_TYPE4 dot4[MQ_GQA];
@@ -2777,7 +2792,7 @@ __kernel void flash_attn_f32_f16_q1_vec_mq_split_c8(
 #ifdef FA_CL_VPRE
             const ACC_TYPE4 v_vec = CONVERT_KV_ACC4(v_pre[i]);
 #else
-            const ACC_TYPE4 v_vec = CONVERT_KV_ACC4(v_ptr[lic + FA_CL_C * i]);
+            const ACC_TYPE4 v_vec = CONVERT_KV_ACC4(fa_load_v4(v_ptr + lic + FA_CL_C * i));
 #endif
             #pragma unroll
             for (int h = 0; h < MQ_GQA; ++h) {
@@ -3080,7 +3095,7 @@ __kernel void flash_attn_f32_f16_q1_ppb(
             const int pj = kb + j;
             const global KV_DATA_TYPE4 * v_ptr =
                 (const global KV_DATA_TYPE4 *) (v_base + v_row_base + (ulong) pj * v_nb1);
-            const ACC_TYPE4 v_vec = CONVERT_KV_ACC4(v_ptr[lane]);
+            const ACC_TYPE4 v_vec = CONVERT_KV_ACC4(fa_load_v4(v_ptr + lane));
             #pragma unroll
             for (int h = 0; h < MQ_GQA; ++h) {
                 o_acc[h] = mad((ACC_TYPE4)(l_prob[j][h]), v_vec, o_acc[h]);
@@ -3292,7 +3307,7 @@ __kernel void flash_attn_f32_f16_q1_ppb4(
             const int pj = kb + j;
             const global KV_DATA_TYPE4 * v_ptr =
                 (const global KV_DATA_TYPE4 *) (v_base + v_row_base + (ulong) pj * v_nb1);
-            const ACC_TYPE4 v_vec = CONVERT_KV_ACC4(v_ptr[lane]);
+            const ACC_TYPE4 v_vec = CONVERT_KV_ACC4(fa_load_v4(v_ptr + lane));
             #pragma unroll
             for (int hh = 0; hh < FA_PPB_HPS; ++hh) {
                 const int h = sgid * FA_PPB_HPS + hh;
@@ -3480,7 +3495,7 @@ __kernel void flash_attn_f32_f16_q1_vec_mq_split_k_img(
         #pragma unroll
         for (int i = 0; i < Q1V_DV_PER_THREAD; ++i) {
             const int dv = tid_sg + i * Q1_WG_SIZE;
-            v_pre[i] = (dv < DV_VEC) ? CONVERT_KV_ACC4(v_ptr[dv]) : (ACC_TYPE4)(0.0f);
+            v_pre[i] = (dv < DV_VEC) ? CONVERT_KV_ACC4(fa_load_v4(v_ptr + dv)) : (ACC_TYPE4)(0.0f);
         }
 #endif
 
@@ -3535,7 +3550,7 @@ __kernel void flash_attn_f32_f16_q1_vec_mq_split_k_img(
 #else
         int idx = 0;
         for (int dv_idx = tid_sg; dv_idx < DV_VEC; dv_idx += Q1_WG_SIZE, ++idx) {
-            const ACC_TYPE4 v_vec = CONVERT_KV_ACC4(v_ptr[dv_idx]);
+            const ACC_TYPE4 v_vec = CONVERT_KV_ACC4(fa_load_v4(v_ptr + dv_idx));
             #pragma unroll
             for (int h = 0; h < MQ_GQA; ++h) {
                 o_acc[h][idx] = mad(p_h[h], v_vec, o_acc[h][idx] * sp_h[h]);
@@ -3608,6 +3623,7 @@ __kernel void flash_attn_f32_f16_q1_vec_mq_split_k_img(
 
 #endif  // !FA_DECODE_ONLY (vec / MQ / local-tile decode variants)
 #if !defined(FA_MQ_ONLY) && !defined(FA_VEC_ONLY)  // q1_split + merge excluded from the MQ-only (g8) and vec-only programs
+REQD_FA_SG
 __kernel void flash_attn_f32_f16_q1_split(
     const global void * q_void, ulong q_offset,
     const global void * k_void, ulong k_offset,
@@ -3739,7 +3755,7 @@ __kernel void flash_attn_f32_f16_q1_split(
         l_i += p;
         #pragma unroll
         for (int i = 0; i < DV_VEC; ++i) {
-            o_acc[i] = mad(p, CONVERT_KV_ACC4(v_ptr[i]), o_acc[i]);
+            o_acc[i] = mad(p, CONVERT_KV_ACC4(fa_load_v4(v_ptr + i)), o_acc[i]);
         }
     }
 

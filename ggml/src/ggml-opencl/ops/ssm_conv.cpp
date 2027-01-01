@@ -20,6 +20,8 @@ void ggml_cl_load_kernels_ssm_conv(ggml_backend_opencl_context * backend_ctx) {
         CL_CHECK((backend_ctx->ssm_conv.kernel_ssm_conv_f32_f32_4 = clCreateKernel(prog, "kernel_ssm_conv_f32_f32_4", &err), err));
         CL_CHECK((backend_ctx->ssm_conv.kernel_ssm_conv_f32_f32_tpi = clCreateKernel(prog, "kernel_ssm_conv_f32_f32_tpi", &err), err));
         CL_CHECK((backend_ctx->ssm_conv.kernel_ssm_conv_f32_f32_lt  = clCreateKernel(prog, "kernel_ssm_conv_f32_f32_lt", &err), err));
+        backend_ctx->ssm_conv.kernel_ssm_conv_step_f32_4 = clCreateKernel(prog, "kernel_ssm_conv_step_f32_4", &err);
+        if (err != CL_SUCCESS) { backend_ctx->ssm_conv.kernel_ssm_conv_step_f32_4 = nullptr; }
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }

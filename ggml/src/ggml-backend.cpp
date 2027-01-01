@@ -227,6 +227,14 @@ bool ggml_backend_buft_is_host(ggml_backend_buffer_type_t buft) {
     return false;
 }
 
+bool ggml_backend_buft_has_reset(ggml_backend_buffer_type_t buft) {
+    GGML_ASSERT(buft);
+    ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(buft, ggml_backend_buft_get_alignment(buft));
+    const bool res = buffer != NULL && buffer->iface.reset != NULL;
+    ggml_backend_buffer_free(buffer);
+    return res;
+}
+
 ggml_backend_dev_t ggml_backend_buft_get_device(ggml_backend_buffer_type_t buft) {
     GGML_ASSERT(buft);
     return buft->device;

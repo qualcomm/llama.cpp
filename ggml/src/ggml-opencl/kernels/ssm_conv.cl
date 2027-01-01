@@ -1,3 +1,10 @@
+#ifdef cl_qcom_reqd_sub_group_size
+#pragma OPENCL EXTENSION cl_khr_subgroups : enable
+#pragma OPENCL EXTENSION cl_qcom_reqd_sub_group_size : enable
+#define ADRENO_GPU 1
+#define REQD_SUBGROUP_SIZE_64 __attribute__((qcom_reqd_sub_group_size("half")))
+#endif
+
 kernel void kernel_ssm_conv_f32_f32(
     global char * src0,
     ulong         offset0,
@@ -221,3 +228,67 @@ kernel void kernel_ssm_conv_f32_f32_lt(
         *(global float *)(d + (t0 + t)*nb1) = v;
     }
 }
+
+// One token of the width-4 conv of a delta-net layer, with the ops around it:
+//   the state (3 floats per channel) moves up by one, x goes in as the newest value,
+//   u = silu(conv), and the first n_norm rows of 128 channels (q, then k) are also written as
+//   u * oscale / sqrt(mean(u*u) + eps).
+// A work item makes 4 channels, so a subgroup covers two rows. state and cell may be the same memory.
+#ifdef ADRENO_GPU
+REQD_SUBGROUP_SIZE_64
+kernel void kernel_ssm_conv_step_f32_4(
+    global const char * state,
+    ulong               offset_s,
+    global const char * x,
+    ulong               offset_x,
+    global const char * w,
+    ulong               offset_w,
+    global       char * cell,
+    ulong               offset_c,
+    global       char * dst,
+    ulong               offset_d,
+    global       char * q,
+    ulong               offset_q,
+    global       char * k,
+    ulong               offset_k,
+    int                 n_norm,
+    float               eps,
+    float               oscale
+) {
+    const int i = get_global_id(0);
+
+    global const float * ps = (global const float *)(state + offset_s) + i*12;
+    global const float * pw = (global const float *)(w     + offset_w) + i*16;
+
+    const float4 s0 = vload4(0, ps);
+    const float4 s1 = vload4(1, ps);
+    const float4 s2 = vload4(2, ps);
+    const float4 xv = vload4(i, (global const float *)(x + offset_x));
+
+    const float4 y = (float4)(
+        dot((float4)(s0.xyz,        xv.x), vload4(0, pw)),
+        dot((float4)(s0.w,  s1.xy,  xv.y), vload4(1, pw)),
+        dot((float4)(s1.zw, s2.x,   xv.z), vload4(2, pw)),
+        dot((float4)(s2.yzw,        xv.w), vload4(3, pw)));
+    const float4 u = y / (1.0f + exp(-y));
+
+    global float * pc = (global float *)(cell + offset_c) + i*12;
+    vstore4((float4)(s0.yz, xv.x, s1.x), 0, pc);
+    vstore4((float4)(s1.y, xv.y, s1.w, s2.x), 1, pc);
+    vstore4((float4)(xv.z, s2.zw, xv.w), 2, pc);
+    vstore4(u, i, (global float *)(dst + offset_d));
+
+    if (n_norm > 0) {
+        const int   row = i / 32;
+        const float uu  = dot(u, u);
+        const float r0  = sub_group_reduce_add((row & 1) ? 0.0f : uu);
+        const float r1  = sub_group_reduce_add((row & 1) ? uu : 0.0f);
+        const float4 n  = u * (1.0f/sqrt(((row & 1) ? r1 : r0) / 128 + eps)) * oscale;
+        if (row < n_norm / 2) {
+            vstore4(n, i, (global float *)(q + offset_q));
+        } else if (row < n_norm) {
+            vstore4(n, i - n_norm*16, (global float *)(k + offset_k));
+        }
+    }
+}
+#endif

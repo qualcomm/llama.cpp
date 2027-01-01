@@ -82,6 +82,13 @@ void ggml_cl_load_kernels_soft_max(ggml_backend_opencl_context * backend_ctx) {
                                                            compile_opts + " -DFA_KQVD_MAXC=8");
             CL_CHECK((backend_ctx->fa.kernel_fa_kqv_direct_f16_c8 = clCreateKernel(prog_c8, "kernel_fa_kqv_direct_f16", &err), err));
             CL_CHECK(clReleaseProgram(prog_c8));
+        } else if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X ||
+                   backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E) {
+            // the direct KQV over a q8_0 cache, on the generations that take the int8 KQ
+            cl_program prog_q8 = build_program_from_source(backend_ctx, kernel_src.c_str(),
+                                                           compile_opts + " -DFA_KQVD_V_Q8_0");
+            CL_CHECK((backend_ctx->fa.kernel_fa_kqv_direct_q8_0 = clCreateKernel(prog_q8, "kernel_fa_kqv_direct_f16", &err), err));
+            CL_CHECK(clReleaseProgram(prog_q8));
         }
         GGML_LOG_CONT(".");
     }

@@ -103,3 +103,65 @@ PL_GEMV(kernel_mul_mv_f16_f32_pl_l64_rb4, 64, 4)
 PL_GEMV(kernel_mul_mv_f16_f32_pl_l32_rb2, 32, 2)
 PL_GEMV(kernel_mul_mv_f16_f32_pl_l32_rb4, 32, 4)
 PL_GEMV(kernel_mul_mv_f16_f32_pl_l32_rb8, 32, 8)
+
+// 2..4 columns: 4 rows per subgroup, every lane loads 8 weights of each row and the same 8
+// activations of every column. The lanes are summed like in the 64-lane kernel above.
+inline float pl_sum_64(float v) {
+    v += sub_group_shuffle_xor(v, 32u);
+    v += sub_group_shuffle_xor(v, 16u);
+    v += sub_group_shuffle_xor(v,  8u);
+    v += sub_group_shuffle_xor(v,  4u);
+    v += sub_group_shuffle_xor(v,  2u);
+    v += sub_group_shuffle_xor(v,  1u);
+    return v;
+}
+
+#define PL_MC_COL(c) const float8 x##c = vload8(0, x + c*K + k);
+#define PL_MC_DOT(c) (dot(w.lo, x##c.lo) + dot(w.hi, x##c.hi))
+#define PL_MC_ROW(acc, r, NC) { \
+    const float8 w = convert_float8(vload8(0, W + (ulong)min(row0 + r, M - 1)*K + k)); \
+    acc += (float4)(PL_MC_DOT(0), PL_MC_DOT(1), NC > 2 ? PL_MC_DOT(2) : 0.0f, NC > 3 ? PL_MC_DOT(3) : 0.0f); }
+#define PL_MC_STORE(acc, r, NC) { \
+    const float s0 = pl_sum_64(acc.s0); \
+    const float s1 = pl_sum_64(acc.s1); \
+    const float s2 = NC > 2 ? pl_sum_64(acc.s2) : 0.0f; \
+    const float s3 = NC > 3 ? pl_sum_64(acc.s3) : 0.0f; \
+    if (get_sub_group_local_id() == 0 && row0 + r < M) { \
+        dst[row0 + r]     = s0; \
+        dst[row0 + r + M] = s1; \
+        if (NC > 2) { dst[row0 + r + 2*M] = s2; } \
+        if (NC > 3) { dst[row0 + r + 3*M] = s3; } \
+    } }
+
+#define PL_MC_GEMV(NC) \
+REQD_SUBGROUP_SIZE_64 \
+kernel void kernel_mul_mv_f16_f32_pl_mc##NC( \
+        global const half  * W, \
+        ulong                offW, \
+        global const float * x, \
+        ulong                offx, \
+        global float       * dst, \
+        ulong                offd, \
+        int                  K, \
+        int                  M) { \
+    W   = (global const half  *)((global const char *)W + offW); \
+    x   = (global const float *)((global const char *)x + offx); \
+    dst = (global float       *)((global char     *)dst + offd); \
+\
+    const int row0 = get_group_id(0)*4; \
+\
+    float4 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;  /* row r, component = column */ \
+    for (int k = get_sub_group_local_id()*8; k < K; k += 512) { \
+        PL_MC_COL(0) PL_MC_COL(1) PL_MC_COLS_##NC \
+        PL_MC_ROW(a0, 0, NC) PL_MC_ROW(a1, 1, NC) PL_MC_ROW(a2, 2, NC) PL_MC_ROW(a3, 3, NC) \
+    } \
+\
+    PL_MC_STORE(a0, 0, NC) PL_MC_STORE(a1, 1, NC) PL_MC_STORE(a2, 2, NC) PL_MC_STORE(a3, 3, NC) \
+}
+#define PL_MC_COLS_2 const float8 x2 = 0.0f, x3 = 0.0f;
+#define PL_MC_COLS_3 PL_MC_COL(2) const float8 x3 = 0.0f;
+#define PL_MC_COLS_4 PL_MC_COL(2) PL_MC_COL(3)
+
+PL_MC_GEMV(2)
+PL_MC_GEMV(3)
+PL_MC_GEMV(4)

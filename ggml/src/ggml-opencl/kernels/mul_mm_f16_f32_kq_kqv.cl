@@ -265,8 +265,8 @@ __kernel void mul_mm_f16_f32_kq(
     uint m_blocks = (M+TILESIZE_M-1)/TILESIZE_M;
 
     uint block_id_n = get_global_id(1);
-    uint block_id_m = get_global_id(2) % m_blocks;
-    uint block_id_d = get_global_id(2) / m_blocks;
+    uint block_id_m = (uint)get_global_id(2) % m_blocks;
+    uint block_id_d = (uint)get_global_id(2) / m_blocks;
 #else
     // KQV: m-blocks on the fast axis (upstream's ordering). For KQV, A is the V cache and
     // K is n_kv, so an m-block's A panel is 64 * n_kv * 2 B -- 6.3 MB at n_kv 49152, not
@@ -297,19 +297,19 @@ __kernel void mul_mm_f16_f32_kq(
     uint block_id_m, block_id_n, block_id_d;
     if (kqv_mblock_fast) {
         block_id_m = get_global_id(1);
-        block_id_n = get_global_id(2) % n_tiles;
-        block_id_d = get_global_id(2) / n_tiles;
+        block_id_n = (uint)get_global_id(2) % n_tiles;
+        block_id_d = (uint)get_global_id(2) / n_tiles;
     } else {
         block_id_n = get_global_id(1);
-        block_id_m = get_global_id(2) % m_blocks;
-        block_id_d = get_global_id(2) / m_blocks;
+        block_id_m = (uint)get_global_id(2) % m_blocks;
+        block_id_d = (uint)get_global_id(2) / m_blocks;
     }
 #endif
 
     __private float16  regA;
     __private float8   regB;
-    __private float16 regC0;
-    __private float16 regC1;
+    __private float16 regC0 = (float16)(0.0f);
+    __private float16 regC1 = (float16)(0.0f);
 
     const uint col   = block_id_m * TILESIZE_M;
     const uint row   = block_id_n * TILESIZE_N;
@@ -483,7 +483,7 @@ __kernel void mul_mm_f16_f32_kq(
         }
     }
 #else
-    uint subMatrixCStartInElements = depth_B * N * M + row * M + col;
+    uint subMatrixCStartInElements = offsetd + depth_B * N * M + row * M + col;
     mm_store_c_N(matrix_C, regC0, regC1, subMatrixCStartInElements, line_stride_matrix_C_in_bytes, (N-block_id_n*32));
 #endif
 }

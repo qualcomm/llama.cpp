@@ -28,8 +28,12 @@ kernel void kernel_fa_sparse_compact(
     mask += offm;
 
     bool vis = false;
-    for (int iq = 0; iq < n_q && !vis; ++iq) {
-        vis = fa_sparse_visible(((global const half *)(mask + iq*nbm1))[c]);
+    // explicit break: Intel miscompiles a loop condition of iq < n_q && !vis
+    for (int iq = 0; iq < n_q; ++iq) {
+        if (fa_sparse_visible(((global const half *)(mask + iq*nbm1))[c])) {
+            vis = true;
+            break;
+        }
     }
     if (vis) {
         const int i = atomic_inc(count);

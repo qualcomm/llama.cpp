@@ -130,6 +130,11 @@ typedef cl_int (CL_API_CALL * ggml_clEnqueueRecordingQCOM_fn)(
     size_t, const cl_workgroup_qcom *,
     cl_uint, const cl_event *, cl_event *);
 
+#include "opencl_profiling_info.h"
+#if defined(GGML_OPENCL_USE_ADRENO_KERNELS) && defined(GGML_OPENCL_USE_ADRENO_BIN_KERNELS) && GGML_OPENCL_TARGET_VERSION >= 300
+#include "Conv3D_GMEM.h"
+#endif
+
 //------------------------------------------------------------------------------
 // OpenCL
 //------------------------------------------------------------------------------
@@ -521,71 +526,6 @@ struct ggml_cl_image2d {
     }
 };
 
-// Profiling
-struct ProfilingInfo {
-    std::string op_name;
-    std::string kernel_name;
-
-    cl_kernel kernel;
-    cl_event evt;
-
-    cl_ulong cmd_queued;
-    cl_ulong cmd_submit;
-    cl_ulong cmd_start;
-    cl_ulong cmd_end;
-    cl_ulong overhead_start;
-    cl_ulong overhead_end;
-    // For the times below, see spec for clGetEventProfilingInfo
-    // The time kernel spent in cmd queue - SUBMIT - QUEUED
-    cl_ulong cmd_queued_duration_ns;
-    // The time kernel spent for submission - START - SUBMIT
-    cl_ulong cmd_submit_duration_ns;
-    // Kernel execution time in nanoseconds - END - START
-    cl_ulong cmd_duration_ns;
-    // The time for the kernel to complete - COMPLETE - END
-    cl_ulong cmd_complete_duration_ns;
-    // Total time to finish the kernel - COMPLETE - QUEUED
-    cl_ulong cmd_total_duration_ns;
-    // Global and local work sizes.
-    size_t global_size[3];
-    size_t local_size[3];
-    // Op output size.
-    size_t output_size[4];
-};
-
-static void populateProfilingInfo(
-        ProfilingInfo& info, cl_event evt, cl_kernel kernel, cl_uint work_dim,
-        size_t global_size[3], size_t local_size[3],
-        const ggml_tensor * tensor) {
-    // helper launches (e.g. the MoE scratch copy) pass no tensor
-    info.op_name     = tensor ? tensor->name : "(helper)";
-    info.kernel      = kernel;
-    info.evt         = evt;
-
-    // 0 means not specified, e.g., 2D workgroup, or NULL for driver to choose
-    info.local_size[0] = 0;
-    info.local_size[1] = 0;
-    info.local_size[2] = 0;
-
-    info.global_size[0] = 0;
-    info.global_size[1] = 0;
-    info.global_size[2] = 0;
-
-    if (local_size) {
-        for (cl_uint i = 0; i < work_dim; ++i) {
-            info.local_size[i] = local_size[i];
-        }
-    }
-
-    for (cl_uint i = 0; i < work_dim; ++i) {
-        info.global_size[i] = global_size[i];
-    }
-
-    for (int i = 0; i < 4; ++i) {
-        info.output_size[i] = tensor ? tensor->ne[i] : 0;
-    }
-}
-
 struct ggml_backend_opencl_context;
 
 struct ggml_backend_opencl_context;
@@ -745,6 +685,8 @@ struct ggml_opencl_fa_kernels {
     std::map<std::tuple<int, int, int>, int>       mq_narrow_q8_hs;
     int fa_hs_wg  = 128;  // workgroup size of the head-split program
     int fa_hs_sub = 2;    // FA_HEAD_SUB it was built with
+    std::map<std::pair<int, int>, cl_kernel> f32_q8_0_mq_decode_g2;  // GQA 2, one work-group per Q head
+    std::map<std::pair<int, int>, cl_kernel> f32_f16_mq_decode_g2;
     std::map<std::pair<int, int>, cl_kernel> f32_q8_0;               // prefill (baseline)
     std::map<std::pair<int, int>, cl_kernel> f32_q8_0_split;         // N_SPLIT>1 variant
     std::map<std::pair<int, int>, int>       f32_q8_0_split_wg_size;        // wg_size = bm*n_split
@@ -764,6 +706,7 @@ struct ggml_opencl_fa_kernels {
     // Cluster-parallel q4_0 decode, GQA=4 / NSG_SPLIT=2 / WG=128 program
     // (quant-KV long-context, dense GQA4 DK=128 class). Opt-in FA_C8=1.
     std::map<std::pair<int, int>, cl_kernel> f32_q4_0_q1_vec_mq_split_c8;
+    std::map<std::pair<int, int>, cl_kernel> f32_q4_0_mq_decode_g2;  // GQA 2, one work-group per Q head
     std::map<std::pair<int, int>, cl_kernel> f32_q4_0;
     std::map<std::pair<int, int>, cl_kernel> f32_q4_0_split;
     std::map<std::pair<int, int>, int>       f32_q4_0_split_wg_size;
@@ -812,22 +755,20 @@ struct ggml_opencl_fa_kernels {
     cl_mem gmem_counters = nullptr;
 
     // FA bin kernels
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     cl_kernel kernel_flash_attn_f32_f16_bin;
 
     cl_kernel kernel_repack_q_for_wmm;
     cl_kernel kernel_repack_k_for_wmm;
     cl_kernel kernel_repack_v_for_wmm;
     cl_kernel kernel_repack_mask_for_wmm;
-#endif
     // x2ue
     cl_kernel kernel_fa_scale_rows_f32;
     cl_kernel kernel_fa_kqv_direct_f16_c8 = nullptr;
+    cl_kernel kernel_fa_kqv_direct_q8_0 = nullptr;
     cl_kernel kernel_mul_mm_q8_kqv = nullptr;
     cl_kernel kernel_mul_mm_q8_kq = nullptr;
     cl_kernel kernel_fa_q8_rows_q8_0 = nullptr;
     cl_kernel kernel_fa_v_transpose_q8_q8_0 = nullptr;
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     // coopmat FA, one set per K/V type (f16, q8_0, q4_0) and head size DK = DV = 64, 128, 256, 512
     // (+ 80, 96, 112 and DK/DV 96/64, 192/128, 320/256, 576/512 for f16) (indices ggml_cl_fa_coopmat_kv_idx,
     // ggml_cl_fa_coopmat_hd_idx)
@@ -839,13 +780,12 @@ struct ggml_opencl_fa_kernels {
         cl_kernel reduce  = nullptr;     // combines the KV splits
         cl_kernel prefill = nullptr;     // DV = 256 prefill: O dims split over two waves (FA_DV_SPLIT)
         cl_kernel vec     = nullptr;     // single-token decode without the matrix unit (head <= 128)
-        cl_kernel deq     = nullptr;     // q8_0 / q4_0: K/V to f16 for the f16 prefill build
+        cl_kernel deq     = nullptr;     // q8_0 / q4_0: K/V to f16 for the f16 prefill build; f16: V without inf / nan
         cl_kernel i8      = nullptr;     // prefill with int8 Q K^T (FA_QK_I8); the only f16 build at DK 512
         cl_kernel i8_pre[5] = {};        // its pre-pass
         int       ndv     = 1;           // waves per 64 rows of plain / sb (DV = 512 splits O over them)
         bool      shared_s = false;      // those waves form one work group and share S (FA_SHARED_S)
     } fa_coopmat[3][11];
-#endif
 };
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
@@ -894,6 +834,7 @@ struct ggml_cl_adreno_xmem_attn_state {
 
     ggml_cl_adreno_xmem_attn_scratch scratch;
 };
+#endif
 
 // backend context
 // Per-node fingerprint used to decide whether a recorded dispatch sequence is
@@ -927,7 +868,6 @@ struct ggml_cl_rec_entry {
     std::vector<cl_mem>                   kept;            // per-call objects the recording uses
     uint64_t                              last = 0;        // last use, for eviction
 };
-#endif
 
 // x2ue: defined in a .cpp, used by inline code in this header
 extern std::vector<std::unique_ptr<ggml_backend_opencl_device_context>> g_ggml_backend_opencl_dev_ctxs;
@@ -953,6 +893,7 @@ struct ggml_backend_opencl_context {
     // row is servable depends on the workgroup the compiled kernel can launch.
     bool kernels_loaded_top_k = false;
     bool kernels_loaded_fa_sparse = false;
+    bool kernels_loaded_pad = false;
     // rest of the kernels are currently always loaded in alloc_buffer.
     bool kernels_loaded = false;
 
@@ -1025,6 +966,10 @@ struct ggml_backend_opencl_context {
     ggml_opencl_im2col_kernels im2col = {};
     ggml_opencl_im2col_3d_kernels im2col_3d = {};
     ggml_opencl_col2im_1d_kernels col2im_1d = {};
+    cl_kernel kernel_pool_1d_f32 = nullptr;
+    cl_kernel kernel_pool_1d_max_f32 = nullptr;
+    cl_kernel kernel_pool_2d_f32 = nullptr;
+    cl_kernel kernel_pool_2d_max_128_f32 = nullptr;
     ggml_opencl_argmax_kernels argmax = {};
     ggml_opencl_top_k_kernels top_k = {};
     ggml_opencl_top_k_mask_kernels top_k_mask = {};
@@ -1118,12 +1063,8 @@ struct ggml_backend_opencl_context {
     bool f16_mrow = true;            // opt-out GGML_OPENCL_F16_MROW=0 (multi-row-per-WG f16 decode GEMV for attn proj + lm_head)
     int  f16_mrow_rpt = 1;           // GGML_OPENCL_F16_MROW_RPT={1,2,4} rows-per-subgroup register blocking for the mrow GEMV
     bool fuse_moe_glu = true;        // opt-out GGML_OPENCL_FUSE_MOE_GLU=0 (byte-identical combined gate_up MoE GEMV + GLU, q4_K)
-    // Separate gate/up MoE GEMV + GLU (q4_K). Correct and numerically clean, but a
-    // measured LOSS on X2: Qwen3-30B-A3B tg128 36.08 -> 34.93 (-3.2%, arms disjoint),
-    // granite-3.0-3b-a800m neutral (95.3 vs 95.1). Folding both projections into one
-    // workgroup halves the workgroup count while doubling the register and local-memory
-    // footprint per thread, and that occupancy loss outweighs the saved intermediate
-    // traffic. Kept opt-in (GGML_OPENCL_FUSE_MOE_GLU2=1) pending a split-work variant.
+    // Separate gate/up MoE GEMV + GLU (q4_K). Default on the X2E, GGML_OPENCL_FUSE_MOE_GLU2=0/1
+    // overrides. X2-90 tg with contiguous K chunks: Qwen3-30B-A3B +6%, Qwen3.5-35B-A3B +13%.
     bool fuse_moe_glu2 = false;
     bool fuse_moe_glu_mxfp4 = true;  // opt-out GGML_OPENCL_FUSE_MOE_GLU_MXFP4=0 (byte-identical separate gate/up + bias + swiglu_oai MoE GEMV, gpt-oss mxfp4)
     bool fuse_moe_bias_glu = true;   // opt-out GGML_OPENCL_FUSE_MOE_BIAS_GLU=0 (fold both add_id bias passes into swiglu_oai on the MoE prefill path, gpt-oss)
@@ -1140,6 +1081,12 @@ struct ggml_backend_opencl_context {
 
     bool adreno_has_large_buffer;
     bool adreno_use_large_buffer;
+#if GGML_OPENCL_TARGET_VERSION >= 210
+    decltype(&clGetKernelSubGroupInfo) get_kernel_sub_group_info = nullptr;
+#endif
+#if GGML_OPENCL_TARGET_VERSION >= 300
+    decltype(&clCreateBufferWithProperties) create_buffer_with_properties = nullptr;
+#endif
     bool adreno_large_buffer_requested = false;  // env asked for it (may be declined below)
     bool adreno_large_buffer_used = false;  // the >2 GB retry actually fired at least once
     bool adreno_use_bin_kernels;
@@ -1189,10 +1136,6 @@ struct ggml_backend_opencl_context {
     cl_uint                         rec_chunk_cap = 0;      // dispatches per chunk, 0 = no limit
     cl_uint                         rec_chunk_n = 0;        // dispatches in rec_cur
     bool                            rec_chunk_err = false;  // a chunk switch failed during this capture
-
-    // On-disk compiled-program cache (opt-in via GGML_OPENCL_KERNEL_CACHE_DIR).
-    cl_program_cache_state program_cache;
-    bool program_cache_initialised = false;   // init once, not per allocation
 
     // prealloc buffer for transposing activations
     ggml_cl_buffer prealloc_act_trans;
@@ -1265,6 +1208,10 @@ struct ggml_backend_opencl_context {
     ggml_cl_buffer prealloc_cumsum;
     ggml_cl_buffer prealloc_transpose;
 
+    // K and V of a quantized cache dequantized to f16, one layer
+    ggml_cl_buffer prealloc_fa_k16;
+    ggml_cl_buffer prealloc_fa_v16;
+
     // Scratch for the decomposed prefill flash-attention path: transposed V, the
     // KQ scores (softmaxed in place) and the KQV result before it is permuted into
     // dst. Sized per query chunk, so they do not scale with the ubatch.
@@ -1300,6 +1247,8 @@ struct ggml_backend_opencl_context {
 
     // prealloc buffers for MoE router table preprocess
     bool toggle_reorder = false;
+    // backends with a graph enqueued since the last synchronize; they share the queue
+    std::set<ggml_backend_t> pending_backends;
     // the routing table the post-router tables were last built from; cleared per graph
     const ggml_tensor * moe_reorder_ids = nullptr;
     ggml_cl_buffer prealloc_router_ids;   // aligned copy of a router table at an unaligned offset
@@ -1477,109 +1426,12 @@ struct ggml_backend_opencl_context {
     int mm_skinny_cr = 16;  // clusters per column group
     int mm_skinny_bn_max = 64;
 
-    std::vector<ProfilingInfo> profiling_info;
-    std::vector<ProfilingInfo> profiling_results;
+    ProfilingInfo profiling_info;
 
-    void flush_profiling_batch() {
-        if (profiling_info.empty()) {
-            return;
-        }
-
-        // Populate profiling info
-        for (ProfilingInfo & info : profiling_info) {
-            cl_ulong cmd_queued;
-            cl_ulong cmd_submit;
-            cl_ulong cmd_start;
-            cl_ulong cmd_end;
-            cl_ulong cmd_complete;
-
-            CL_CHECK(clWaitForEvents(1, &info.evt));
-            CL_CHECK(clGetEventProfilingInfo(
-                info.evt, CL_PROFILING_COMMAND_QUEUED, sizeof(cl_ulong), &cmd_queued, NULL));
-            CL_CHECK(clGetEventProfilingInfo(
-                info.evt, CL_PROFILING_COMMAND_SUBMIT, sizeof(cl_ulong), &cmd_submit, NULL));
-            CL_CHECK(clGetEventProfilingInfo(
-                info.evt, CL_PROFILING_COMMAND_START, sizeof(cl_ulong), &cmd_start, NULL));
-            CL_CHECK(clGetEventProfilingInfo(
-                info.evt, CL_PROFILING_COMMAND_END, sizeof(cl_ulong), &cmd_end, NULL));
-            CL_CHECK(clGetEventProfilingInfo(
-                info.evt, CL_PROFILING_COMMAND_COMPLETE, sizeof(cl_ulong), &cmd_complete, NULL));
-            CL_CHECK(clReleaseEvent(info.evt));
-            info.evt = nullptr;
-
-            char kernel_name[512];
-            CL_CHECK(clGetKernelInfo(info.kernel, CL_KERNEL_FUNCTION_NAME,
-                sizeof(kernel_name), kernel_name, NULL));
-            info.kernel_name = kernel_name;
-
-            info.cmd_queued = cmd_queued;
-            info.cmd_submit = cmd_submit;
-            info.cmd_start  = cmd_start;
-            info.cmd_end    = cmd_end;
-
-            info.cmd_queued_duration_ns     = cmd_submit    - cmd_queued;
-            info.cmd_submit_duration_ns     = cmd_start     - cmd_submit;
-            info.cmd_duration_ns            = cmd_end       - cmd_start;
-            info.cmd_complete_duration_ns   = cmd_complete  - cmd_end;
-            info.cmd_total_duration_ns      = cmd_complete  - cmd_queued;
-        }
-        profiling_results.insert(profiling_results.end(),
-            std::make_move_iterator(profiling_info.begin()),
-            std::make_move_iterator(profiling_info.end()));
-        profiling_info.clear();
-    }
-
-    void write_profiling_info() {
-        if (profiling_results.empty()) {
-            return;
-        }
-
-        // Dump a csv
-        FILE * fperf = fopen("cl_profiling.csv", "w");
-        if (!fperf) {
-            GGML_LOG_ERROR("Failed to open cl_profiling.csv\n");
-            return;
-        }
-
-        // The absolute timestamps are what makes the non-kernel time attributable:
-        // queued->submit is host/driver queueing, submit->start is scheduling, and
-        // the gap between one command's end and the next command's start is device idle.
-        fprintf(fperf, "op name, kernel name, exec duration (ms), global size, local size, output size,"
-                       " queued (ns), submit (ns), start (ns), end (ns), complete duration (ns)\n");
-        for (const ProfilingInfo & info : profiling_results) {
-            fprintf(fperf, "%s,%s,%f,%zux%zux%zu,%zux%zux%zu,%zux%zux%zux%zu,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
-                info.op_name.c_str(), info.kernel_name.c_str(),
-                info.cmd_duration_ns/1.e6f,
-                info.global_size[0], info.global_size[1], info.global_size[2],
-                info.local_size[0], info.local_size[1], info.local_size[2],
-                info.output_size[0], info.output_size[1], info.output_size[2], info.output_size[3],
-                info.cmd_queued, info.cmd_submit, info.cmd_start, info.cmd_end,
-                info.cmd_complete_duration_ns);
-        }
-        fclose(fperf);
-
-        // Dump a simple chrome trace
-        FILE * ftrace = fopen("cl_trace.json", "w");
-        if (!ftrace) {
-            GGML_LOG_ERROR("Failed to open cl_trace.json\n");
-            return;
-        }
-
-        fprintf(ftrace, "[\n");
-        for (const ProfilingInfo & info : profiling_results) {
-            fprintf(ftrace, "{\"name\": \"%s\", \"cat\": \"OpenCL\", \"ph\": \"B\", \"ts\": %" PRIu64 ", \"pid\": \"\", \"tid\": \"Host\"},\n",
-                info.kernel_name.c_str(), info.cmd_queued/1000);
-            fprintf(ftrace, "{\"name\": \"%s\", \"cat\": \"OpenCL\", \"ph\": \"E\", \"ts\": %" PRIu64 ", \"pid\": \"\", \"tid\": \"Host\"},\n",
-                info.kernel_name.c_str(), info.cmd_submit/1000);
-
-            fprintf(ftrace, "{\"name\": \"%s\", \"cat\": \"OpenCL\", \"ph\": \"B\", \"ts\": %" PRIu64 ", \"pid\": \"\", \"tid\": \"Device\"},\n",
-                info.kernel_name.c_str(), info.cmd_start/1000);
-            fprintf(ftrace, "{\"name\": \"%s\", \"cat\": \"OpenCL\", \"ph\": \"E\", \"ts\": %" PRIu64 ", \"pid\": \"\", \"tid\": \"Device\"},\n",
-                info.kernel_name.c_str(), info.cmd_end/1000);
-        }
-        fprintf(ftrace, "]\n");
-        fclose(ftrace);
-    }
+#if defined(GGML_OPENCL_USE_ADRENO_KERNELS) && defined(GGML_OPENCL_USE_ADRENO_BIN_KERNELS) && GGML_OPENCL_TARGET_VERSION >= 300
+    std::map<std::string, cl_program> conv3d_gmem_programs;
+    std::map<size_t, Conv3D_GMEM *> conv3d_gmem_cache;
+#endif
 
     size_t get_kernel_workgroup_size(cl_kernel kernel) const {
         size_t workgroup_size = 0;
@@ -1643,23 +1495,8 @@ struct ggml_backend_opencl_context {
         cl_event evt;
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, work_dim, NULL, global_work_size, local_work_size, 0, NULL, &evt));
 
-        profiling_info.emplace_back();
-        populateProfilingInfo(profiling_info.back(), evt, kernel, work_dim, global_work_size, local_work_size, tensor);
-        if (profiling_info.size() >= 2048) {
-            flush_profiling_batch();
-            // The csv is otherwise written only when the backend refcount hits zero, so a
-            // process that is killed rather than exited (llama-server) produces nothing.
-            // GGML_OPENCL_PROFILE_DUMP_EVERY=N rewrites it every N flushes, which is what
-            // makes a speculative-decoding server profilable at all.
-            static const char * dump_every_env = getenv("GGML_OPENCL_PROFILE_DUMP_EVERY");
-            static const int dump_every = dump_every_env ? atoi(dump_every_env) : 0;
-            if (dump_every > 0) {
-                static int n_flush = 0;
-                if (++n_flush % dump_every == 0) {
-                    write_profiling_info();
-                }
-            }
-        }
+        profiling_info.populate(evt, kernel, work_dim, global_work_size, local_work_size, tensor);
+        CL_CHECK(clReleaseEvent(evt));
 #else
         GGML_UNUSED(tensor);
         // Dispatch-submission profile (GGML_OPENCL_ENQ_PROF=1). Splits the per-dispatch host
@@ -1740,7 +1577,6 @@ struct ggml_backend_opencl_context {
         return kernel_bin;
     }
 
-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     // Transpose kernels
     cl_program program_transpose;
 
@@ -1756,6 +1592,8 @@ struct ggml_backend_opencl_context {
     ggml_cl_buffer prealloc_fa_cm_zero_mask;   // one zero mask row, read when the op has no mask
     ggml_cl_buffer prealloc_fa_cm_k16;         // q8_0 / q4_0 prefill: K and V dequantized to f16
     ggml_cl_buffer prealloc_fa_cm_v16;
+    ggml_cl_buffer prealloc_fa_cm_nonfinite;  // id of the last call with inf / nan in O
+    cl_int         fa_cm_call_id = 0;
     ggml_cl_buffer prealloc_fa_cm_i8_pk;       // int8 FA: max |K| per dim and split
     ggml_cl_buffer prealloc_fa_cm_i8_pq;       // max |Q| per dim and split
     ggml_cl_buffer prealloc_fa_cm_i8_gain;     // gain per kv head and dim
@@ -1878,7 +1716,6 @@ struct ggml_backend_opencl_context {
     // byte-identical, same private/local footprint. Same defect here.
     int q40_dp4a_ts_narrow  = 32;  // == 32 disables the split
     int q40_dp4a_narrow_max = 16;
-#endif // GGML_OPENCL_USE_ADRENO_KERNELS
 
     void free() {
         clFinish(queue);
@@ -1886,9 +1723,8 @@ struct ggml_backend_opencl_context {
         ref_count--;
         if (ref_count == 0) {
 #ifdef GGML_OPENCL_PROFILING
-            flush_profiling_batch();
-            write_profiling_info();
-            profiling_results.clear();
+            profiling_info.write();
+            profiling_info.clear();
 #endif
             // Release persistent q8_1 activation scratch (int8 decode GEMV).
             if (q4k_i8_qa) { CL_CHECK(clReleaseMemObject(q4k_i8_qa)); q4k_i8_qa = nullptr; }
@@ -1956,8 +1792,32 @@ struct ggml_backend_opencl_context {
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
             ggml_cl_adreno_xmem_attn_release_scratch(this);
 #endif
+#if defined(GGML_OPENCL_USE_ADRENO_KERNELS) && defined(GGML_OPENCL_USE_ADRENO_BIN_KERNELS) && GGML_OPENCL_TARGET_VERSION >= 300
+            for (auto & entry : conv3d_gmem_cache) {
+                delete entry.second;
+            }
+            conv3d_gmem_cache.clear();
+            for (auto & entry : conv3d_gmem_programs) {
+                if (entry.second) {
+                    CL_CHECK(clReleaseProgram(entry.second));
+                }
+            }
+            conv3d_gmem_programs.clear();
+#endif
         }
     }
+
+    const cl_program_cache_state & get_program_cache() {
+        std::call_once(program_cache_once_, [this] {
+            program_cache_ = cl_program_cache_init(device);
+        });
+        return program_cache_;
+    }
+
+private:
+    // On-disk compiled-program cache (see GGML_OPENCL_KERNEL_CACHE_DIR).
+    cl_program_cache_state program_cache_;
+    std::once_flag program_cache_once_;
 };
 
 struct ggml_tensor_extra_cl {
@@ -2310,6 +2170,9 @@ struct ggml_tensor_extra_cl_q8_0 {
     size_t size_q = 0;
     size_t size_d = 0;
 
+    // the Adreno GEMM layout: q and d transposed at set_tensor
+    bool transposed = false;
+
     ~ggml_tensor_extra_cl_q8_0() {
         reset();
     }
@@ -2336,6 +2199,7 @@ struct ggml_tensor_extra_cl_q8_0 {
         d_img = nullptr;
         size_q = 0;
         size_d = 0;
+        transposed = false;
     }
 };
 
@@ -3465,16 +3329,16 @@ struct ggml_backend_opencl_buffer_context {
 };
 
 std::string read_file(const std::string & path);
-cl_program build_program_from_source_ex(cl_context ctx, cl_device_id dev, const char* program_buffer, const std::string &compile_opts, bool fatal, const char *tag = nullptr, size_t bin_size = 0, cl_command_queue retry_queue = nullptr);
+cl_program build_program_from_source_ex(cl_context ctx, cl_device_id dev, const char* program_buffer, const std::string &compile_opts, bool fatal, const char *tag = nullptr, size_t bin_size = 0, cl_command_queue retry_queue = nullptr, cl_int *build_err = nullptr);
 cl_program build_program_from_source(ggml_backend_opencl_context * backend_ctx, const char* program_buffer, const std::string &compile_opts, size_t bin_size = 0);
 cl_program build_program_from_source_cached_ex(ggml_backend_opencl_context * backend_ctx, const char * program_buffer,
         const std::string & compile_opts, bool fatal, const char * tag, cl_command_queue retry_queue);
 cl_program build_program_from_binary(
         cl_context ctx, cl_device_id dev, const char * program_buffer,
-        const std::string & compile_opts, size_t bin_size = 0);
+        const std::string & compile_opts, size_t bin_size = 0, bool fatal = true);
 bool use_adreno_bin_kernels(ggml_backend_opencl_context * backend_ctx);
 
-std::string ggml_opencl_make_compile_opts(ggml_backend_opencl_context *backend_ctx);
+std::string ggml_opencl_make_compile_opts(ggml_backend_opencl_context *backend_ctx, bool fast_math = true);
 void load_cl_kernels(ggml_backend_opencl_context * backend_ctx);
 void sync_with_other_backends(ggml_backend_opencl_context * backend_ctx);
 void sync_with_other_backends(ggml_backend_t backend);
@@ -3574,7 +3438,7 @@ void ggml_cl_mul_mat_iq2_s_glu_fused(ggml_backend_t backend, ggml_tensor * gate_
 void ggml_cl_mul_mat_q4_0_glu_fused(ggml_backend_t backend, ggml_tensor * gate_tensor, ggml_tensor * up_tensor, ggml_tensor * glu_tensor);
 void ggml_cl_mul_mat_id_q4_k_glu_fused(ggml_backend_t backend, ggml_tensor * mmid_tensor, ggml_tensor * glu_tensor);
 void ggml_cl_mul_mat_id_mxfp4_glu_fused(ggml_backend_t backend, ggml_tensor * gate_mm, ggml_tensor * gate_add, ggml_tensor * up_mm, ggml_tensor * up_add, ggml_tensor * glu_tensor);
-void ggml_cl_mul_mat_id_q4_k_glu2_fused(ggml_backend_t backend, ggml_tensor * gate_mm, ggml_tensor * up_mm, ggml_tensor * glu_tensor);
+void ggml_cl_mul_mat_id_glu2_fused(ggml_backend_t backend, ggml_tensor * gate_mm, ggml_tensor * up_mm, ggml_tensor * glu_tensor);
 void ggml_cl_rope_rms_set_rows_fused(ggml_backend_t backend, ggml_tensor * rms_norm_tensor, ggml_tensor * mul_tensor, ggml_tensor * rope_tensor, ggml_tensor * set_rows_tensor);
 // Look ahead from a contiguous {RMS_NORM,MUL,ROPE} at node i for a VIEW+SET_ROWS
 // that scatters the rope output into a cache, even when other (independent)
@@ -3584,6 +3448,8 @@ void ggml_cl_rope_rms_set_rows_fused(ggml_backend_t backend, ggml_tensor * rms_n
 int ggml_opencl_find_rope_set_rows_after(const struct ggml_cgraph * cgraph, int rope_idx);
 void ggml_cl_mul_mat_f32_gelu_fused(ggml_backend_t backend, ggml_tensor * mm_tensor, ggml_tensor * gelu_tensor);
 void ggml_cl_unary_mul_fused(ggml_backend_t backend, const ggml_tensor * un, ggml_tensor * dst);
+bool ggml_cl_mul_mat_q8_0_hc_pre_fused(ggml_backend_t backend, const ggml_tensor * mm, ggml_tensor * dst);
+bool ggml_cl_mul_mat_q8_0_scale_silu_fused(ggml_backend_t backend, const ggml_tensor * mm, ggml_tensor * scale, const ggml_tensor * silu);
 void ggml_cl_soft_max(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_soft_max_ex(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, cl_mem sums, cl_mem qp = nullptr, cl_mem dp = nullptr, int qp_pitch = 0, int use_quantized_v = 0);
 
@@ -3603,6 +3469,8 @@ bool ggml_cl_iq3s_is_split(const ggml_backend_opencl_context * backend_ctx, cons
 bool ggml_cl_iq3xxs_is_split(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t);
 bool ggml_cl_iq4xs_is_split(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t);
 bool ggml_cl_mc_gemv_ok(const ggml_backend_opencl_context * backend_ctx);
+// q8_0 weight times 2..4 columns with the kernels that take 4 rows per lane (kernel_*_r4_mc<n>)
+bool ggml_cl_q8_0_r4_mc(const ggml_backend_opencl_context * backend_ctx);
 bool ggml_cl_q2_0_is_trans(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tensor);
 bool ggml_cl_q2k_is_split(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t);
 bool ggml_cl_q3k_is_split(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t);
@@ -3621,6 +3489,7 @@ int ggml_opencl_gdn_cols_per_lane_group(int tgpp, bool narrow_shard);
 int ggml_opencl_gdn_lanes_per_column(int S_V, int sg_size, int cpl, int tgpp, bool narrow_shard);
 bool ggml_opencl_is_device_supported(ggml_backend_dev_t dev);
 cl_kernel ggml_cl_fa_kq_p8_dk512(ggml_backend_opencl_context * backend_ctx);
+bool ggml_cl_fa_decompose_q4_ok(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * op);
 bool ggml_cl_flash_attn_sparse(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst);
 void ggml_opencl_ensure_fa_pre_kernels(ggml_backend_opencl_context * backend_ctx, int dk, int dv);
 bool ggml_opencl_ensure_fa_q8_vec_512(ggml_backend_opencl_context * backend_ctx);

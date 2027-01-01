@@ -156,8 +156,15 @@ inline float dot_q4_0_int(const global char * k_block_ptr,
 }
 #endif // FA_HAVE_INT_DOT
 
+// A masked KV row can hold a stale inf or nan scale, and 0 * inf is nan: read it as zero.
+// Compare as int, -cl-finite-math-only drops a float test (or fmin).
+inline float fa_q4_scale(const global char * block_ptr) {
+    const float d = vload_half(0, (const global half *)block_ptr);
+    return (as_int(d) & 0x7f800000) == 0x7f800000 ? 0.0f : d;
+}
+
 inline void dequant_q4_0_f32(const global char * block_ptr, ACC_TYPE4 * out) {
-    float d = vload_half(0, (const global half *)block_ptr);
+    float d = fa_q4_scale(block_ptr);
     const global uchar * qs = (const global uchar *)(block_ptr + 2);
 
     #pragma unroll
@@ -394,7 +401,7 @@ __kernel void flash_attn_f32_q4_0_q1(
 // Dequant one float4 lane (0..7) from a q4_0 block.
 // Lanes 0..3 → low nibbles of qs[0..15], lanes 4..7 → high nibbles.
 inline float4 dequant_q4_0_lane(const global char * block_ptr, int lane) {
-    const float d = vload_half(0, (const global half *)block_ptr);
+    const float d = fa_q4_scale(block_ptr);
     const global uchar * qs = (const global uchar *)(block_ptr + 2);
     const int g     = lane & 3;
     const int shift = (lane < 4) ? 0 : 4;
@@ -870,6 +877,9 @@ __kernel void flash_attn_f32_q4_0_q1_split(
 //                  drops to 192 due to register pressure).
 // ---------------------------------------------------------------------------
 
+#ifndef FA_HEAD_SUB
+#define FA_HEAD_SUB 1
+#endif
 #ifndef MQ_GQA
 #define MQ_GQA 4
 #endif
@@ -1275,8 +1285,10 @@ __kernel void flash_attn_f32_q4_0_q1_vec_mq_split_c8(
     const int split_idx        = split_q_idx % n_splits;
     const int q_idx            = split_q_idx / n_splits;
 
-    const int batch_idx   = kvhead_batch_idx / n_head_kv;
-    const int head_kv_idx = kvhead_batch_idx % n_head_kv;
+    const int hgroups     = n_head_kv * FA_HEAD_SUB;
+    const int batch_idx   = kvhead_batch_idx / hgroups;
+    const int hg          = kvhead_batch_idx % hgroups;
+    const int head_kv_idx = hg / FA_HEAD_SUB;
 
     const int kv_start = split_idx * kv_per_split;
     const int kv_end   = min(kv_start + kv_per_split, n_kv);
@@ -1287,7 +1299,7 @@ __kernel void flash_attn_f32_q4_0_q1_vec_mq_split_c8(
         if (tid == 0) {
             #pragma unroll
             for (int h = 0; h < MQ_GQA; ++h) {
-                const int head_idx = head_kv_idx * MQ_GQA + h;
+                const int head_idx = hg * MQ_GQA + h;
                 const ulong rec_idx = ((((ulong) batch_idx * n_head + head_idx) * n_q + q_idx)
                                        * n_splits + split_idx);
                 global float * rec = partial_void + rec_idx * record_stride;
@@ -1307,7 +1319,7 @@ __kernel void flash_attn_f32_q4_0_q1_vec_mq_split_c8(
     for (int i = tid; i < MQ_GQA * DK_VEC; i += MQ_SPLIT_WG_SIZE_Q4) {
         const int h        = i / DK_VEC;
         const int k        = i % DK_VEC;
-        const int head_idx = head_kv_idx * MQ_GQA + h;
+        const int head_idx = hg * MQ_GQA + h;
         const ulong q_row_offset = batch_idx * q_nb3 + head_idx * q_nb2 + (ulong) q_idx * q_nb1;
         const global Q_DATA_TYPE4 * q_ptr = (const global Q_DATA_TYPE4 *) (q_base + q_row_offset);
         q_shared[h * DK_VEC + k] = CONVERT_Q_ACC4(q_ptr[k]);
@@ -1339,7 +1351,7 @@ __kernel void flash_attn_f32_q4_0_q1_vec_mq_split_c8(
     float slope[MQ_GQA];
     #pragma unroll
     for (int h = 0; h < MQ_GQA; ++h) {
-        slope[h] = get_alibi_slope(max_bias, head_kv_idx * MQ_GQA + h, n_head_log2, m0, m1);
+        slope[h] = get_alibi_slope(max_bias, hg * MQ_GQA + h, n_head_log2, m0, m1);
     }
 
     const global char * mask_base[MQ_GQA];
@@ -1350,7 +1362,7 @@ __kernel void flash_attn_f32_q4_0_q1_vec_mq_split_c8(
                                           (ulong) q_idx * mask_nb1;
         #pragma unroll
         for (int h = 0; h < MQ_GQA; ++h) {
-            const int head_idx      = head_kv_idx * MQ_GQA + h;
+            const int head_idx      = hg * MQ_GQA + h;
             const int mask_head_idx = head_idx % mask_ne2;
             mask_base[h] = mask_base_b + mask_head_idx * mask_nb2;
         }
@@ -1528,7 +1540,7 @@ __kernel void flash_attn_f32_q4_0_q1_vec_mq_split_c8(
         barrier(CLK_LOCAL_MEM_FENCE);
 
         if (sgid == 0) {
-            const int head_idx = head_kv_idx * MQ_GQA + h;
+            const int head_idx = hg * MQ_GQA + h;
 
             ACC_TYPE m_c = sg_m[h][0];
             #pragma unroll
@@ -1787,7 +1799,7 @@ __kernel void flash_attn_f32_q4_0(
                 if (v_row_idx < n_kv) {
                     const ulong v_row_off = batch_idx * v_nb3 + head_kv_idx * v_nb2 + v_row_idx * v_nb1;
                     const global char * blk_ptr = v_base + v_row_off + blk * Q4_0_BLOCK_SIZE;
-                    const float df = (float) vload_half(0, (const global half *) blk_ptr);
+                    const float df = fa_q4_scale(blk_ptr);
                     const global uchar * qs = (const global uchar *)(blk_ptr + 2);
                     #pragma unroll
                     for (int g = 0; g < 4; ++g) {

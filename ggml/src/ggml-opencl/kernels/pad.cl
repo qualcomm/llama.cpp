@@ -17,8 +17,8 @@ kernel void kernel_pad(
 
     int i0 = get_global_id(0);
     int i1 = get_group_id(1);
-    int i2 = get_group_id(2) % ne2;
-    int i3 = get_group_id(2) / ne2;
+    int i2 = (int)get_group_id(2) % ne2;
+    int i3 = (int)get_group_id(2) / ne2;
 
     if (i0 >= ne0 || i1 >= ne1 || i2 >= ne2 || i3 >= ne3) {
         return;
@@ -36,4 +36,29 @@ kernel void kernel_pad(
                          (i3 >= lp3 && i3 < ne3 - rp3);
 
     *dst_ptr = in_src_bounds ? *src0_ptr : 0.0f;
+}
+
+kernel void kernel_pad_reflect_1d(
+        global const uchar * src0,
+        ulong offset0,
+        global uchar * dst,
+        ulong offsetd,
+        ulong src_width,
+        ulong dst_width,
+        ulong left
+) {
+    global const float * src = (global const float *)(src0 + offset0);
+    global float * out = (global float *)(dst + offsetd);
+    const ulong i = get_global_id(0);
+    const ulong x = i % dst_width;
+    ulong sx;
+    if (x < left) {
+        sx = left - x;
+    } else {
+        sx = x - left;
+        if (sx >= src_width) {
+            sx = src_width - 2 - (sx - src_width);
+        }
+    }
+    out[i] = src[(i / dst_width) * src_width + sx];
 }
