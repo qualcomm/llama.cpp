@@ -209,10 +209,11 @@ kernel void kernel_concat_b4_rows(
     ulong           nb3,
     int             dim
 ) {
-    const int i0 = get_global_id(0);
-    const int i1 = get_global_id(1);
-    const int i2 = get_global_id(2) % ne2;
-    const int i3 = get_global_id(2) / ne2;
+    const int i0  = get_global_id(0);
+    const int i1  = get_global_id(1);
+    const int i23 = get_global_id(2);
+    const int i2  = i23 % ne2;
+    const int i3  = i23 / ne2;
 
     if (i0 >= ne0/4) {
         return;
