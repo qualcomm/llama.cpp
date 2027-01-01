@@ -206,8 +206,8 @@ __kernel void mul_mm_f16_f32_kq(
 
     __private float16  regA;
     __private float8   regB;
-    __private float16 regC0;
-    __private float16 regC1;
+    __private float16 regC0 = (float16)(0.0f);
+    __private float16 regC1 = (float16)(0.0f);
 
     const uint col   = block_id_m * TILESIZE_M;
     const uint row   = block_id_n * TILESIZE_N;
@@ -268,6 +268,9 @@ __kernel void mul_mm_f16_f32_kq(
     }
 
     uint subMatrixCStartInElements = depth_B * N * M + row * M + col;
+#ifdef DST_OFFSET
+    subMatrixCStartInElements += offsetd;
+#endif
     mm_store_c_N(matrix_C, regC0, regC1, subMatrixCStartInElements, line_stride_matrix_C_in_bytes, (N-block_id_n*32));
 }
 

@@ -4105,10 +4105,12 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
 #else
         const std::string kernel_src = read_file("mul_mm_f16_f32_kq_kqv.cl");
 #endif
+        const std::string kq_opts = compile_opts +
+            (backend_ctx->adreno_gen == ADRENO_GPU_GEN::A6X ? " -DDST_OFFSET" : "");
         cl_program prog_kqv =
-            build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts+" -DKQV ");
+            build_program_from_source(backend_ctx, kernel_src.c_str(), kq_opts+" -DKQV ");
         cl_program prog_kq =
-            build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+            build_program_from_source(backend_ctx, kernel_src.c_str(), kq_opts);
 
         CL_CHECK((backend_ctx->mul_mat.kernel_mul_mm_f16_f32_kqv = clCreateKernel(prog_kqv, "mul_mm_f16_f32_kqv", &err), err));
         CL_CHECK((backend_ctx->mul_mat.kernel_mul_mm_f16_f32_kq = clCreateKernel(prog_kq, "mul_mm_f16_f32_kq", &err), err));
@@ -4715,6 +4717,15 @@ void ggml_cl_mul_mat_kq_kqv_adreno(ggml_backend_t backend, const ggml_tensor * s
     img_desc_1d.image_type = CL_MEM_OBJECT_IMAGE1D_BUFFER;
     img_desc_1d.image_width = ne0 * ne1 * dst->ne[2] * dst->nb[0] / 4;
     img_desc_1d.buffer = D_sub_buffer;
+
+    // Adreno 6xx: a later read of dst can miss what was written through the sub-buffer
+    int offset_dst = 0;
+    const size_t dst_end = (region.origin + region.size) / 4;
+    if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::A6X && dst_end <= backend_ctx->image_max_buffer_size) {
+        offset_dst = region.origin / 4;
+        img_desc_1d.image_width = dst_end;
+        img_desc_1d.buffer = extrad->data_device;
+    }
     D_image1d = clCreateImage(context, CL_MEM_WRITE_ONLY, &img_fmt_1d, &img_desc_1d, NULL, &status);
     CL_CHECK(status);
     // <--------------------------------------------> //
@@ -4730,7 +4741,7 @@ void ggml_cl_mul_mat_kq_kqv_adreno(ggml_backend_t backend, const ggml_tensor * s
     CL_CHECK(clSetKernelArg(kernel,  k_arg++, sizeof(cl_mem), &B_sub_buffer));
     CL_CHECK(clSetKernelArg(kernel,  k_arg++, sizeof(int),    &offset_src1));
     CL_CHECK(clSetKernelArg(kernel,  k_arg++, sizeof(cl_mem), &D_image1d));
-    CL_CHECK(clSetKernelArg(kernel,  k_arg++, sizeof(int),    &extrad->offset));
+    CL_CHECK(clSetKernelArg(kernel,  k_arg++, sizeof(int),    &offset_dst));
     CL_CHECK(clSetKernelArg(kernel,  k_arg++, sizeof(int),    &M));
     CL_CHECK(clSetKernelArg(kernel,  k_arg++, sizeof(int),    &K));
     CL_CHECK(clSetKernelArg(kernel,  k_arg++, sizeof(int),    &N));
