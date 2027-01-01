@@ -265,8 +265,8 @@ __kernel void mul_mm_f16_f32_kq(
     uint m_blocks = (M+TILESIZE_M-1)/TILESIZE_M;
 
     uint block_id_n = get_global_id(1);
-    uint block_id_m = get_global_id(2) % m_blocks;
-    uint block_id_d = get_global_id(2) / m_blocks;
+    uint block_id_m = (uint)get_global_id(2) % m_blocks;
+    uint block_id_d = (uint)get_global_id(2) / m_blocks;
 #else
     // KQV: m-blocks on the fast axis (upstream's ordering). For KQV, A is the V cache and
     // K is n_kv, so an m-block's A panel is 64 * n_kv * 2 B -- 6.3 MB at n_kv 49152, not
@@ -297,12 +297,12 @@ __kernel void mul_mm_f16_f32_kq(
     uint block_id_m, block_id_n, block_id_d;
     if (kqv_mblock_fast) {
         block_id_m = get_global_id(1);
-        block_id_n = get_global_id(2) % n_tiles;
-        block_id_d = get_global_id(2) / n_tiles;
+        block_id_n = (uint)get_global_id(2) % n_tiles;
+        block_id_d = (uint)get_global_id(2) / n_tiles;
     } else {
         block_id_n = get_global_id(1);
-        block_id_m = get_global_id(2) % m_blocks;
-        block_id_d = get_global_id(2) / m_blocks;
+        block_id_m = (uint)get_global_id(2) % m_blocks;
+        block_id_d = (uint)get_global_id(2) / m_blocks;
     }
 #endif
 

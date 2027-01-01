@@ -245,8 +245,8 @@ __kernel void mul_mm_q8_0_f32_kq_dp4a(
     const uint m_blocks = (M + TILESIZE_M - 1) / TILESIZE_M;
 
     const uint block_id_n = get_global_id(1);
-    const uint block_id_m = get_global_id(2) % m_blocks;
-    const uint block_id_d = get_global_id(2) / m_blocks;
+    const uint block_id_m = (uint)get_global_id(2) % m_blocks;
+    const uint block_id_d = (uint)get_global_id(2) / m_blocks;
 
     const uint lane = get_local_id(0);   // 0..63
     const uint sg   = get_local_id(1);   // n-tile within the workgroup
