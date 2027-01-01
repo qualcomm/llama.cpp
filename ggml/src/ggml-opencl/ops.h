@@ -948,6 +948,7 @@ struct ggml_opencl_mul_mat_kernels {
     cl_kernel kernel_rope_neox_f32_rms;
     cl_kernel kernel_rope_neox_f32_rms_set_rows_f16;
     cl_kernel kernel_mul_mv_f16_f32_pl[2][3] = {};
+    cl_kernel kernel_mul_mv_f16_f32_pl_mc[5] = {};   // by number of columns, 2..4
     cl_kernel kernel_mul_mat_f16_f32_l4_x8_gqa8_rs_img = nullptr;
     cl_kernel kernel_mul_mat_f16_f32_l4_x8_gqa_r8_dk256_img = nullptr;
     cl_kernel kernel_mul_mat_f16_f32_l4_x8_gqa_r8_dk512_img = nullptr;

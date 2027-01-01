@@ -1249,6 +1249,10 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
                 CL_CHECK((backend_ctx->mul_mat.kernel_mul_mv_f16_f32_pl[l][i] = clCreateKernel(prog, names[l][i], &err), err));
             }
         }
+        for (int n = 2; n <= 4; ++n) {
+            const std::string name = "kernel_mul_mv_f16_f32_pl_mc" + std::to_string(n);
+            CL_CHECK((backend_ctx->mul_mat.kernel_mul_mv_f16_f32_pl_mc[n] = clCreateKernel(prog, name.c_str(), &err), err));
+        }
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -4118,12 +4122,39 @@ bool ggml_cl_mul_mv_f16_pl(ggml_backend_t backend, const ggml_tensor * src0, con
     ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
     static const int env = []{ const char * e = getenv("GGML_OPENCL_F16_PL"); return (e && e[0]) ? atoi(e) : -1; }();
     if (env == 0 || backend_ctx->mul_mat.kernel_mul_mv_f16_f32_pl[0][0] == nullptr) { return false; }
-    if (src0->type != GGML_TYPE_F16 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) { return false; }
-    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[1] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) { return false; }
+    // bf16 is stored as f16
+    if (src0->type != GGML_TYPE_F16 && !(src0->type == GGML_TYPE_BF16 && src1->ne[1] > 1)) { return false; }
+    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) { return false; }
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[1] > 4 || src1->ne[2] != 1 || src1->ne[3] != 1) { return false; }
     if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) { return false; }
     const int K = (int) src0->ne[0];
     const int M = (int) src0->ne[1];
     if (K % 8 != 0) { return false; }
+    if (src1->ne[1] > 1) {
+        // 2..4 columns, 4 rows per subgroup. GGML_OPENCL_F16_PL_MC=0 turns it off.
+        static const bool mc_on = ggml_cl_env_int("GGML_OPENCL_F16_PL_MC", 1) != 0;
+        if (gate || K < 512 || M < 64 || !mc_on) { return false; }
+        cl_kernel kernel = backend_ctx->mul_mat.kernel_mul_mv_f16_f32_pl_mc[src1->ne[1]];
+
+        ggml_tensor_extra_cl * ex0 = (ggml_tensor_extra_cl *) src0->extra;
+        ggml_tensor_extra_cl * ex1 = (ggml_tensor_extra_cl *) src1->extra;
+        ggml_tensor_extra_cl * exd = (ggml_tensor_extra_cl *) dst->extra;
+        const cl_ulong off0 = ex0->offset + src0->view_offs;
+        const cl_ulong off1 = ex1->offset + src1->view_offs;
+        const cl_ulong offd = exd->offset + dst->view_offs;
+        CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &ex0->data_device));
+        CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_ulong), &off0));
+        CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem),   &ex1->data_device));
+        CL_CHECK(clSetKernelArg(kernel, 3, sizeof(cl_ulong), &off1));
+        CL_CHECK(clSetKernelArg(kernel, 4, sizeof(cl_mem),   &exd->data_device));
+        CL_CHECK(clSetKernelArg(kernel, 5, sizeof(cl_ulong), &offd));
+        CL_CHECK(clSetKernelArg(kernel, 6, sizeof(cl_int),   &K));
+        CL_CHECK(clSetKernelArg(kernel, 7, sizeof(cl_int),   &M));
+        size_t lws[1] = { 64 };
+        size_t gws[1] = { (size_t) CEIL_DIV(M, 4) * 64 };
+        backend_ctx->enqueue_ndrange_kernel(kernel, 1, gws, lws, dst);
+        return true;
+    }
     int lpr_log2;
     if (K % 512 == 0) {
         lpr_log2 = 6;
@@ -4956,14 +4987,17 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
         return;
     }
 
-    // single-token GEMV over an f32 weight that has an f16 copy (see set_tensor)
-    if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && src1->ne[1] == 1 &&
+    // GEMV of 1..4 tokens over an f32 weight that has an f16 copy (see set_tensor)
+    if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && src1->ne[1] <= 4 &&
         src1->ne[2] == 1 && src1->ne[3] == 1) {
         ggml_tensor          f16_src0;
         ggml_tensor_extra_cl f16_extra;
         const ggml_tensor *  w = ggml_cl_f16_shadow_view(src0, &f16_src0, &f16_extra);
-        if (w != src0) {
+        if (w != src0 && src1->ne[1] == 1) {
             ggml_cl_mul_mat(backend, w, src1, dst);
+            return;
+        }
+        if (w != src0 && ggml_cl_mul_mv_f16_pl(backend, w, src1, dst, nullptr)) {
             return;
         }
     }
