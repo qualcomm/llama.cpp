@@ -1019,6 +1019,9 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
             const std::string name = "kernel_mul_mv_q8_0_f32_flat_r4_mc" + std::to_string(n);
             cl_kernel k = clCreateKernel(prog, name.c_str(), &err);
             backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat_r4_mc[n] = err == CL_SUCCESS ? k : nullptr;
+            const std::string name_silu = "kernel_mul_mv_q8_0_f32_flat_r4_silu_mc" + std::to_string(n);
+            k = clCreateKernel(prog, name_silu.c_str(), &err);
+            backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat_r4_silu_mc[n] = err == CL_SUCCESS ? k : nullptr;
         }
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
@@ -4889,12 +4892,15 @@ static void ggml_cl_mv_iq_aos_f32(ggml_backend_t backend, const ggml_tensor * sr
 static bool ggml_cl_mv_q8_0_flat_r4(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src0, const ggml_tensor * src1,
                                     ggml_tensor * dst, ggml_tensor_extra_cl_q8_0 * extra0_q8_0, const ggml_tensor * silu = nullptr) {
     const int n_cols = src1->ne[1];
-    if (n_cols > (silu ? 1 : 4)) {
+    if (n_cols > 4) {
         return false;
     }
-    cl_kernel kernel = silu       ? backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat_r4_silu :
-                       n_cols > 1 ? backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat_r4_mc[n_cols] :
-                                    backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat_r4;
+    cl_kernel kernel;
+    if (n_cols > 1) {
+        kernel = silu ? backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat_r4_silu_mc[n_cols] : backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat_r4_mc[n_cols];
+    } else {
+        kernel = silu ? backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat_r4_silu : backend_ctx->mul_mat.kernel_mul_mv_q8_0_f32_flat_r4;
+    }
     ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *)src1->extra;
     ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *)dst->extra;
     const cl_ulong offset1 = extra1->offset + src1->view_offs;
@@ -4935,7 +4941,7 @@ static bool ggml_cl_mv_q8_0_flat_r4(ggml_backend_opencl_context * backend_ctx, c
     CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int), &ne00));
     CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int), &ne01));
     if (silu) {
-        const int   n_u   = ggml_nelements(silu);
+        const int   n_u   = silu->ne[0];
         const float scale = ggml_get_op_params_f32(dst, 0);
         const float bias  = ggml_get_op_params_f32(dst, 1);
         CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(int),   &n_u));
@@ -4952,7 +4958,7 @@ static bool ggml_cl_mv_q8_0_flat_r4(ggml_backend_opencl_context * backend_ctx, c
     return true;
 }
 
-// mul_mat + scale + silu over the first rows of the scale, for one token on a flat q8_0 weight
+// mul_mat + scale + silu over the first rows of the scale, for up to 4 tokens on a flat q8_0 weight
 bool ggml_cl_mul_mat_q8_0_scale_silu_fused(ggml_backend_t backend, const ggml_tensor * mm, ggml_tensor * scale, const ggml_tensor * silu) {
     ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
     const ggml_tensor * src0 = mm->src[0];

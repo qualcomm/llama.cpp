@@ -1798,6 +1798,8 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
         for (int n = 2; n <= 4; ++n) {
             const std::string name = "kernel_gemv_noshuffle_q8_0_f32_r4_mc" + std::to_string(n);
             CL_CHECK((backend_ctx->mul_mat.kernel_gemv_noshuffle_q8_0_f32_r4_mc[n] = clCreateKernel(prog, name.c_str(), &err), err));
+            const std::string name_glu = "kernel_gemv_noshuffle_q8_0_f32_glu_mc" + std::to_string(n);
+            CL_CHECK((backend_ctx->mul_mat.kernel_gemv_noshuffle_q8_0_f32_glu_mc[n] = clCreateKernel(prog, name_glu.c_str(), &err), err));
         }
         CL_CHECK((backend_ctx->mul_mat.kernel_gemv_noshuffle_q8_0_f32_hc_pre = clCreateKernel(prog, "kernel_gemv_noshuffle_q8_0_f32_hc_pre", &err), err));
         CL_CHECK(clReleaseProgram(prog));

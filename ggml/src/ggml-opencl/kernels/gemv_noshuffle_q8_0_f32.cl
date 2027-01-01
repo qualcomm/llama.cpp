@@ -207,6 +207,19 @@ __kernel void kernel_gemv_noshuffle_q8_0_f32_splitk(
 // 64 rows, 4 per lane; its 16 lanes of the same rows split K. The weight images are read as
 // RGBA, one texel = 4 quants of 4 rows. No subgroup ops. M must be a multiple of 4.
 //   glu_op: REGLU=0, GEGLU=1, SWIGLU=2, GEGLU_ERF=4, GEGLU_QUICK=5 (ggml_glu_op)
+float4 q8_glu_act(float4 g, int glu_op) {
+    if (glu_op == 1) {
+        return 0.5f*g*(1.0f + tanh(0.79788456080286535587989211986876f*g*(1.0f + 0.044715f*g*g)));
+    } else if (glu_op == 2) {
+        return g / (1.0f + exp(-g));
+    } else if (glu_op == 0) {
+        return fmax(g, 0.0f);
+    } else if (glu_op == 4) {
+        return 0.5f*g*(1.0f + erf(g*0.70710678118654752440084436210484f));
+    }
+    return g*(1.0f/(1.0f + exp(-1.702f*g)));
+}
+
 #define Q8_GLU_DOT(w, y) \
     (float4)(dot(convert_float4(as_char4((w).s0)), y), dot(convert_float4(as_char4((w).s1)), y), \
              dot(convert_float4(as_char4((w).s2)), y), dot(convert_float4(as_char4((w).s3)), y))
@@ -257,22 +270,10 @@ __kernel void kernel_gemv_noshuffle_q8_0_f32_glu(
         for (int i = 0; i < 16; ++i) {
             sum += lm[i * 16 + lid];
         }
-        const float4 g = sum.lo;
-        float4 act;
-        if (glu_op == 1) {
-            act = 0.5f*g*(1.0f + tanh(0.79788456080286535587989211986876f*g*(1.0f + 0.044715f*g*g)));
-        } else if (glu_op == 2) {
-            act = g / (1.0f + exp(-g));
-        } else if (glu_op == 0) {
-            act = fmax(g, 0.0f);
-        } else if (glu_op == 4) {
-            act = 0.5f*g*(1.0f + erf(g*0.70710678118654752440084436210484f));
-        } else {
-            act = g*(1.0f/(1.0f + exp(-1.702f*g)));
-        }
-        vstore4(act * sum.hi, 0, (global float *)((global char *)dst + offsetd) + row);
+        vstore4(q8_glu_act(sum.lo, glu_op) * sum.hi, 0, (global float *)((global char *)dst + offsetd) + row);
     }
 }
+
 #undef Q8_GLU_ACC
 #undef Q8_GLU_DOT
 
@@ -402,6 +403,88 @@ Q8_R4_MC_KERNEL(3)
 REQD_SUBGROUP_SIZE_64
 #endif
 Q8_R4_MC_KERNEL(4)
+
+// Gate and up of one FFN over 2..4 columns with the GLU in the epilogue: the first half of the
+// lanes sums the gate, the second half the up weight, each as in kernel_*_r4_mc.
+#define Q8_GLU_MC_ACC(IMG, j, NC) { \
+    const uint4  w  = read_imageui(IMG, (row + (k * 8 + j) * M) / 4); \
+    const float4 w0 = convert_float4(as_char4(w.s0)), w1 = convert_float4(as_char4(w.s1)); \
+    const float4 w2 = convert_float4(as_char4(w.s2)), w3 = convert_float4(as_char4(w.s3)); \
+    Q8_R4_COL(a0, 0, j) Q8_R4_COL(a1, 1, j) \
+    if (NC > 2) Q8_R4_COL(a2, 2, j) \
+    if (NC > 3) Q8_R4_COL(a3, 3, j) }
+
+#define Q8_GLU_MC_SUM(IMG, D, NC) \
+    for (int k = kp; k < ne00 / QK8_0; k += nkp) { \
+        float4 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f; \
+        Q8_GLU_MC_ACC(IMG, 0, NC) Q8_GLU_MC_ACC(IMG, 1, NC) Q8_GLU_MC_ACC(IMG, 2, NC) Q8_GLU_MC_ACC(IMG, 3, NC) \
+        Q8_GLU_MC_ACC(IMG, 4, NC) Q8_GLU_MC_ACC(IMG, 5, NC) Q8_GLU_MC_ACC(IMG, 6, NC) Q8_GLU_MC_ACC(IMG, 7, NC) \
+        const float4 d = convert_float4(vload4(0, D + row + k * M)); \
+        s0 += a0 * d; \
+        s1 += a1 * d; \
+        if (NC > 2) s2 += a2 * d; \
+        if (NC > 3) s3 += a3 * d; \
+    }
+
+#define Q8_GLU_MC_KERNEL(NC) \
+__kernel void kernel_gemv_noshuffle_q8_0_f32_glu_mc##NC( \
+        __read_only  image1d_buffer_t gate_q,   /* RGBA */ \
+        global half  * gate_d, \
+        __read_only  image1d_buffer_t up_q,     /* RGBA */ \
+        global half  * up_d, \
+        __read_only  image1d_buffer_t src1, \
+        global float * dst, \
+        ulong offsetd, \
+        int ne00,                               /* K */ \
+        int ne01,                               /* M */ \
+        int glu_op) \
+{ \
+    const int n_half = get_local_size(0) / 2; \
+    const int lid    = get_local_id(0); \
+    const int lane   = lid % 8; \
+    const int nkp    = n_half / 8;              /* parts of K */ \
+    const int kp     = (lid % n_half) / 8; \
+    const int M      = ne01; \
+    const int row0   = (get_group_id(0) * 8 + lane) * 4; \
+    const int row    = min(row0, M - 4);        /* the grid is padded: read a valid row, guard the store */ \
+\
+    float4 s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f; \
+    if (lid < n_half) { \
+        Q8_GLU_MC_SUM(gate_q, gate_d, NC) \
+    } else { \
+        Q8_GLU_MC_SUM(up_q, up_d, NC) \
+    } \
+\
+    __local float4 lm[256 * NC]; \
+    lm[lid + 256 * 0] = s0; \
+    lm[lid + 256 * 1] = s1; \
+    if (NC > 2) lm[lid + 256 * 2] = s2; \
+    if (NC > 3) lm[lid + 256 * 3] = s3; \
+    barrier(CLK_LOCAL_MEM_FENCE); \
+\
+    const int c = lid / 8;                      /* 8 lanes per column */ \
+    if (c < NC && row0 < M) { \
+        float4 g = 0.0f, u = 0.0f; \
+        for (int i = lane; i < n_half; i += 8) { \
+            g += lm[c * 256 + i]; \
+            u += lm[c * 256 + i + n_half]; \
+        } \
+        vstore4(q8_glu_act(g, glu_op) * u, 0, (global float *)((global char *)dst + offsetd) + c * M + row); \
+    } \
+}
+
+#ifdef ADRENO_GPU
+REQD_SUBGROUP_SIZE_64
+#endif
+Q8_GLU_MC_KERNEL(2)
+#ifdef ADRENO_GPU
+REQD_SUBGROUP_SIZE_64
+#endif
+Q8_GLU_MC_KERNEL(3)
+#ifdef ADRENO_GPU
+REQD_SUBGROUP_SIZE_64
+#endif
+Q8_GLU_MC_KERNEL(4)
 
 // The gate projection of a hyper connection with the gated sum that follows it, for one token:
 //   g = A*B has n_hc = 4 streams of n_embd rows, dst[i] = scale * sum_h x[h][i] * sigmoid(g[h][i])

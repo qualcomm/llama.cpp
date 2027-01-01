@@ -710,6 +710,7 @@ struct ggml_opencl_mul_mat_kernels {
     cl_kernel kernel_mul_mv_q8_0_f32_flat_r4 = nullptr;
     cl_kernel kernel_mul_mv_q8_0_f32_flat_r4_silu = nullptr;
     cl_kernel kernel_mul_mv_q8_0_f32_flat_r4_mc[5] = {};   // by number of columns, 2..4
+    cl_kernel kernel_mul_mv_q8_0_f32_flat_r4_silu_mc[5] = {};
     cl_kernel kernel_mul_mv_iq4_nl_f32;
     cl_kernel kernel_mul_mv_iq4_nl_f32_flat;
     cl_kernel kernel_mul_mm_f32_f32_l4_lm;
@@ -772,6 +773,7 @@ struct ggml_opencl_mul_mat_kernels {
     cl_kernel kernel_gemv_noshuffle_q8_0_f32_mc;
     cl_kernel kernel_gemv_noshuffle_q8_0_f32_r4_mc[5] = {};   // by number of columns, 2..4
     cl_kernel kernel_gemv_noshuffle_q8_0_f32_glu = nullptr;
+    cl_kernel kernel_gemv_noshuffle_q8_0_f32_glu_mc[5] = {};   // by number of columns, 2..4
     cl_kernel kernel_gemv_noshuffle_q8_0_f32_r4 = nullptr;
     cl_kernel kernel_gemv_noshuffle_q8_0_f32_hc_pre = nullptr;
     cl_kernel kernel_gemm_noshuffle_q1_0_f32;

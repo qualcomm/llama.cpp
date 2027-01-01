@@ -2237,8 +2237,9 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
             return false;
         }
 
-        // decode GEMV path only (single token); prefill GEMM is separate
-        if (gate->ne[1] != 1 || up->ne[1] != 1) {
+        // decode GEMV path only (single token, up to 4 for q8_0); prefill GEMM is separate
+        const int max_cols = gate->src[0]->type == GGML_TYPE_Q8_0 && ggml_cl_q8_0_r4_mc(backend_ctx) ? 4 : 1;
+        if (gate->ne[1] > max_cols || up->ne[1] > max_cols) {
             return false;
         }
         // both projections must be q4_K (default) or q4_0, f32 activation/output.
@@ -4397,7 +4398,7 @@ void ggml_cl_mul_mat_id_q4_k_glu_fused(ggml_backend_t backend, ggml_tensor * mmi
 }
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
-// {MUL_MAT(gate), MUL_MAT(up), GLU} with noshuffle q8_0 weights, one token
+// {MUL_MAT(gate), MUL_MAT(up), GLU} with noshuffle q8_0 weights, 1..4 tokens
 static void ggml_cl_mul_mat_q8_0_glu_fused(ggml_backend_t backend, ggml_tensor * gate, ggml_tensor * up, ggml_tensor * glu) {
     ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
 
@@ -4410,6 +4411,7 @@ static void ggml_cl_mul_mat_q8_0_glu_fused(ggml_backend_t backend, ggml_tensor *
     const cl_ulong offsetd = extrad->offset + glu->view_offs;
     const int K = gate->src[0]->ne[0];
     const int M = gate->src[0]->ne[1];
+    const int N = src1->ne[1];
     const int glu_op = (int)ggml_get_glu_op(glu);
 
     cl_context context = backend_ctx->context;
@@ -4429,16 +4431,16 @@ static void ggml_cl_mul_mat_q8_0_glu_fused(ggml_backend_t backend, ggml_tensor *
 
     cl_buffer_region region;
     region.origin = extra1->offset + src1->view_offs;
-    region.size   = K * sizeof(float);
+    region.size   = K * N * sizeof(float);
     cl_mem b_sub_buf = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
     CL_CHECK(err);
     img_fmt = { CL_RGBA, CL_FLOAT };
-    img_desc.image_width = K / 4;
+    img_desc.image_width = K * N / 4;
     img_desc.buffer      = b_sub_buf;
     cl_mem b_img = clCreateImage(context, CL_MEM_READ_ONLY, &img_fmt, &img_desc, NULL, &err);
     CL_CHECK(err);
 
-    cl_kernel kernel = backend_ctx->mul_mat.kernel_gemv_noshuffle_q8_0_f32_glu;
+    cl_kernel kernel = N > 1 ? backend_ctx->mul_mat.kernel_gemv_noshuffle_q8_0_f32_glu_mc[N] : backend_ctx->mul_mat.kernel_gemv_noshuffle_q8_0_f32_glu;
     CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &qg_img));
     CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_mem),   &extra_g->d));
     CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem),   &qu_img));
@@ -4452,6 +4454,12 @@ static void ggml_cl_mul_mat_q8_0_glu_fused(ggml_backend_t backend, ggml_tensor *
 
     size_t local_size[3]  = { 64, 4, 1 };
     size_t global_size[3] = { (size_t)CEIL_DIV(M, 64) * 64, 4, 1 };
+    if (N > 1) {
+        // 32 rows, half of the lanes for each weight
+        local_size[0]  = 256;
+        global_size[0] = (size_t)CEIL_DIV(M, 32) * 256;
+        local_size[1]  = global_size[1] = 1;
+    }
     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_size, local_size, glu);
 
     CL_CHECK(clReleaseMemObject(b_img));
@@ -5894,16 +5902,17 @@ static int ggml_cl_try_fuse_shexp_dot(ggml_backend_t backend, const struct ggml_
 static int ggml_cl_try_fuse_hc_proj(ggml_backend_t backend, const struct ggml_cgraph * cgraph, int i, int tiny) {
     ggml_tensor * mm = cgraph->nodes[i];
     if (mm->op != GGML_OP_MUL_MAT || mm->src[0]->type != GGML_TYPE_Q8_0 || !ggml_cl_is_f32x4(mm->src[1]) ||
-        mm->src[1]->ne[0] != ggml_nelements(mm->src[1])) {
+        mm->src[1]->ne[0]*mm->src[1]->ne[1] != ggml_nelements(mm->src[1])) {
         return -1;
     }
+    const int64_t n_cols = mm->src[1]->ne[1];
     const int j = ggml_cl_next_compute_node(cgraph, i);
     if (j < 0) {
         return -1;
     }
     ggml_tensor * next = cgraph->nodes[j];
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
-    if ((tiny & GGML_CL_TINY_HC_PRE) && next->op == GGML_OP_DSV4_HC_PRE && ggml_get_op_params_i32(next, 1) != 0) {
+    if (n_cols == 1 && (tiny & GGML_CL_TINY_HC_PRE) && next->op == GGML_OP_DSV4_HC_PRE && ggml_get_op_params_i32(next, 1) != 0) {
         const ggml_tensor * x = next->src[0];
         const ggml_tensor * g = next->src[1];
         int i_g = -1;
@@ -5928,23 +5937,33 @@ static int ggml_cl_try_fuse_hc_proj(ggml_backend_t backend, const struct ggml_cg
 #endif
 #ifdef GGML_OPENCL_SOA_Q
     if ((tiny & GGML_CL_TINY_HC_DOWN) && next->op == GGML_OP_SCALE && next->src[0] == mm) {
-        const int k = ggml_cl_next_compute_node(cgraph, j);
+        int k = ggml_cl_next_compute_node(cgraph, j);
         if (k < 0) {
             return -1;
+        }
+        // the first rows of several tokens are made contiguous before the silu
+        int i_c = -1;
+        if (n_cols > 1) {
+            i_c = k;
+            k = ggml_cl_next_compute_node(cgraph, i_c);
+            if (k < 0 || cgraph->nodes[i_c]->op != GGML_OP_CONT || cgraph->nodes[k]->src[0] != cgraph->nodes[i_c]) {
+                return -1;
+            }
         }
         ggml_tensor * su = cgraph->nodes[k];
         if (!ggml_cl_is_unary(su, GGML_UNARY_OP_SILU)) {
             return -1;
         }
-        const ggml_tensor * v = su->src[0];
-        if (v->op != GGML_OP_VIEW || v->view_src != next || v->view_offs != 0 || !ggml_is_contiguous(v) ||
+        const ggml_tensor * v = i_c < 0 ? su->src[0] : cgraph->nodes[i_c]->src[0];
+        if (v->op != GGML_OP_VIEW || v->view_src != next || v->view_offs != 0 || v->nb[0] != sizeof(float) ||
+            v->ne[0] % 4 != 0 || v->ne[1] != n_cols || v->nb[1] != (n_cols > 1 ? next->nb[1] : v->nb[1]) || ggml_nelements(v) != v->ne[0]*n_cols ||
             !ggml_cl_is_f32x4(next) || !ggml_cl_is_f32x4(su)) {
             return -1;
         }
-        const int idxs[3] = { i, j, k };
-        const enum ggml_op ops[3] = { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_UNARY };
+        const int idxs[4] = { i, j, i_c < 0 ? k : i_c, k };
+        const enum ggml_op ops[4] = { GGML_OP_MUL_MAT, GGML_OP_SCALE, i_c < 0 ? GGML_OP_UNARY : GGML_OP_CONT, GGML_OP_UNARY };
         const int outs[2] = { j, k };
-        if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 3, ops, outs, 2) || ggml_cl_tensors_overlap(su, next) ||
+        if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, i_c < 0 ? 3 : 4, ops, outs, 2) || ggml_cl_tensors_overlap(su, next) ||
             ggml_cl_tensors_overlap(next, mm->src[1]) || ggml_cl_tensors_overlap(su, mm->src[1])) {
             return -1;
         }
