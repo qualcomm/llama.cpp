@@ -4388,8 +4388,11 @@ bool ggml_cl_mul_mat_f16_f32_attn_adreno(
                 if (ggml_cl_mul_mat_attn_coopmat(backend_ctx, src0, src1, dst)) {
                     return true;
                 }
-                ggml_cl_mul_mat_kq_kqv_adreno(backend, src0, src1, dst, /*is_kq =*/ false);
-                return true;
+                // the kernel walks src0 with nb01*ne01 per head
+                if (ne02 == 1 || nb02 == nb01 * ne01) {
+                    ggml_cl_mul_mat_kq_kqv_adreno(backend, src0, src1, dst, /*is_kq =*/ false);
+                    return true;
+                }
             }
         }
 
@@ -4673,7 +4676,7 @@ void ggml_cl_mul_mat_kq_kqv_adreno(ggml_backend_t backend, const ggml_tensor * s
         region.size = nb01 * ne01;
     } else {
         // KQV
-        region.size = nb02 * ne02;
+        region.size = nb01 * ne01 * ne02;
     }
 
     A_sub_buffer = clCreateSubBuffer((extra0->data_device), 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
@@ -4696,7 +4699,7 @@ void ggml_cl_mul_mat_kq_kqv_adreno(ggml_backend_t backend, const ggml_tensor * s
         img_desc_1d.image_width = (nb01 * ne01 / 4)/4;
     }
     else {
-        img_desc_1d.image_width = (nb02 * ne02 / 4)/4;
+        img_desc_1d.image_width = (nb01 * ne01 * ne02 / 4)/4;
     }
     img_desc_1d.buffer = A_sub_buffer;
     A_image1d = clCreateImage(context, CL_MEM_READ_ONLY, &img_fmt_1d, &img_desc_1d, NULL, &status);
