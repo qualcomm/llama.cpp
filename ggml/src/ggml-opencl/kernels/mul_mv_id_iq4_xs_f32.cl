@@ -461,16 +461,20 @@ kernel void kernel_mul_mv_id_iq4_xs_f32_glu2(
     ulong         nb02,
     int           ne11,
     ulong         nb11,
+    ulong         nb12,
+    int           ne20,
+    ulong         nb21,
     int           glu_op
 ) {
-    const int idx = get_group_id(2);
-    const int i02 = ((global int *) (src2 + offset2))[idx];
+    const int iid1 = get_group_id(2)/ne20;
+    const int idx  = get_group_id(2)%ne20;
+    const int i02  = ((global int *) (src2 + offset2 + iid1*nb21))[idx];
     if (i02 == -1) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst
         return;
     }
 
-    global float * y       = (global float *) (src1 + offset1 + (ulong)(idx % ne11)*nb11);
-    global float * dst_f32 = (global float *) (dst + offsetd) + idx*ne01;
+    global float * y       = (global float *) (src1 + offset1 + (ulong)(idx % ne11)*nb11 + (ulong)iid1*nb12);
+    global float * dst_f32 = (global float *) (dst + offsetd) + get_group_id(2)*ne01;
 
     int       ix = get_sub_group_local_id()/8;  // super block index
     const int it = get_sub_group_local_id()%8;  // sub block inside the super block

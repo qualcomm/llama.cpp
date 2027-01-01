@@ -2528,7 +2528,7 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
     // (qwen3-moe, granite-moe, olmoe, ...): two distinct expert weights over the same
     // activation and expert list, joined by one GLU, with no per-expert bias. Non-linear
     // subgraph (up does not consume gate), so it needs ggml_can_fuse_subgraph with the
-    // GLU as sole output. q4_K, q5_K and iq4_xs, decode only.
+    // GLU as sole output. q4_K, q5_K and iq4_xs, decode only, iq4_xs small batches too.
     if (ops.size() == 3 && ops.begin()[0] == GGML_OP_MUL_MAT_ID &&
         ops.begin()[1] == GGML_OP_MUL_MAT_ID && ops.begin()[2] == GGML_OP_GLU) {
         const enum ggml_op mg_ops[] = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
@@ -2551,8 +2551,10 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
             up->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32) {
             return false;
         }
-        // decode GEMV path only (single token)
-        if (gate->src[1]->ne[2] != 1) {
+        // GEMV path only, more than one token for iq4_xs
+        if (gate->src[1]->ne[2] != 1 &&
+            (wtype != GGML_TYPE_IQ4_XS ||
+             !ggml_cl_moe_small_batch(backend_ctx, gate->src[1]->ne[2], gate->src[2]->ne[0], gate->src[0]->ne[2], 16))) {
             return false;
         }
         if (wtype == GGML_TYPE_IQ4_XS) {
@@ -4488,7 +4490,10 @@ static void ggml_cl_mul_mat_id_iq4_xs_glu2_fused(ggml_backend_t backend, ggml_te
     const cl_ulong nb02   = gw->nb[2];
     const int      ne11   = src1->ne[1];
     const cl_ulong nb11   = src1->nb[1];
+    const int      ne12   = src1->ne[2];
+    const cl_ulong nb12   = src1->nb[2];
     const int      ne20   = src2->ne[0];
+    const cl_ulong nb21   = src2->nb[1];
     const int      glu_op = (int)ggml_get_glu_op(glu_tensor);
 
     cl_kernel kernel = backend_ctx->mul_mat_id.kernel_mul_mv_id_iq4_xs_f32_glu2;
@@ -4509,12 +4514,15 @@ static void ggml_cl_mul_mat_id_iq4_xs_glu2_fused(ggml_backend_t backend, ggml_te
     CL_CHECK(clSetKernelArg(kernel, 13, sizeof(cl_ulong), &nb02));
     CL_CHECK(clSetKernelArg(kernel, 14, sizeof(int),      &ne11));
     CL_CHECK(clSetKernelArg(kernel, 15, sizeof(cl_ulong), &nb11));
-    CL_CHECK(clSetKernelArg(kernel, 16, sizeof(int),      &glu_op));
+    CL_CHECK(clSetKernelArg(kernel, 16, sizeof(cl_ulong), &nb12));
+    CL_CHECK(clSetKernelArg(kernel, 17, sizeof(int),      &ne20));
+    CL_CHECK(clSetKernelArg(kernel, 18, sizeof(cl_ulong), &nb21));
+    CL_CHECK(clSetKernelArg(kernel, 19, sizeof(int),      &glu_op));
 
     // two subgroups of 64 per workgroup, 8 rows each, more on rows under 8 super blocks
     const int ndst = 2 * 8 * (8 / std::min(ne00 / 256, 8));
     size_t local_size[3]  = {64, 2, 1};
-    size_t global_size[3] = {(size_t)((ne01 + ndst - 1) / ndst) * 64, 2, (size_t)ne20};
+    size_t global_size[3] = {(size_t)((ne01 + ndst - 1) / ndst) * 64, 2, (size_t)ne20 * ne12};
 
     ggml_cl_moe_zero_skipped_rows(backend_ctx, src2, glu_tensor);
     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_size, local_size, glu_tensor);
