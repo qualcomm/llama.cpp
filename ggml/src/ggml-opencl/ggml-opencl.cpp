@@ -1493,6 +1493,7 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
 
 static void ggml_cl_free(ggml_backend_t backend) {
     ggml_backend_opencl_context * ctx = (ggml_backend_opencl_context *) backend->context;
+    ctx->pending_backends.erase(backend);
     ctx->free();
 }
 
@@ -1539,10 +1540,17 @@ static bool ggml_backend_opencl_cpy_tensor_async(ggml_backend_t backend, const g
 static void ggml_backend_opencl_synchronize(ggml_backend_t backend) {
     auto * backend_ctx = static_cast<ggml_backend_opencl_context *>(backend->context);
 
+    // nothing of this backend to wait for, do not wait for the graph of another one (e.g. a draft context)
+    if (backend_ctx->pending_backends.count(backend) == 0) {
+        return;
+    }
+
     cl_event evt;
     CL_CHECK(clEnqueueBarrierWithWaitList(backend_ctx->queue, 0, nullptr, &evt));
     CL_CHECK(clWaitForEvents(1, &evt));
     CL_CHECK(clReleaseEvent(evt));
+
+    backend_ctx->pending_backends.clear();
 }
 
 // Synchronizes the 'backend_ctx's device with others so that commands
@@ -6576,6 +6584,7 @@ static ggml_cl_rec_entry * ggml_cl_rec_cache_lookup(ggml_backend_opencl_context 
 
 static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
+    backend_ctx->pending_backends.insert(backend);
     // a routing tensor of an earlier graph may share an address with one of this graph
     backend_ctx->moe_reorder_ids = nullptr;
 
