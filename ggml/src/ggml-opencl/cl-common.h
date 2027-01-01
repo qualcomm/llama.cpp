@@ -1760,11 +1760,8 @@ struct ggml_backend_opencl_buffer_context {
         }
 
         // Delete all extras to trigger their destructors
-        for (ggml_tensor_extra_cl * e : temp_tensor_extras) {
-            delete e;
-        }
-        for (ggml_tensor_extra_cl * e : temp_tensor_extras_in_use) {
-            delete e;
+        for (auto & e : temp_tensor_extras) {
+            delete e.second;
         }
         for (ggml_tensor_extra_cl_q4_0 * e : temp_tensor_extras_q4_0) {
             delete e;
@@ -1900,16 +1897,11 @@ struct ggml_backend_opencl_buffer_context {
         }
     }
 
-    ggml_tensor_extra_cl * ggml_opencl_alloc_temp_tensor_extra() {
-        ggml_tensor_extra_cl * extra;
-        if (temp_tensor_extras.empty()) {
+    ggml_tensor_extra_cl * ggml_opencl_alloc_temp_tensor_extra(const ggml_tensor * tensor) {
+        ggml_tensor_extra_cl *& extra = temp_tensor_extras[tensor];
+        if (extra == nullptr) {
             extra = new ggml_tensor_extra_cl();
-        } else {
-            extra = temp_tensor_extras.back();
-            temp_tensor_extras.pop_back();
         }
-
-        temp_tensor_extras_in_use.push_back(extra);
 
         extra->reset();
         return extra;
@@ -2245,133 +2237,12 @@ struct ggml_backend_opencl_buffer_context {
         return extra;
     }
 
-    void reset() {
-        for (ggml_tensor_extra_cl * e : temp_tensor_extras_in_use) {
-            temp_tensor_extras.push_back(e);
-        }
-        temp_tensor_extras_in_use.clear();
+    // Extras by tensor. A rebuilt graph has its tensors at the same addresses and
+    // gets the same extras again. The graphs of other schedulers in the same buffer
+    // keep theirs, so there is no `reset` callback that frees them.
+    std::unordered_map<const ggml_tensor *, ggml_tensor_extra_cl *> temp_tensor_extras;
 
-        for (ggml_tensor_extra_cl_q1_0 * e : temp_tensor_extras_q1_0_in_use) {
-            temp_tensor_extras_q1_0.push_back(e);
-        }
-        temp_tensor_extras_q1_0_in_use.clear();
-
-        for (ggml_tensor_extra_cl_q4_0 * e : temp_tensor_extras_q4_0_in_use) {
-            temp_tensor_extras_q4_0.push_back(e);
-        }
-        temp_tensor_extras_q4_0_in_use.clear();
-
-        for (ggml_tensor_extra_cl_q4_1 * e : temp_tensor_extras_q4_1_in_use) {
-            temp_tensor_extras_q4_1.push_back(e);
-        }
-        temp_tensor_extras_q4_1_in_use.clear();
-
-        for (ggml_tensor_extra_cl_q5_0 * e : temp_tensor_extras_q5_0_in_use) {
-            temp_tensor_extras_q5_0.push_back(e);
-        }
-        temp_tensor_extras_q5_0_in_use.clear();
-
-        for (ggml_tensor_extra_cl_q5_1 * e : temp_tensor_extras_q5_1_in_use) {
-            temp_tensor_extras_q5_1.push_back(e);
-        }
-        temp_tensor_extras_q5_1_in_use.clear();
-
-        for (ggml_tensor_extra_cl_mxfp4 * e : temp_tensor_extras_mxfp4_in_use) {
-            temp_tensor_extras_mxfp4.push_back(e);
-        }
-        temp_tensor_extras_mxfp4_in_use.clear();
-
-        for (ggml_tensor_extra_cl_q8_0 * e : temp_tensor_extras_q8_0_in_use) {
-            temp_tensor_extras_q8_0.push_back(e);
-        }
-        temp_tensor_extras_q8_0_in_use.clear();
-
-        for (ggml_tensor_extra_cl_iq4_nl * e : temp_tensor_extras_iq4_nl_in_use) {
-            temp_tensor_extras_iq4_nl.push_back(e);
-        }
-        temp_tensor_extras_iq4_nl_in_use.clear();
-
-        for (ggml_tensor_extra_cl_q4_K * e : temp_tensor_extras_q4_K_in_use) {
-            temp_tensor_extras_q4_K.push_back(e);
-        }
-        temp_tensor_extras_q4_K_in_use.clear();
-
-        for (ggml_tensor_extra_cl_q5_K * e : temp_tensor_extras_q5_K_in_use) {
-            temp_tensor_extras_q5_K.push_back(e);
-        }
-        temp_tensor_extras_q5_K_in_use.clear();
-
-        for (ggml_tensor_extra_cl_q6_K * e : temp_tensor_extras_q6_K_in_use) {
-            temp_tensor_extras_q6_K.push_back(e);
-        }
-        temp_tensor_extras_q6_K_in_use.clear();
-
-        for (ggml_tensor_extra_cl_q2_K * e : temp_tensor_extras_q2_K_in_use) {
-            temp_tensor_extras_q2_K.push_back(e);
-        }
-        temp_tensor_extras_q2_K_in_use.clear();
-
-        for (ggml_tensor_extra_cl_q3_K * e : temp_tensor_extras_q3_K_in_use) {
-            temp_tensor_extras_q3_K.push_back(e);
-        }
-        temp_tensor_extras_q3_K_in_use.clear();
-
-        for (ggml_tensor_extra_cl_iq2_s * e : temp_tensor_extras_iq2_s_in_use) {
-            temp_tensor_extras_iq2_s.push_back(e);
-        }
-        temp_tensor_extras_iq2_s_in_use.clear();
-
-        for (ggml_tensor_extra_cl_iq2_xs * e : temp_tensor_extras_iq2_xs_in_use) {
-            temp_tensor_extras_iq2_xs.push_back(e);
-        }
-        temp_tensor_extras_iq2_xs_in_use.clear();
-
-        for (ggml_tensor_extra_cl_iq2_xxs * e : temp_tensor_extras_iq2_xxs_in_use) {
-            temp_tensor_extras_iq2_xxs.push_back(e);
-        }
-        temp_tensor_extras_iq2_xxs_in_use.clear();
-
-        for (ggml_tensor_extra_cl_q2_0 * e : temp_tensor_extras_q2_0_in_use) {
-            temp_tensor_extras_q2_0.push_back(e);
-        }
-        temp_tensor_extras_q2_0_in_use.clear();
-
-        for (ggml_tensor_extra_cl_iq1_m * e : temp_tensor_extras_iq1_m_in_use) {
-            temp_tensor_extras_iq1_m.push_back(e);
-        }
-        temp_tensor_extras_iq1_m_in_use.clear();
-
-        for (ggml_tensor_extra_cl_iq1_s * e : temp_tensor_extras_iq1_s_in_use) {
-            temp_tensor_extras_iq1_s.push_back(e);
-        }
-        temp_tensor_extras_iq1_s_in_use.clear();
-
-        for (ggml_tensor_extra_cl_iq3_s * e : temp_tensor_extras_iq3_s_in_use) {
-            temp_tensor_extras_iq3_s.push_back(e);
-        }
-        temp_tensor_extras_iq3_s_in_use.clear();
-
-        for (ggml_tensor_extra_cl_iq3_xxs * e : temp_tensor_extras_iq3_xxs_in_use) {
-            temp_tensor_extras_iq3_xxs.push_back(e);
-        }
-        temp_tensor_extras_iq3_xxs_in_use.clear();
-
-        for (ggml_tensor_extra_cl_iq4_xs * e : temp_tensor_extras_iq4_xs_in_use) {
-            temp_tensor_extras_iq4_xs.push_back(e);
-        }
-        temp_tensor_extras_iq4_xs_in_use.clear();
-
-        q8_0_soa_tensors.clear();
-        q4_0_soa_tensors.clear();
-    }
-
-    // Pools for extras. Available extras are in `temp_tensor_extras`. Extras
-    // being used are in `temp_tensor_extras_in_use`. At the first run, new
-    // extras get created and put in `in_use`. When the buffer is reset via
-    // the `reset` callback, all extras in `in_use` get moved to available extras
-    // for reuse.
-    std::vector<ggml_tensor_extra_cl *> temp_tensor_extras;
-    std::vector<ggml_tensor_extra_cl *> temp_tensor_extras_in_use;
+    // Extras of quantized tensors, freed with the buffer.
     std::vector<ggml_tensor_extra_cl_q1_0 *> temp_tensor_extras_q1_0;
     std::vector<ggml_tensor_extra_cl_q1_0 *> temp_tensor_extras_q1_0_in_use;
     std::vector<ggml_tensor_extra_cl_q4_0 *> temp_tensor_extras_q4_0;
