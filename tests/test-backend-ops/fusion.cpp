@@ -5163,9 +5163,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             false, 16, 8, false, false, true, false, { 1, 1 }));
     }
 
-    // q8_0 gate/up/GLU of one token, the shared expert of a MoE
+    // q8_0 gate/up/GLU of 1 to 4 tokens, the shared expert of a MoE
     for (ggml_glu_op glu_op : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU, GGML_GLU_OP_REGLU, GGML_GLU_OP_GEGLU_ERF, GGML_GLU_OP_GEGLU_QUICK}) {
-        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q8_0, glu_op, 1, 512, 2048, {0, 1}));
+        for (int64_t n_tokens : {1, 2, 3, 4}) {
+            test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q8_0, glu_op, n_tokens, 512, 2048, {0, 1}));
+        }
     }
     for (int64_t rows : {512, 520, 576, 1024, 1000}) {
         for (int64_t k : {512, 1056, 2560}) {
@@ -5442,7 +5444,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
 
     // qwen4exp decode chains
     for (const char * mode : { "scale_silu", "rms_scale", "gdn_gate", "shexp_gate", "shexp_dot", "conv_step", "hc_down", "hc_pre" }) {
-        for (int64_t n_tokens : { 1, 3 }) {
+        for (int64_t n_tokens : { 1, 2, 3, 4 }) {
             test_cases.emplace_back(new test_qwen4exp_chain(mode, n_tokens));
         }
     }
