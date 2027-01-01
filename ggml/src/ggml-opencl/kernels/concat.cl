@@ -181,3 +181,49 @@ kernel void kernel_concat_b4_t(
         }
     }
 }
+
+// dim 1..3 concat of contiguous rows of 4-byte elements. One work-item copies 4 elements, so a
+// few long rows (the conv state of a gated delta net, 8192 x 6) fill the GPU.
+kernel void kernel_concat_b4_rows(
+    global  const char * src0,
+    ulong                offset0,
+    global  const char * src1,
+    ulong                offset1,
+    global        char * dst,
+    ulong                offsetd,
+    int             ne01,
+    int             ne02,
+    int             ne03,
+    ulong           nb01,
+    ulong           nb02,
+    ulong           nb03,
+    ulong           nb11,
+    ulong           nb12,
+    ulong           nb13,
+    int             ne0,
+    int             ne2,
+    ulong           nb1,
+    ulong           nb2,
+    ulong           nb3,
+    int             dim
+) {
+    const int i0  = get_global_id(0);
+    const int i1  = get_global_id(1);
+    const int i23 = get_global_id(2);
+    const int i2  = i23 % ne2;
+    const int i3  = i23 / ne2;
+
+    if (i0 >= ne0/4) {
+        return;
+    }
+
+    global const char * x;
+    if (i1 < ne01 && i2 < ne02 && i3 < ne03) {
+        x = src0 + offset0 + i3*nb03 + i2*nb02 + i1*nb01;
+    } else {
+        x = src1 + offset1 + (i3 - (dim == 3 ? ne03 : 0))*nb13 + (i2 - (dim == 2 ? ne02 : 0))*nb12 +
+            (i1 - (dim == 1 ? ne01 : 0))*nb11;
+    }
+
+    vstore4(vload4(i0, (global const int *)x), i0, (global int *)(dst + offsetd + i3*nb3 + i2*nb2 + i1*nb1));
+}

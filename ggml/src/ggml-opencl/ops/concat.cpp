@@ -21,6 +21,7 @@ void ggml_cl_load_kernels_concat(ggml_backend_opencl_context * backend_ctx) {
         CL_CHECK((backend_ctx->concat.kernel_concat_b8 = clCreateKernel(prog, "kernel_concat_b8", &err), err));
         CL_CHECK((backend_ctx->concat.kernel_concat_b4_pack = clCreateKernel(prog, "kernel_concat_b4_pack", &err), err));
         CL_CHECK((backend_ctx->concat.kernel_concat_b4_t = clCreateKernel(prog, "kernel_concat_b4_t", &err), err));
+        CL_CHECK((backend_ctx->concat.kernel_concat_b4_rows = clCreateKernel(prog, "kernel_concat_b4_rows", &err), err));
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -111,6 +112,37 @@ void ggml_cl_concat(ggml_backend_t backend, const ggml_tensor * src0, const ggml
     }
 
     const size_t ts = ggml_type_size(dst->type);
+
+    // long contiguous rows
+    if (dim > 0 && ts == 4 && nb00 == 4 && nb10 == 4 && nb0 == 4 && ne0 >= 1024 && ne0 % 4 == 0) {
+        cl_kernel kr = backend_ctx->concat.kernel_concat_b4_rows;
+        CL_CHECK(clSetKernelArg(kr,  0, sizeof(cl_mem),   &extra0->data_device));
+        CL_CHECK(clSetKernelArg(kr,  1, sizeof(cl_ulong), &offset0));
+        CL_CHECK(clSetKernelArg(kr,  2, sizeof(cl_mem),   &extra1->data_device));
+        CL_CHECK(clSetKernelArg(kr,  3, sizeof(cl_ulong), &offset1));
+        CL_CHECK(clSetKernelArg(kr,  4, sizeof(cl_mem),   &extrad->data_device));
+        CL_CHECK(clSetKernelArg(kr,  5, sizeof(cl_ulong), &offsetd));
+        CL_CHECK(clSetKernelArg(kr,  6, sizeof(int),      &ne01));
+        CL_CHECK(clSetKernelArg(kr,  7, sizeof(int),      &ne02));
+        CL_CHECK(clSetKernelArg(kr,  8, sizeof(int),      &ne03));
+        CL_CHECK(clSetKernelArg(kr,  9, sizeof(cl_ulong), &nb01));
+        CL_CHECK(clSetKernelArg(kr, 10, sizeof(cl_ulong), &nb02));
+        CL_CHECK(clSetKernelArg(kr, 11, sizeof(cl_ulong), &nb03));
+        CL_CHECK(clSetKernelArg(kr, 12, sizeof(cl_ulong), &nb11));
+        CL_CHECK(clSetKernelArg(kr, 13, sizeof(cl_ulong), &nb12));
+        CL_CHECK(clSetKernelArg(kr, 14, sizeof(cl_ulong), &nb13));
+        CL_CHECK(clSetKernelArg(kr, 15, sizeof(int),      &ne0));
+        CL_CHECK(clSetKernelArg(kr, 16, sizeof(int),      &ne2));
+        CL_CHECK(clSetKernelArg(kr, 17, sizeof(cl_ulong), &nb1));
+        CL_CHECK(clSetKernelArg(kr, 18, sizeof(cl_ulong), &nb2));
+        CL_CHECK(clSetKernelArg(kr, 19, sizeof(cl_ulong), &nb3));
+        CL_CHECK(clSetKernelArg(kr, 20, sizeof(cl_int),   &dim));
+        size_t lws[3] = { 64, 1, 1 };
+        size_t gws[3] = { (size_t)CEIL_DIV(ne0, 256) * 64, (size_t)ne1, (size_t)ne2 * ne3 };
+        backend_ctx->enqueue_ndrange_kernel(kr, 3, gws, lws, dst);
+        return;
+    }
+
     // the pack kernel copies 4-byte elements, so it is only valid for those.
     const bool concat_pack = (dim == 0 && ne0 < 32 && ts == 4);
     cl_kernel kernel;
