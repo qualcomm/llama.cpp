@@ -17,8 +17,8 @@ kernel void kernel_pad(
 
     int i0 = get_global_id(0);
     int i1 = get_group_id(1);
-    int i2 = get_group_id(2) % ne2;
-    int i3 = get_group_id(2) / ne2;
+    int i2 = (int)get_group_id(2) % ne2;
+    int i3 = (int)get_group_id(2) / ne2;
 
     if (i0 >= ne0 || i1 >= ne1 || i2 >= ne2 || i3 >= ne3) {
         return;

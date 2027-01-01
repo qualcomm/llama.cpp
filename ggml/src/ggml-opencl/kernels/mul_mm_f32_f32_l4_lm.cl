@@ -70,8 +70,8 @@ kernel void kernel_mul_mm_f32_f32_l4_lm(
     local lm_st buf_a[BM * BK];
     local lm_st buf_b[BN * BK];
 
-    const int nbatch    = get_global_size(2) / nsplit;
-    const int ks        = get_global_id(2) / nbatch;
+    const int nbatch    = (int)get_global_size(2) / nsplit;
+    const int ks        = (int)get_global_id(2) / nbatch;
     const int batch_idx = get_global_id(2) - ks * nbatch;
 
     const int k_begin = ks * kslice;
