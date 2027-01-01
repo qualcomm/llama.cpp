@@ -966,6 +966,13 @@ bool llama_context::sched_shareable() const {
         }
     }
 
+    // each new graph in a shared buffer would force the other context to rebuild its graph too
+    for (auto * buft : backend_buft) {
+        if (ggml_backend_buft_has_reset(buft)) {
+            return false;
+        }
+    }
+
     // pipeline parallelism keeps several copies of the split inputs in flight
     return !cparams.pipeline_parallel;
 }
