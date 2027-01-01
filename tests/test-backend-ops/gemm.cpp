@@ -310,6 +310,47 @@ struct test_mul_mat_strided_b : public test_case {
     }
 };
 
+// GGML_OP_MUL_MAT with an f16 src0 whose rows are strided in memory and a contiguous src1:
+// KQV without flash attention, src0 is the first k cells of the transposed V cache
+struct test_mul_mat_strided_a : public test_case {
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+    const int64_t k_v; // row length of src0 in memory, k_v > k
+    const int64_t n_head_kv;
+    const int64_t gqa; // heads of src1 per head of src0
+
+    std::string vars() override {
+        return VARS_TO_STR6(m, n, k, k_v, n_head_kv, gqa);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_mul_mat_strided_a(int64_t m = 64, int64_t n = 32, int64_t k = 256, int64_t k_v = 512, int64_t n_head_kv = 2, int64_t gqa = 4)
+        : m(m), n(n), k(k), k_v(k_v), n_head_kv(n_head_kv), gqa(gqa) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        GGML_ASSERT(k_v > k);
+        ggml_tensor * a = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, k_v, m, n_head_kv);
+        a = ggml_view_3d(ctx, a, k, m, n_head_kv, a->nb[1], a->nb[2], 0);
+        ggml_set_name(a, "a");
+
+        ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n, n_head_kv*gqa);
+        ggml_set_name(b, "b");
+
+        ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return ggml_op_name(GGML_OP_MUL_MAT);
+    }
+};
+
 // GGML_OP_MUL_MAT(_ID) with src0 and src1 views that start at an odd element, so pairs of elements are not aligned
 struct test_mul_mat_odd_offset : public test_case {
     const ggml_type type_a;
@@ -2129,6 +2170,18 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 128, 45,  64, { 8,  1}, {4, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 1056, 1, 193, {1,  1}, {4, 1}, {0, 2, 1, 3}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 1056, 1, 67,  {1,  1}, {4, 1}, {0, 2, 1, 3}));
+
+    // prefill without flash attention, gqa 4: KQ, KQV, and a src0 with a gap between the heads
+    for (int m : {64, 256}) {
+        for (int n : {32, 77}) {
+            for (int k : {64, 256}) {
+                test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, m, n, k, {2, 1}, {4, 1}, {0, 2, 1, 3}));
+                test_cases.emplace_back(new test_mul_mat_strided_a(m, n, k, 2*k, 2, 4));
+                test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, m, n, k, {2, 1}, {4, 1}, {0, 1, 2, 3}, 0, 1, false, 2*m));
+            }
+        }
+    }
+
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 16, 32, 32, { 1,  1}, {1, 1}, {0, 1, 2, 3}, 64, 3));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 64, 77, 77, {12,1}, {1,1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 32, 4, 96, {3, 2}, {1, 1}, {0, 1, 2, 3}, 0, 1, true));
