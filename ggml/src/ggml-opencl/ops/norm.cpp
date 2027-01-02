@@ -24,6 +24,8 @@ void ggml_cl_load_kernels_norm(ggml_backend_opencl_context * backend_ctx) {
             cl_program_for_kernel(backend_ctx, kernel_src, compile_opts, backend_ctx->program_norm, 1), "kernel_norm", &err), err));
         CL_CHECK((backend_ctx->norm.kernel_norm_mul_add = clCreateKernel(
             cl_program_for_kernel(backend_ctx, kernel_src, compile_opts, backend_ctx->program_norm, 2), "kernel_norm_mul_add", &err), err));
+        CL_CHECK((backend_ctx->norm.kernel_add_norm_mul_add = clCreateKernel(
+            cl_program_for_kernel(backend_ctx, kernel_src, compile_opts, backend_ctx->program_norm, 3), "kernel_add_norm_mul_add", &err), err));
         GGML_LOG_CONT(".");
     }
 }
@@ -169,4 +171,82 @@ void ggml_opencl_op_norm_fused(ggml_backend_t backend, ggml_tensor * norm_tensor
     CL_CHECK(clSetKernelArg(kernel, 33, sizeof(cl_float2) * num_subgroups, NULL));
 
     backend_ctx->enqueue_ndrange_kernel(kernel, 3, gws, lws, dst);
+}
+
+// [add (bias row)] + add + norm + mul + add in one dispatch: s = a + b (the add tensor, still the
+// residual stream), with the bias row of b when its add was folded, y = norm(s) * w + e (the add2
+// tensor). Matched by ggml_opencl_can_fuse_add_norm.
+void ggml_opencl_op_add_norm_fused(ggml_backend_t backend, ggml_tensor * bias, ggml_tensor * add, ggml_tensor * norm, ggml_tensor * mul, ggml_tensor * add2) {
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
+    const ggml_tensor * a = add->src[0];
+    const ggml_tensor * b = add->src[1];
+    const ggml_tensor * c = b;
+    if (bias != nullptr) {
+        a = add->src[0] == bias ? add->src[1] : add->src[0];
+        b = bias->src[0];
+        c = bias->src[1];
+    }
+    const ggml_tensor * w = mul->src[0] == norm ? mul->src[1] : mul->src[0];
+    const ggml_tensor * e = add2->src[0] == mul ? add2->src[1] : add2->src[0];
+
+    ggml_tensor_extra_cl * ea = (ggml_tensor_extra_cl *)a->extra;
+    ggml_tensor_extra_cl * eb = (ggml_tensor_extra_cl *)b->extra;
+    ggml_tensor_extra_cl * ec = (ggml_tensor_extra_cl *)c->extra;
+    ggml_tensor_extra_cl * ew = (ggml_tensor_extra_cl *)w->extra;
+    ggml_tensor_extra_cl * ee = (ggml_tensor_extra_cl *)e->extra;
+    ggml_tensor_extra_cl * es = (ggml_tensor_extra_cl *)add->extra;
+    ggml_tensor_extra_cl * ey = (ggml_tensor_extra_cl *)add2->extra;
+    cl_ulong oa = ea->offset + a->view_offs;
+    cl_ulong ob = eb->offset + b->view_offs;
+    cl_ulong oc = ec->offset + c->view_offs;
+    cl_ulong ow = ew->offset + w->view_offs;
+    cl_ulong oe = ee->offset + e->view_offs;
+    cl_ulong os = es->offset + add->view_offs;
+    cl_ulong oy = ey->offset + add2->view_offs;
+
+    float eps;
+    memcpy(&eps, norm->op_params, sizeof(float));
+    const int    ne00  = (int)add->ne[0];
+    const int    kc    = bias != nullptr;
+    const size_t nrows = (size_t)ggml_nrows(add);
+
+    size_t sgs;
+    if (backend_ctx->gpu_family == ADRENO) sgs = 64;
+    else if (backend_ctx->gpu_family == INTEL) sgs = 32;
+    else GGML_ASSERT(false && "Unsupported GPU");
+
+    cl_kernel kernel = backend_ctx->norm.kernel_add_norm_mul_add;
+
+    // sized as for kernel_norm_mul_add
+    int nth = sgs;
+    int max_workgroup_size = backend_ctx->get_kernel_workgroup_size(kernel);
+    while (nth < ne00/4 && nth < max_workgroup_size) nth *= 2;
+    nth = MIN(nth, max_workgroup_size);
+    nth = MIN(nth, ne00/4);
+
+    size_t num_subgroups = (nth + sgs - 1) / sgs;
+
+    CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &ea->data_device));
+    CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &oa));
+    CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),   &eb->data_device));
+    CL_CHECK(clSetKernelArg(kernel,  3, sizeof(cl_ulong), &ob));
+    CL_CHECK(clSetKernelArg(kernel,  4, sizeof(cl_mem),   &ec->data_device));
+    CL_CHECK(clSetKernelArg(kernel,  5, sizeof(cl_ulong), &oc));
+    CL_CHECK(clSetKernelArg(kernel,  6, sizeof(cl_mem),   &ew->data_device));
+    CL_CHECK(clSetKernelArg(kernel,  7, sizeof(cl_ulong), &ow));
+    CL_CHECK(clSetKernelArg(kernel,  8, sizeof(cl_mem),   &ee->data_device));
+    CL_CHECK(clSetKernelArg(kernel,  9, sizeof(cl_ulong), &oe));
+    CL_CHECK(clSetKernelArg(kernel, 10, sizeof(cl_mem),   &es->data_device));
+    CL_CHECK(clSetKernelArg(kernel, 11, sizeof(cl_ulong), &os));
+    CL_CHECK(clSetKernelArg(kernel, 12, sizeof(cl_mem),   &ey->data_device));
+    CL_CHECK(clSetKernelArg(kernel, 13, sizeof(cl_ulong), &oy));
+    CL_CHECK(clSetKernelArg(kernel, 14, sizeof(int),      &ne00));
+    CL_CHECK(clSetKernelArg(kernel, 15, sizeof(int),      &kc));
+    CL_CHECK(clSetKernelArg(kernel, 16, sizeof(float),    &eps));
+    CL_CHECK(clSetKernelArg(kernel, 17, sizeof(cl_float2) * num_subgroups, NULL));
+
+    size_t gws[] = {nrows*(size_t)nth, 1, 1};
+    size_t lws[] = {(size_t)nth, 1, 1};
+
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, gws, lws, add2);
 }
