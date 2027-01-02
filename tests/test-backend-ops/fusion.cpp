@@ -4799,7 +4799,8 @@ struct test_clippable_linear : public test_case {
     }
 
     double max_nmse_err() override {
-        return 5e-4;
+        // half accumulators: the error grows with the row length of the down projection
+        return 1e-3;
     }
 
     test_clippable_linear(ggml_type type_a, int64_t m, int64_t n, int64_t k, int n_mm = 3, bool clamp = true,
