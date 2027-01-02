@@ -217,6 +217,7 @@ struct ggml_opencl_rope_kernels {
     cl_kernel kernel_rope_norm_f16;
     cl_kernel kernel_rope_neox_f32;
     cl_kernel kernel_rope_neox_f16;
+    cl_kernel kernel_rope_neox_f32_rms_2d;
     cl_kernel kernel_rope_multi_f32;
     cl_kernel kernel_rope_multi_f16;
     cl_kernel kernel_rope_vision_f32;
