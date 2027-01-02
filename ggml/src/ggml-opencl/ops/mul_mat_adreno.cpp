@@ -8411,7 +8411,11 @@ void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             static const int split_env = ggml_cl_env_int("GGML_OPENCL_Q8_GEMM_SPLIT_MB", -1);
             const size_t split_bytes = (size_t)(split_env >= 0 ? split_env :
                 backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ? 4 : 0) * 1024 * 1024;
-            const int n_split = split_bytes > 0 && N > 64 ?
+            // A8X: the rate drops with the rows of one dispatch (0.7x at 4096 rows), so 1024-row ranges there.
+            // With few tokens a range has too few workgroups to fill the GPU.
+            const bool a8x_rows = split_env < 0 && backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X &&
+                ((M > 4096 && N >= 128) || (M > 3072 && N >= 512) || (M > 2048 && (size_t)M * N > 3072 * 4096));
+            const int n_split = a8x_rows ? CEIL_DIV(M, 1024) : split_bytes > 0 && N > 64 ?
                 (int)MIN(CEIL_DIV((size_t)M * K, split_bytes), (size_t)MAX(M / 1024, 1)) : 1;
             // whole 512-row steps keep the sub-buffer origins aligned
             const int m_step  = n_split > 1 ? (int)CEIL_DIV(CEIL_DIV(M, n_split), 512) * 512 : M;
