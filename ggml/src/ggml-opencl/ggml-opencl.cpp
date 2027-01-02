@@ -8685,7 +8685,8 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                 { 64,  72}, { 72,  64}, { 72,  72}, { 96,  64},
                 {112, 112}, {128, 128}, {128,  96}, {192, 128},
                 {192, 192}, {256, 256},
-                {512, 512},
+                {320, 256},
+                {512, 512}, {576, 512},
             };
 
             bool dims_supported = false;
@@ -8745,7 +8746,12 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             // Where a program may hold only one kernel, only the f32_f16 programs are split
             // that way. The other types fall back to the unfused path, which is correct.
             if (backend_ctx->split_kernel_programs && !adreno_art_compiler_quirks(backend_ctx) &&
-                (!is_f32_f16 || dk == 512)) {
+                (!is_f32_f16 || dk >= 320)) {
+                return false;
+            }
+
+            // f32 Q with f16 K/V only
+            if ((dk == 320 || dk == 576) && (backend_ctx->gpu_family == INTEL || !is_f32_f16)) {
                 return false;
             }
 

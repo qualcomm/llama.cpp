@@ -686,6 +686,12 @@ void ggml_opencl_ensure_fa_pre_kernels(ggml_backend_opencl_context * backend_ctx
 // no K-split. Measured on gemma-4-E4B @d4096 (X2-90): ~30 ms/token for the 7
 // global layers = 3.9 GB/s against a ~130 GB/s roofline.
 //
+// The f32_f16 program is too large for the Adreno compiler at these head sizes:
+// the decode and the prefill kernels are built as separate programs.
+static bool ggml_opencl_fa_decode_only_dk(int dk) {
+    return dk >= 320;
+}
+
 // FA_VEC_ONLY isolates q1_vec exactly as FA_PREFILL_ONLY isolates the BM tile,
 // so the compiler only ever sees one kernel. Best-effort: on failure the
 // dispatch falls back to q1 as before.
@@ -1107,14 +1113,14 @@ static cl_kernel ggml_opencl_ensure_fa_gqa2_c8(ggml_backend_opencl_context * bac
 // DK=512; isolating the tile keeps it under the host-memory ceiling (see
 // [[opencl_adreno_split_programs]]). split=false → N_SPLIT=1 → f32_f16;
 // split=true → N_SPLIT=cfg → f32_f16_split. Returns true if the tile registered.
-bool ggml_opencl_ensure_fa_f32_f16_prefill_512(ggml_backend_opencl_context * backend_ctx, bool split) {
-    const int dk = 512, dv = 512;
+bool ggml_opencl_ensure_fa_f32_f16_prefill_512(ggml_backend_opencl_context * backend_ctx, int dk, int dv, bool split) {
     const std::pair<int, int> dk_dv = {dk, dv};
     auto & target = split ? backend_ctx->fa.f32_f16_split : backend_ctx->fa.f32_f16;
     if (target.count(dk_dv) > 0) return true;
 
-    static bool failed[2] = { false, false };
-    if (failed[split ? 1 : 0]) return false;
+    static std::set<std::pair<int, int>> failed_dims[2];
+    auto & failed = failed_dims[split ? 1 : 0];
+    if (failed.count(dk_dv) > 0) return false;
 
     // See the note in ggml_opencl_ensure_fa_f32_f16_vec_512 -- do not latch a failure
     // from a build attempted before the shared compile options exist.
@@ -1124,8 +1130,8 @@ bool ggml_opencl_ensure_fa_f32_f16_prefill_512(ggml_backend_opencl_context * bac
     for (const auto & d : g_opencl_fa_dims) {
         if (d.dk == dk && d.dv == dv) { cfg = &d; break; }
     }
-    if (cfg == nullptr) { failed[split ? 1 : 0] = true; return false; }
-    if (split && cfg->n_split <= 1) { failed[1] = true; return false; }
+    if (cfg == nullptr) { failed.insert(dk_dv); return false; }
+    if (split && cfg->n_split <= 1) { failed.insert(dk_dv); return false; }
 
     const ggml_opencl_fa_variant variant = split ? FA_VARIANT_F32_F16_SPLIT : FA_VARIANT_F32_F16;
     std::string opts = ggml_opencl_fa_compile_opts(backend_ctx, cfg, variant) + " -D FA_PREFILL_ONLY";
@@ -1134,11 +1140,11 @@ bool ggml_opencl_ensure_fa_f32_f16_prefill_512(ggml_backend_opencl_context * bac
         ggml_opencl_fa_kernel_src(FA_VARIANT_F32_F16).c_str(), opts,
         /*fatal=*/false, split ? "fa f32_f16 prefill512 split" : "fa f32_f16 prefill512",
         /*bin_size=*/0, backend_ctx->queue);
-    if (!prog) { failed[split ? 1 : 0] = true; return false; }
+    if (!prog) { failed.insert(dk_dv); return false; }
 
     cl_int err;
     cl_kernel k = clCreateKernel(prog, "flash_attn_f32_f16", &err);
-    if (err != CL_SUCCESS) { clReleaseProgram(prog); failed[split ? 1 : 0] = true; return false; }
+    if (err != CL_SUCCESS) { clReleaseProgram(prog); failed.insert(dk_dv); return false; }
     target[dk_dv] = k;
     if (split) {
         backend_ctx->fa.f32_f16_split_wg_size[dk_dv]       = cfg->bm * cfg->n_split;
@@ -1215,7 +1221,7 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
             // contract; that flip-flop corrupts scheduler op-placement across
             // reserve passes and crashes (stack overrun) before FA even
             // dispatches. Key the cache-hit on the map the build populates.
-            const bool decode_only = (dk == 512);
+            const bool decode_only = ggml_opencl_fa_decode_only_dk(dk);
             if (decode_only ? (backend_ctx->fa.f32_f16_q1.count(dk_dv) > 0)
                             : (backend_ctx->fa.f32_f16.count(dk_dv)    > 0)) {
                 return true;
@@ -1294,9 +1300,9 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
     // builds its decode half (-D FA_DECODE_ONLY: q1, q1_split, q1_vec, merge) and its
     // BM-tile half (-D FA_PREFILL_ONLY) as two programs. The vec/MQ/local-tile decode
     // variants and the extra MQ programs are skipped there, as for DK=512.
-    const bool fa_e17_split = variant == FA_VARIANT_F32_F16 && dk != 512 &&
+    const bool fa_e17_split = variant == FA_VARIANT_F32_F16 && !ggml_opencl_fa_decode_only_dk(dk) &&
                               adreno_art_compiler_quirks(backend_ctx);
-    const bool fa_decode_only = (variant == FA_VARIANT_F32_F16 && dk == 512) || fa_e17_split;
+    const bool fa_decode_only = (variant == FA_VARIANT_F32_F16 && ggml_opencl_fa_decode_only_dk(dk)) || fa_e17_split;
     if (fa_e17_split) {
         opts += " -D FA_DECODE_ONLY";
     } else if (variant == FA_VARIANT_F32_F16_SPLIT) {
@@ -5835,7 +5841,7 @@ bool ggml_opencl_supports_fa_prefill_512(ggml_backend_opencl_context * backend_c
                                      op->src[4], const_cast<ggml_tensor *>(op), /*check_only=*/true)) {
         return true;
     }
-    return ggml_opencl_ensure_fa_f32_f16_prefill_512(backend_ctx, /*split=*/false);
+    return ggml_opencl_ensure_fa_f32_f16_prefill_512(backend_ctx, 512, 512, /*split=*/false);
 }
 
 // True when ggml_cl_flash_attn sends this node to the library (WMM) prefill: no earlier path takes
@@ -5941,7 +5947,7 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
     // Adreno — it never uses the BM-tile path, and the prepass + split-tile
     // programs OOM the shader compiler at DK=512. supports_op only admits
     // n_q==1 here, so prefill is already on CPU. See [[opencl_adreno_split_programs]].
-    const bool fa_decode_only_512 = (d_head_q == 512);
+    const bool fa_decode_only_512 = ggml_opencl_fa_decode_only_dk(d_head_q);
 
     // Per-variant lazy compile for this (dk, dv). DK=512 decode (n_q==1) needs
     // no prepass; DK=512 prefill (n_q>1) does, so compile it then.
@@ -5995,14 +6001,14 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
             // shared decode program must drop it to stay under the compiler's
             // host-memory ceiling). Without it decode falls back to q1, which
             // spills 2 KB/work-item of o_acc at DV=512.
-            if (n_q == 1) {
+            if (n_q == 1 && d_head_q == 512 && d_head_v == 512) {
                 ggml_opencl_ensure_fa_f32_f16_vec_512(backend_ctx);
             }
             // DK=512: the BM-tile prefill kernels come from their own minimal
             // FA_PREFILL_ONLY programs (the shared split variant would OOM).
             if (n_q > 1) {
-                ggml_opencl_ensure_fa_f32_f16_prefill_512(backend_ctx, /*split=*/false);
-                ggml_opencl_ensure_fa_f32_f16_prefill_512(backend_ctx, /*split=*/true);
+                ggml_opencl_ensure_fa_f32_f16_prefill_512(backend_ctx, d_head_q, d_head_v, /*split=*/false);
+                ggml_opencl_ensure_fa_f32_f16_prefill_512(backend_ctx, d_head_q, d_head_v, /*split=*/true);
             }
         } else {
             ggml_opencl_ensure_fa_variant(backend_ctx, d_head_q, d_head_v, FA_VARIANT_F32_F16_SPLIT);

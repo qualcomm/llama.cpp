@@ -1324,7 +1324,7 @@ struct ggml_opencl_mul_mat_id_kernels {
 void ggml_cl_init_fa_dims_table(bool x1e);
 bool ggml_opencl_supports_fa_prefill_512(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * op);
 bool ggml_opencl_ensure_fa_f32_f16_prefill_512(
-        ggml_backend_opencl_context * backend_ctx, bool split);
+        ggml_backend_opencl_context * backend_ctx, int dk, int dv, bool split);
 bool ggml_opencl_ensure_fa_f32_f16_vec_512(ggml_backend_opencl_context * backend_ctx);
 bool use_fa_bin_kernels_prefill(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * sinks);
 
