@@ -3943,8 +3943,10 @@ bool ggml_cl_fa_coopmat_can_use(const ggml_backend_opencl_context * backend_ctx,
     // K/V rows are read 2 bytes at a time (f16 values, or q8_0 / q4_0 blocks)
     const size_t kv_ts = ggml_type_size(k->type);
     const int64_t n_head = q->ne[2], n_head_kv = k->ne[2];
+    // KV tail: only the f16 prefill build of head 64 masks it (encoders)
+    const bool kv_tail = !rows && hi == 0 && ti == 0 && n_kv > 64 && q->ne[1] >= 64;
     return k->ne[0] == q->ne[0] &&
-           n_kv % 64 == 0 && v->ne[1] == k->ne[1] &&
+           (n_kv % 64 == 0 || kv_tail) && v->ne[1] == k->ne[1] &&
            q->ne[3] == n_slices && k->ne[3] == 1 && v->ne[3] == 1 &&
            n_head_kv > 0 && n_head % n_head_kv == 0 && n_head / n_head_kv <= 64 && v->ne[2] == n_head_kv &&
            q->nb[0] == sizeof(float) && k->nb[0] == kv_ts && v->nb[0] == kv_ts &&
@@ -4008,7 +4010,7 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     if (n_waves < 48) {
         n_split = std::max(1, std::min(4, n_kv / 256));
     }
-    int kv_per_split = ((n_kv / 64 + n_split - 1) / n_split) * 64;
+    int kv_per_split = (((n_kv + 63) / 64 + n_split - 1) / n_split) * 64;
     // n_q * G <= 4 query rows per kv head (decode at GQA 1-4, spec verify of up to 4 tokens at GQA 1) on the vector
     // kernel, split to about 512 waves: Phi-3.5-mini tg32 @ d4096 on the 850 13.0 -> 19.2 t/s, Llama-3.2-3B
     // 23.7 -> 25.7. More rows would need a second wave per kv head re-reading the KV: the matrix unit kernel,
@@ -4032,7 +4034,7 @@ static void ggml_cl_fa_coopmat_run(ggml_backend_t backend, ggml_tensor * dst) {
     auto * ed = (ggml_tensor_extra_cl *) dst->extra;
     const ggml_tensor * sinks = dst->src[4];
     auto * es = sinks ? (ggml_tensor_extra_cl *) sinks->extra : nullptr;
-    // no mask: every row reads one zero row (stride 0), kept across calls
+    // no mask: every row reads one zero row (stride 0), kept across calls; the FA_OPT_MASK build does not read it
     cl_mem   buf_m;
     cl_ulong offm, nbm1, nbm3;
     if (em) {

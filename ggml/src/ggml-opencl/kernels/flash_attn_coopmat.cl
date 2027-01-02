@@ -25,6 +25,8 @@
 // softcap != 0: S = softcap * tanh(S) (Q is pre-scaled by scale / softcap). ALiBi (max_bias > 0): the mask is
 // scaled by the head's slope (m0, m1, n_head_log2 as on the CPU); -inf entries stay fully masked.
 // n_kv must be a multiple of 64 (llama pads the KV to 256).
+// -DFA_KV_TAIL (f16 prefill build): any n_kv >= 64. The last tile ends at n_kv and the rows it repeats are masked.
+// -DFA_OPT_MASK (f16 prefill build): without a mask (nbm1 == 0) the mask is not read.
 //
 // n_slices > 1 (ggml_flash_attn_ext_rows): dim 1 also runs over the slices; slice s reads q and mask at
 // offsets s*nbq3 and s*nbm3 and writes dst rows s*n_q... With FA_KV_ROWS, mask column j of slice s uses
@@ -128,6 +130,13 @@ typedef union { char2048 v; uint8 u; } ai_row_t;
 // ops, and the running max starts at -32768: a masked score then contributes exp(-65504 - m) == 0 even
 // in a KV split with no unmasked score, whose large masked V would otherwise overflow the half P.V.
 #define NEG_BIG (-32768.0f)
+
+// first KV row of the tile that starts at j0
+#ifdef FA_KV_TAIL
+#define JT jt
+#else
+#define JT j0
+#endif
 // local Q, row = lane. A padded pitch keeps the 64 lanes' 16-half reads on different banks; at DK = 256
 // the pad would take it past 32 KB, so those rows are unpadded and their 16-half chunks rotated by lane.
 #if DK == 256
@@ -481,6 +490,9 @@ kernel void kernel_fa_coopmat(
     }
 #else
     for (int j0 = j_beg; j0 < j_end; j0 += 64) {
+#ifdef FA_KV_TAIL
+        const int jt = min(j0, n_kv - 64);
+#endif
 #ifdef FA_QK_I8
         const int  jb     = j0;
         global const char * k8r = k8b + (ulong)j0 * DK;
@@ -535,7 +547,7 @@ kernel void kernel_fa_coopmat(
         const int  jb     = contig ? r0 : j0;
         global const half * kr = kb + (ulong)max(rl, 0) * ldk;
 #else
-        const int  jb     = j0;
+        const int  jb     = JT;
 #endif
 #ifdef FA_SHARED_S
         for (int kk = wv * (DR / 16 / NDV); kk < (wv + 1) * (DR / 16 / NDV); kk++) {
@@ -591,10 +603,33 @@ kernel void kernel_fa_coopmat(
 #ifndef FA_STREAM_P
         // prefill build: all 64 probabilities at once, then the four P.V updates
 #ifndef FA_QK_I8
-        float16 s0 = convert_float16(us.s.h0) + load_mask16(mr + j0 +  0, slope);
-        float16 s1 = convert_float16(us.s.h1) + load_mask16(mr + j0 + 16, slope);
-        float16 s2 = convert_float16(us.s.h2) + load_mask16(mr + j0 + 32, slope);
-        float16 s3 = convert_float16(us.s.h3) + load_mask16(mr + j0 + 48, slope);
+#ifdef FA_OPT_MASK
+        float16 s0 = convert_float16(us.s.h0);
+        float16 s1 = convert_float16(us.s.h1);
+        float16 s2 = convert_float16(us.s.h2);
+        float16 s3 = convert_float16(us.s.h3);
+        if (nbm1 != 0) {
+            s0 += load_mask16(mr + JT +  0, slope);
+            s1 += load_mask16(mr + JT + 16, slope);
+            s2 += load_mask16(mr + JT + 32, slope);
+            s3 += load_mask16(mr + JT + 48, slope);
+        }
+#else
+        float16 s0 = convert_float16(us.s.h0) + load_mask16(mr + JT +  0, slope);
+        float16 s1 = convert_float16(us.s.h1) + load_mask16(mr + JT + 16, slope);
+        float16 s2 = convert_float16(us.s.h2) + load_mask16(mr + JT + 32, slope);
+        float16 s3 = convert_float16(us.s.h3) + load_mask16(mr + JT + 48, slope);
+#endif
+#ifdef FA_KV_TAIL
+        if (jt != j0) {
+            // rows before j0 were in the tile before
+            const int16 c = (int16)(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15) + (jt - j0);
+            s0 = select(s0, (float16)(-65504.0f), c +  0 < 0);
+            s1 = select(s1, (float16)(-65504.0f), c + 16 < 0);
+            s2 = select(s2, (float16)(-65504.0f), c + 32 < 0);
+            s3 = select(s3, (float16)(-65504.0f), c + 48 < 0);
+        }
+#endif
 #endif
 
         float16 mx = fmax(fmax(s0, s1), fmax(s2, s3));
