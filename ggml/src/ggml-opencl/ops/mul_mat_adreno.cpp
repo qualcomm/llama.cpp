@@ -1885,7 +1885,8 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
         backend_ctx->q4k_cok_nsg = q4k_cok_nsg;
         cl_program prog = ggml_cl_build_cok_program(backend_ctx, kernel_src.c_str(), compile_opts,
                                                     q4k_cok_nsg, &backend_ctx->q4k_cok_nsg);
-        CL_CHECK((backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32 = clCreateKernel(prog, "kernel_gemm_noshuffle_q4_k_f32", &err), err));
+        // the 642L's compiler (E031.38) gives wrong results for this one in a program with the others
+        CL_CHECK((backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32 = clCreateKernel(cl_program_for_kernel(backend_ctx, kernel_src, compile_opts, prog, 1), "kernel_gemm_noshuffle_q4_k_f32", &err), err));
         CL_CHECK((backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_r1 = clCreateKernel(prog, "kernel_gemm_noshuffle_q4_k_f32_r1", &err), err));
         CL_CHECK((backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_kimg = clCreateKernel(prog, "kernel_gemm_noshuffle_q4_k_f32_kimg", &err), err));
         CL_CHECK((backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_cok = clCreateKernel(prog, "kernel_gemm_noshuffle_q4_k_f32_cok", &err), err));
@@ -11648,7 +11649,8 @@ void ggml_cl_mul_mat_q4_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         const bool use_r4_wimg_nr_alt = use_r4_wimg_nr && q4k_nsg_alt_on
                                       && !use_cok_r8 && !use_r2_wimg_nr
                                       && backend_ctx->compute_units > 0 && q4k_nsg_wgpcu > 0
-                                      && q4k_cok_wgs > (size_t)backend_ctx->compute_units * (size_t)q4k_nsg_wgpcu
+                                      && (backend_ctx->split_kernel_programs || // the shared program hangs the 642L
+                                          q4k_cok_wgs > (size_t)backend_ctx->compute_units * (size_t)q4k_nsg_wgpcu)
                                       && ggml_cl_cok_have_q4k_nsg_alt(backend_ctx);
 
         // Which small-batch kernel this shape actually gets. Three A/Bs on this file

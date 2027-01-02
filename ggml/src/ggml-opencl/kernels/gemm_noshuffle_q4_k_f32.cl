@@ -207,6 +207,7 @@ kernel void kernel_gemm_noshuffle_q4_k_f32(
 }
 #endif  // !Q4K_COK_MINIMAL
 
+#ifndef GGML_CL_ONLY
 // 1x8 per-WI tile (1 output row x 8 output cols). For the small-batch
 // (medium n_q, e.g. MTP/spec verify) path where the 2x8 kernel is starved:
 // at ne1<=8 the grid is (1, ceil(M/2)) -> only ~M/256 workgroups, leaving
@@ -2225,3 +2226,5 @@ kernel void kernel_gemm_noshuffle_q4_k_f32_cok_r4_wimg_nr_bin_r32(
         if (idx < m*n_no_padding) { vstore4((float4)(o0.s7, o1.s7, o2.s7, o3.s7), 0, dst + idx); idx += m; }
     }
 }
+
+#endif  // !GGML_CL_ONLY
