@@ -6574,6 +6574,7 @@ static void ggml_backend_opencl_exec_graph_nodes(ggml_backend_t backend, ggml_cg
     backend_ctx->graph_serial++;
     // nodes that read a folded CLAMP: they take only the paths that apply it
     std::vector<char> fold_reader(cgraph->n_nodes, 0);
+    const std::vector<char> skip_before = skip_node;
     backend_ctx->clamp_folds.clear();
     if (!backend_ctx->disable_fusion && backend_ctx->fuse_clamp) {
         ggml_opencl_mark_clamp_folds(backend_ctx, cgraph, skip_node, fold_reader);
@@ -6608,6 +6609,12 @@ static void ggml_backend_opencl_exec_graph_nodes(ggml_backend_t backend, ggml_cg
         // nodes run inside a fused form did not pass the q8_act checks below
         if (i != prev_i + 1) {
             backend_ctx->q8_act_live.mem = nullptr;
+            // and a node folded into its reader is not written: a fused form must not take it
+            for (int k = prev_i + 1; k < i; ++k) {
+                if (skip_node[k] && !skip_before[k] && cgraph->nodes[k]->op != GGML_OP_CPY) {
+                    GGML_ABORT("%s: a fused op ran over the folded node %s", __func__, cgraph->nodes[k]->name);
+                }
+            }
         }
         prev_i = i;
 
