@@ -237,14 +237,17 @@ __kernel void mul_mm_f16_f32_kq(
 
     uint2 b_globalOffsetInWords_xy = {((sub_block_id_m%4)*4), (sub_block_id_m>>2)};
     uint b_globalOffsetInWords00, b_globalOffsetInWords16;
+    // the last tile of N can be partial: stay on real columns of B, the result is not stored
+    const uint b_col00 = min(b_globalOffsetInWords_xy.y,      (uint)N - 1 - row);
+    const uint b_col16 = min(b_globalOffsetInWords_xy.y + 16, (uint)N - 1 - row);
 #ifdef KQV
-    b_globalOffsetInWords00 = b_globalOffsetInWords_xy.x + b_globalOffsetInWords_xy.y*K;
-    b_globalOffsetInWords16 = b_globalOffsetInWords00 + (16 * K);
+    b_globalOffsetInWords00 = b_globalOffsetInWords_xy.x + b_col00*K;
+    b_globalOffsetInWords16 = b_globalOffsetInWords_xy.x + b_col16*K;
     uint subMatrixAStartInElements = depth_A * strideAinElements + col * nb01 / 2;
     uint subMatrixBStartInElements = depth_B * strideBinElements + row * K;
 #else
-    b_globalOffsetInWords00 = b_globalOffsetInWords_xy.x + b_globalOffsetInWords_xy.y*line_stride_matrix_B_in_bytes/4;
-    b_globalOffsetInWords16 = b_globalOffsetInWords00 + (16 * line_stride_matrix_B_in_bytes/4);
+    b_globalOffsetInWords00 = b_globalOffsetInWords_xy.x + b_col00*(line_stride_matrix_B_in_bytes/4);
+    b_globalOffsetInWords16 = b_globalOffsetInWords_xy.x + b_col16*(line_stride_matrix_B_in_bytes/4);
     uint subMatrixAStartInElements = col * strideAinElements + depth_A * K;
     uint subMatrixBStartInElements = row * strideBinElements + depth_B * K;
 #endif
