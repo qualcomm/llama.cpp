@@ -6099,6 +6099,7 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
         static const bool mm_kq_dk128_on = (mm_kq_dk128_env == nullptr || mm_kq_dk128_env[0] != '0');
         cl_kernel kq_img_kernel = nullptr;
         if (ne11 == 1 && ne01 >= 64 && (ne01 % 16) == 0 &&
+            backend_ctx->adreno_gen != ADRENO_GPU_GEN::A6X && // wrong results on the 650
             (ne12 % ne02) == 0 && (ne12 / ne02) == 8 && (ne13 / ne03) == 1) {
             if (ne00 == 256 && mm_kq_dk256_on) {
                 kq_img_kernel = backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_x8_gqa_r8_dk256_img;
@@ -6199,6 +6200,7 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
             ne11 == 1 && ne01 >= 64 && (ne01 % 16) == 0 && ne00 == 128 &&
             (ne12 % ne02) == 0 && (ne12 / ne02) == 4 && (ne13 / ne03) == 1;
         if (mm_kq_gqa_img_on &&
+            backend_ctx->adreno_gen != ADRENO_GPU_GEN::A6X && // wrong results on the 650
             backend_ctx->mul_mat.kernel_mul_mat_f16_f32_l4_x8_gqa4_img != nullptr &&
             ne11 == 1 && ne01 >= 64 && (ne01 % 16) == 0 && ne00 == 128 &&
             (ne12 % ne02) == 0 && (ne12 / ne02) == 8 && (ne13 / ne03) == 1) {
