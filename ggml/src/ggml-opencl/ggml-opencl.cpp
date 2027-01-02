@@ -7753,7 +7753,13 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
     // (ggml_opencl_maybe_enable_large_buffer), so its op cannot run here.
     if (backend_ctx && !backend_ctx->adreno_use_large_buffer &&
         (!backend_ctx->adreno_has_large_buffer || g_cl_programs_built != 0)) {
-        if (ggml_nbytes(op) > backend_ctx->max_alloc_size) {
+        // The model loader probes a weight with an unnamed, unallocated 512-row src1. Its result is
+        // never allocated, so only the weight counts there (Adreno 650: 256 MB cap, a 151936-row
+        // lm_head probes at 311 MB).
+        const bool loader_probe = op->op == GGML_OP_MUL_MAT && op->src[1]->op == GGML_OP_NONE &&
+                                  op->src[1]->buffer == nullptr && op->src[1]->data == nullptr &&
+                                  op->src[1]->name[0] == '\0' && op->src[1]->ne[1] == 512;
+        if (!loader_probe && ggml_nbytes(op) > backend_ctx->max_alloc_size) {
             return false;
         }
         for (int i = 0; i < GGML_MAX_SRC; i++) {
@@ -8383,7 +8389,9 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                         backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X ||
                         (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E && ht == GGML_TYPE_Q4_K &&
                          q4k_gemv_tiled_enabled(backend_ctx)) ||
-                        (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E && ht == GGML_TYPE_Q6_K);
+                        (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E && ht == GGML_TYPE_Q6_K) ||
+                        (backend_ctx->adreno_gen == ADRENO_GPU_GEN::A6X && ht == GGML_TYPE_Q6_K &&
+                         strstr(backend_ctx->device_name.c_str(), "619") == nullptr);
                     const bool lmhead_gpu = lmhead_env
                         ? (lmhead_env[0] != '\0' && lmhead_env[0] != '0')
                         : (lmhead_type_validated && lmhead_gen_default);
