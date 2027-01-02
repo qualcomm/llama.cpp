@@ -5753,14 +5753,16 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
     } else {
         ggml_opencl_ensure_fa_variant(backend_ctx, d_head_q, d_head_v, FA_VARIANT_F32);
     }
-    // q4_0 KV had no MQ kernel at this shape. f16 and q8_0 KV keep the MQ_GQA=2 split program until
-    // the two are compared. GGML_OPENCL_FA_GQA2_C8=1 takes the cluster kernel for all three, 0 for none.
+    // q4_0 KV had no MQ kernel at this shape. f16 and q8_0 KV: the cluster kernel is 20% faster than the
+    // MQ_GQA=2 split program on the A8X (Qwen3-1.7B at depth 4096); the other parts keep the split program.
+    // GGML_OPENCL_FA_GQA2_C8=1 takes the cluster kernel for all three, 0 for none.
     cl_kernel fa_gqa2_c8 = nullptr;
     static const int gqa2_c8_env = ggml_cl_env_int("GGML_OPENCL_FA_GQA2_C8", -1);
+    const bool gqa2_c8_all = gqa2_c8_env == 1 || (gqa2_c8_env < 0 && backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X);
     if (n_q == 1 && backend_ctx->gpu_family == ADRENO && !adreno_art_compiler_quirks(backend_ctx) &&
         d_head_q == 128 && d_head_v == 128 && n_head == 2 * n_head_kv && ggml_opencl_fa_shuffle_ok(backend_ctx) &&
         gqa2_c8_env != 0 && ((is_q4_0 && backend_ctx->has_integer_dot_product) ||
-                             (gqa2_c8_env == 1 && (is_q8_0 || is_mixed)))) {
+                             (gqa2_c8_all && (is_q8_0 || is_mixed)))) {
         fa_gqa2_c8 = ggml_opencl_ensure_fa_gqa2_c8(backend_ctx, d_head_q, d_head_v,
                                                    is_q4_0 ? FA_VARIANT_Q4_0 : is_q8_0 ? FA_VARIANT_Q8_0 : FA_VARIANT_F32_F16);
     }
