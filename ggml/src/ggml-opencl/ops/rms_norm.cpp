@@ -18,7 +18,7 @@ void ggml_cl_load_kernels_rms_norm(ggml_backend_opencl_context * backend_ctx) {
 
         CL_CHECK((backend_ctx->rms_norm.kernel_rms_norm               = clCreateKernel(cl_program_for_kernel(backend_ctx, kernel_src, compile_opts, shared_rms_norm, 1), "kernel_rms_norm", &err), err));
         CL_CHECK((backend_ctx->rms_norm.kernel_rms_norm_mul           = clCreateKernel(cl_program_for_kernel(backend_ctx, kernel_src, compile_opts, shared_rms_norm, 2), "kernel_rms_norm_mul", &err), err));
-        CL_CHECK((backend_ctx->rms_norm.kernel_add_rms_norm_mul       = clCreateKernel(cl_program_for_kernel(backend_ctx, kernel_src, compile_opts, shared_rms_norm, 2), "kernel_add_rms_norm_mul", &err), err));
+        CL_CHECK((backend_ctx->rms_norm.kernel_add_rms_norm_mul       = clCreateKernel(cl_program_for_kernel(backend_ctx, kernel_src, compile_opts, shared_rms_norm, 5), "kernel_add_rms_norm_mul", &err), err));
         CL_CHECK((backend_ctx->rms_norm.kernel_rms_norm_mul_add       = clCreateKernel(cl_program_for_kernel(backend_ctx, kernel_src, compile_opts, shared_rms_norm, 3), "kernel_rms_norm_mul_add", &err), err));
         CL_CHECK((backend_ctx->rms_norm.kernel_rms_norm_mul_add_scale = clCreateKernel(cl_program_for_kernel(backend_ctx, kernel_src, compile_opts, shared_rms_norm, 4), "kernel_rms_norm_mul_add_scale", &err), err));
         // sub-group reductions are slow on A6x

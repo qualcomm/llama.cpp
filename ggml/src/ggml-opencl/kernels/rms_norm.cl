@@ -207,6 +207,7 @@ kernel void kernel_rms_norm_mul(
         y[i00] = (rms_clamp4(x[i00], clamp_lo, clamp_hi) * scale) * f[i00%(ne10/4)];
     }
 }
+#endif
 
 //------------------------------------------------------------------------------
 // add (residual) + rms_norm + mul (norm weight), fused:
@@ -215,6 +216,7 @@ kernel void kernel_rms_norm_mul(
 // One workgroup per row; a, b, s and y are contiguous rows of ne00 floats, w is one row.
 // Replaces the add dispatch that precedes every pre-norm in a transformer block.
 //------------------------------------------------------------------------------
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 5
 #ifdef INTEL_GPU
 REQD_SUBGROUP_SIZE_32
 #elif defined (ADRENO_GPU)
