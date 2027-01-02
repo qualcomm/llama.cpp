@@ -130,6 +130,11 @@ typedef cl_int (CL_API_CALL * ggml_clEnqueueRecordingQCOM_fn)(
     size_t, const cl_workgroup_qcom *,
     cl_uint, const cl_event *, cl_event *);
 
+#include "opencl_profiling_info.h"
+#if defined(GGML_OPENCL_USE_ADRENO_KERNELS) && defined(GGML_OPENCL_USE_ADRENO_BIN_KERNELS) && GGML_OPENCL_TARGET_VERSION >= 300
+#include "Conv3D_GMEM.h"
+#endif
+
 //------------------------------------------------------------------------------
 // OpenCL
 //------------------------------------------------------------------------------
@@ -521,71 +526,6 @@ struct ggml_cl_image2d {
     }
 };
 
-// Profiling
-struct ProfilingInfo {
-    std::string op_name;
-    std::string kernel_name;
-
-    cl_kernel kernel;
-    cl_event evt;
-
-    cl_ulong cmd_queued;
-    cl_ulong cmd_submit;
-    cl_ulong cmd_start;
-    cl_ulong cmd_end;
-    cl_ulong overhead_start;
-    cl_ulong overhead_end;
-    // For the times below, see spec for clGetEventProfilingInfo
-    // The time kernel spent in cmd queue - SUBMIT - QUEUED
-    cl_ulong cmd_queued_duration_ns;
-    // The time kernel spent for submission - START - SUBMIT
-    cl_ulong cmd_submit_duration_ns;
-    // Kernel execution time in nanoseconds - END - START
-    cl_ulong cmd_duration_ns;
-    // The time for the kernel to complete - COMPLETE - END
-    cl_ulong cmd_complete_duration_ns;
-    // Total time to finish the kernel - COMPLETE - QUEUED
-    cl_ulong cmd_total_duration_ns;
-    // Global and local work sizes.
-    size_t global_size[3];
-    size_t local_size[3];
-    // Op output size.
-    size_t output_size[4];
-};
-
-static void populateProfilingInfo(
-        ProfilingInfo& info, cl_event evt, cl_kernel kernel, cl_uint work_dim,
-        size_t global_size[3], size_t local_size[3],
-        const ggml_tensor * tensor) {
-    // helper launches (e.g. the MoE scratch copy) pass no tensor
-    info.op_name     = tensor ? tensor->name : "(helper)";
-    info.kernel      = kernel;
-    info.evt         = evt;
-
-    // 0 means not specified, e.g., 2D workgroup, or NULL for driver to choose
-    info.local_size[0] = 0;
-    info.local_size[1] = 0;
-    info.local_size[2] = 0;
-
-    info.global_size[0] = 0;
-    info.global_size[1] = 0;
-    info.global_size[2] = 0;
-
-    if (local_size) {
-        for (cl_uint i = 0; i < work_dim; ++i) {
-            info.local_size[i] = local_size[i];
-        }
-    }
-
-    for (cl_uint i = 0; i < work_dim; ++i) {
-        info.global_size[i] = global_size[i];
-    }
-
-    for (int i = 0; i < 4; ++i) {
-        info.output_size[i] = tensor ? tensor->ne[i] : 0;
-    }
-}
-
 struct ggml_backend_opencl_context;
 
 struct ggml_backend_opencl_context;
@@ -745,6 +685,8 @@ struct ggml_opencl_fa_kernels {
     std::map<std::tuple<int, int, int>, int>       mq_narrow_q8_hs;
     int fa_hs_wg  = 128;  // workgroup size of the head-split program
     int fa_hs_sub = 2;    // FA_HEAD_SUB it was built with
+    std::map<std::pair<int, int>, cl_kernel> f32_q8_0_mq_decode_g2;  // GQA 2, one work-group per Q head
+    std::map<std::pair<int, int>, cl_kernel> f32_f16_mq_decode_g2;
     std::map<std::pair<int, int>, cl_kernel> f32_q8_0;               // prefill (baseline)
     std::map<std::pair<int, int>, cl_kernel> f32_q8_0_split;         // N_SPLIT>1 variant
     std::map<std::pair<int, int>, int>       f32_q8_0_split_wg_size;        // wg_size = bm*n_split
@@ -764,6 +706,7 @@ struct ggml_opencl_fa_kernels {
     // Cluster-parallel q4_0 decode, GQA=4 / NSG_SPLIT=2 / WG=128 program
     // (quant-KV long-context, dense GQA4 DK=128 class). Opt-in FA_C8=1.
     std::map<std::pair<int, int>, cl_kernel> f32_q4_0_q1_vec_mq_split_c8;
+    std::map<std::pair<int, int>, cl_kernel> f32_q4_0_mq_decode_g2;  // GQA 2, one work-group per Q head
     std::map<std::pair<int, int>, cl_kernel> f32_q4_0;
     std::map<std::pair<int, int>, cl_kernel> f32_q4_0_split;
     std::map<std::pair<int, int>, int>       f32_q4_0_split_wg_size;
@@ -950,6 +893,7 @@ struct ggml_backend_opencl_context {
     // row is servable depends on the workgroup the compiled kernel can launch.
     bool kernels_loaded_top_k = false;
     bool kernels_loaded_fa_sparse = false;
+    bool kernels_loaded_pad = false;
     // rest of the kernels are currently always loaded in alloc_buffer.
     bool kernels_loaded = false;
 
@@ -1022,6 +966,10 @@ struct ggml_backend_opencl_context {
     ggml_opencl_im2col_kernels im2col = {};
     ggml_opencl_im2col_3d_kernels im2col_3d = {};
     ggml_opencl_col2im_1d_kernels col2im_1d = {};
+    cl_kernel kernel_pool_1d_f32 = nullptr;
+    cl_kernel kernel_pool_1d_max_f32 = nullptr;
+    cl_kernel kernel_pool_2d_f32 = nullptr;
+    cl_kernel kernel_pool_2d_max_128_f32 = nullptr;
     ggml_opencl_argmax_kernels argmax = {};
     ggml_opencl_top_k_kernels top_k = {};
     ggml_opencl_top_k_mask_kernels top_k_mask = {};
@@ -1133,6 +1081,12 @@ struct ggml_backend_opencl_context {
 
     bool adreno_has_large_buffer;
     bool adreno_use_large_buffer;
+#if GGML_OPENCL_TARGET_VERSION >= 210
+    decltype(&clGetKernelSubGroupInfo) get_kernel_sub_group_info = nullptr;
+#endif
+#if GGML_OPENCL_TARGET_VERSION >= 300
+    decltype(&clCreateBufferWithProperties) create_buffer_with_properties = nullptr;
+#endif
     bool adreno_large_buffer_requested = false;  // env asked for it (may be declined below)
     bool adreno_large_buffer_used = false;  // the >2 GB retry actually fired at least once
     bool adreno_use_bin_kernels;
@@ -1182,10 +1136,6 @@ struct ggml_backend_opencl_context {
     cl_uint                         rec_chunk_cap = 0;      // dispatches per chunk, 0 = no limit
     cl_uint                         rec_chunk_n = 0;        // dispatches in rec_cur
     bool                            rec_chunk_err = false;  // a chunk switch failed during this capture
-
-    // On-disk compiled-program cache (opt-in via GGML_OPENCL_KERNEL_CACHE_DIR).
-    cl_program_cache_state program_cache;
-    bool program_cache_initialised = false;   // init once, not per allocation
 
     // prealloc buffer for transposing activations
     ggml_cl_buffer prealloc_act_trans;
@@ -1476,109 +1426,12 @@ struct ggml_backend_opencl_context {
     int mm_skinny_cr = 16;  // clusters per column group
     int mm_skinny_bn_max = 64;
 
-    std::vector<ProfilingInfo> profiling_info;
-    std::vector<ProfilingInfo> profiling_results;
+    ProfilingInfo profiling_info;
 
-    void flush_profiling_batch() {
-        if (profiling_info.empty()) {
-            return;
-        }
-
-        // Populate profiling info
-        for (ProfilingInfo & info : profiling_info) {
-            cl_ulong cmd_queued;
-            cl_ulong cmd_submit;
-            cl_ulong cmd_start;
-            cl_ulong cmd_end;
-            cl_ulong cmd_complete;
-
-            CL_CHECK(clWaitForEvents(1, &info.evt));
-            CL_CHECK(clGetEventProfilingInfo(
-                info.evt, CL_PROFILING_COMMAND_QUEUED, sizeof(cl_ulong), &cmd_queued, NULL));
-            CL_CHECK(clGetEventProfilingInfo(
-                info.evt, CL_PROFILING_COMMAND_SUBMIT, sizeof(cl_ulong), &cmd_submit, NULL));
-            CL_CHECK(clGetEventProfilingInfo(
-                info.evt, CL_PROFILING_COMMAND_START, sizeof(cl_ulong), &cmd_start, NULL));
-            CL_CHECK(clGetEventProfilingInfo(
-                info.evt, CL_PROFILING_COMMAND_END, sizeof(cl_ulong), &cmd_end, NULL));
-            CL_CHECK(clGetEventProfilingInfo(
-                info.evt, CL_PROFILING_COMMAND_COMPLETE, sizeof(cl_ulong), &cmd_complete, NULL));
-            CL_CHECK(clReleaseEvent(info.evt));
-            info.evt = nullptr;
-
-            char kernel_name[512];
-            CL_CHECK(clGetKernelInfo(info.kernel, CL_KERNEL_FUNCTION_NAME,
-                sizeof(kernel_name), kernel_name, NULL));
-            info.kernel_name = kernel_name;
-
-            info.cmd_queued = cmd_queued;
-            info.cmd_submit = cmd_submit;
-            info.cmd_start  = cmd_start;
-            info.cmd_end    = cmd_end;
-
-            info.cmd_queued_duration_ns     = cmd_submit    - cmd_queued;
-            info.cmd_submit_duration_ns     = cmd_start     - cmd_submit;
-            info.cmd_duration_ns            = cmd_end       - cmd_start;
-            info.cmd_complete_duration_ns   = cmd_complete  - cmd_end;
-            info.cmd_total_duration_ns      = cmd_complete  - cmd_queued;
-        }
-        profiling_results.insert(profiling_results.end(),
-            std::make_move_iterator(profiling_info.begin()),
-            std::make_move_iterator(profiling_info.end()));
-        profiling_info.clear();
-    }
-
-    void write_profiling_info() {
-        if (profiling_results.empty()) {
-            return;
-        }
-
-        // Dump a csv
-        FILE * fperf = fopen("cl_profiling.csv", "w");
-        if (!fperf) {
-            GGML_LOG_ERROR("Failed to open cl_profiling.csv\n");
-            return;
-        }
-
-        // The absolute timestamps are what makes the non-kernel time attributable:
-        // queued->submit is host/driver queueing, submit->start is scheduling, and
-        // the gap between one command's end and the next command's start is device idle.
-        fprintf(fperf, "op name, kernel name, exec duration (ms), global size, local size, output size,"
-                       " queued (ns), submit (ns), start (ns), end (ns), complete duration (ns)\n");
-        for (const ProfilingInfo & info : profiling_results) {
-            fprintf(fperf, "%s,%s,%f,%zux%zux%zu,%zux%zux%zu,%zux%zux%zux%zu,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
-                info.op_name.c_str(), info.kernel_name.c_str(),
-                info.cmd_duration_ns/1.e6f,
-                info.global_size[0], info.global_size[1], info.global_size[2],
-                info.local_size[0], info.local_size[1], info.local_size[2],
-                info.output_size[0], info.output_size[1], info.output_size[2], info.output_size[3],
-                info.cmd_queued, info.cmd_submit, info.cmd_start, info.cmd_end,
-                info.cmd_complete_duration_ns);
-        }
-        fclose(fperf);
-
-        // Dump a simple chrome trace
-        FILE * ftrace = fopen("cl_trace.json", "w");
-        if (!ftrace) {
-            GGML_LOG_ERROR("Failed to open cl_trace.json\n");
-            return;
-        }
-
-        fprintf(ftrace, "[\n");
-        for (const ProfilingInfo & info : profiling_results) {
-            fprintf(ftrace, "{\"name\": \"%s\", \"cat\": \"OpenCL\", \"ph\": \"B\", \"ts\": %" PRIu64 ", \"pid\": \"\", \"tid\": \"Host\"},\n",
-                info.kernel_name.c_str(), info.cmd_queued/1000);
-            fprintf(ftrace, "{\"name\": \"%s\", \"cat\": \"OpenCL\", \"ph\": \"E\", \"ts\": %" PRIu64 ", \"pid\": \"\", \"tid\": \"Host\"},\n",
-                info.kernel_name.c_str(), info.cmd_submit/1000);
-
-            fprintf(ftrace, "{\"name\": \"%s\", \"cat\": \"OpenCL\", \"ph\": \"B\", \"ts\": %" PRIu64 ", \"pid\": \"\", \"tid\": \"Device\"},\n",
-                info.kernel_name.c_str(), info.cmd_start/1000);
-            fprintf(ftrace, "{\"name\": \"%s\", \"cat\": \"OpenCL\", \"ph\": \"E\", \"ts\": %" PRIu64 ", \"pid\": \"\", \"tid\": \"Device\"},\n",
-                info.kernel_name.c_str(), info.cmd_end/1000);
-        }
-        fprintf(ftrace, "]\n");
-        fclose(ftrace);
-    }
+#if defined(GGML_OPENCL_USE_ADRENO_KERNELS) && defined(GGML_OPENCL_USE_ADRENO_BIN_KERNELS) && GGML_OPENCL_TARGET_VERSION >= 300
+    std::map<std::string, cl_program> conv3d_gmem_programs;
+    std::map<size_t, Conv3D_GMEM *> conv3d_gmem_cache;
+#endif
 
     size_t get_kernel_workgroup_size(cl_kernel kernel) const {
         size_t workgroup_size = 0;
@@ -1642,23 +1495,8 @@ struct ggml_backend_opencl_context {
         cl_event evt;
         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, work_dim, NULL, global_work_size, local_work_size, 0, NULL, &evt));
 
-        profiling_info.emplace_back();
-        populateProfilingInfo(profiling_info.back(), evt, kernel, work_dim, global_work_size, local_work_size, tensor);
-        if (profiling_info.size() >= 2048) {
-            flush_profiling_batch();
-            // The csv is otherwise written only when the backend refcount hits zero, so a
-            // process that is killed rather than exited (llama-server) produces nothing.
-            // GGML_OPENCL_PROFILE_DUMP_EVERY=N rewrites it every N flushes, which is what
-            // makes a speculative-decoding server profilable at all.
-            static const char * dump_every_env = getenv("GGML_OPENCL_PROFILE_DUMP_EVERY");
-            static const int dump_every = dump_every_env ? atoi(dump_every_env) : 0;
-            if (dump_every > 0) {
-                static int n_flush = 0;
-                if (++n_flush % dump_every == 0) {
-                    write_profiling_info();
-                }
-            }
-        }
+        profiling_info.populate(evt, kernel, work_dim, global_work_size, local_work_size, tensor);
+        CL_CHECK(clReleaseEvent(evt));
 #else
         GGML_UNUSED(tensor);
         // Dispatch-submission profile (GGML_OPENCL_ENQ_PROF=1). Splits the per-dispatch host
@@ -1885,9 +1723,8 @@ struct ggml_backend_opencl_context {
         ref_count--;
         if (ref_count == 0) {
 #ifdef GGML_OPENCL_PROFILING
-            flush_profiling_batch();
-            write_profiling_info();
-            profiling_results.clear();
+            profiling_info.write();
+            profiling_info.clear();
 #endif
             // Release persistent q8_1 activation scratch (int8 decode GEMV).
             if (q4k_i8_qa) { CL_CHECK(clReleaseMemObject(q4k_i8_qa)); q4k_i8_qa = nullptr; }
@@ -1955,8 +1792,32 @@ struct ggml_backend_opencl_context {
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
             ggml_cl_adreno_xmem_attn_release_scratch(this);
 #endif
+#if defined(GGML_OPENCL_USE_ADRENO_KERNELS) && defined(GGML_OPENCL_USE_ADRENO_BIN_KERNELS) && GGML_OPENCL_TARGET_VERSION >= 300
+            for (auto & entry : conv3d_gmem_cache) {
+                delete entry.second;
+            }
+            conv3d_gmem_cache.clear();
+            for (auto & entry : conv3d_gmem_programs) {
+                if (entry.second) {
+                    CL_CHECK(clReleaseProgram(entry.second));
+                }
+            }
+            conv3d_gmem_programs.clear();
+#endif
         }
     }
+
+    const cl_program_cache_state & get_program_cache() {
+        std::call_once(program_cache_once_, [this] {
+            program_cache_ = cl_program_cache_init(device);
+        });
+        return program_cache_;
+    }
+
+private:
+    // On-disk compiled-program cache (see GGML_OPENCL_KERNEL_CACHE_DIR).
+    cl_program_cache_state program_cache_;
+    std::once_flag program_cache_once_;
 };
 
 struct ggml_tensor_extra_cl {
@@ -2309,6 +2170,9 @@ struct ggml_tensor_extra_cl_q8_0 {
     size_t size_q = 0;
     size_t size_d = 0;
 
+    // the Adreno GEMM layout: q and d transposed at set_tensor
+    bool transposed = false;
+
     ~ggml_tensor_extra_cl_q8_0() {
         reset();
     }
@@ -2335,6 +2199,7 @@ struct ggml_tensor_extra_cl_q8_0 {
         d_img = nullptr;
         size_q = 0;
         size_d = 0;
+        transposed = false;
     }
 };
 
@@ -3464,16 +3329,16 @@ struct ggml_backend_opencl_buffer_context {
 };
 
 std::string read_file(const std::string & path);
-cl_program build_program_from_source_ex(cl_context ctx, cl_device_id dev, const char* program_buffer, const std::string &compile_opts, bool fatal, const char *tag = nullptr, size_t bin_size = 0, cl_command_queue retry_queue = nullptr);
+cl_program build_program_from_source_ex(cl_context ctx, cl_device_id dev, const char* program_buffer, const std::string &compile_opts, bool fatal, const char *tag = nullptr, size_t bin_size = 0, cl_command_queue retry_queue = nullptr, cl_int *build_err = nullptr);
 cl_program build_program_from_source(ggml_backend_opencl_context * backend_ctx, const char* program_buffer, const std::string &compile_opts, size_t bin_size = 0);
 cl_program build_program_from_source_cached_ex(ggml_backend_opencl_context * backend_ctx, const char * program_buffer,
         const std::string & compile_opts, bool fatal, const char * tag, cl_command_queue retry_queue);
 cl_program build_program_from_binary(
         cl_context ctx, cl_device_id dev, const char * program_buffer,
-        const std::string & compile_opts, size_t bin_size = 0);
+        const std::string & compile_opts, size_t bin_size = 0, bool fatal = true);
 bool use_adreno_bin_kernels(ggml_backend_opencl_context * backend_ctx);
 
-std::string ggml_opencl_make_compile_opts(ggml_backend_opencl_context *backend_ctx);
+std::string ggml_opencl_make_compile_opts(ggml_backend_opencl_context *backend_ctx, bool fast_math = true);
 void load_cl_kernels(ggml_backend_opencl_context * backend_ctx);
 void sync_with_other_backends(ggml_backend_opencl_context * backend_ctx);
 void sync_with_other_backends(ggml_backend_t backend);

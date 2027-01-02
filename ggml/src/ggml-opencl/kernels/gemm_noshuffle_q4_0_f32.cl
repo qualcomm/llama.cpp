@@ -23,11 +23,13 @@ kernel void kernel_gemm_noshuffle_q4_0_f32(
         global const half  * src0_d,        // A scales
         __read_only image1d_buffer_t src1,  // B (1d image)
         global float * dst,                 // C
+        ulong offsetd,                      // dst byte offset
         int m,                              // M
         int n,                              // N with padding
         int k,                              // K
         int n_no_padding                    // N without padding
 ) {
+    dst = (global float *)((global char *)dst + offsetd);
 
     int m_4 = m >> 2;
     int n_4 = n >> 2;
@@ -176,11 +178,14 @@ kernel void kernel_gemm_noshuffle_q4_0_f32_cok(
         global const half   * src0_d,       // A scales (one per 32 elements per row)
         __read_only image1d_buffer_t src1,  // B (1d image)
         global float * dst,                 // C
+        ulong offsetd,                      // dst byte offset
         int m,                              // M
         int n,                              // N with padding (8 on this path)
         int k,                              // K
         int n_no_padding                    // N without padding
 ) {
+    dst = (global float *)((global char *)dst + offsetd);
+
     int n_4  = n >> 2;
     int gx   = get_global_id(0);     // output row
     int sg   = get_local_id(1);      // subgroup index (K-split lane)
@@ -269,11 +274,14 @@ kernel void kernel_gemm_noshuffle_q4_0_f32_cok_r4(
         global const half   * src0_d,
         __read_only image1d_buffer_t src1,
         global float * dst,
+        ulong offsetd,                      // dst byte offset
         int m,
         int n,
         int k,
         int n_no_padding
 ) {
+    dst = (global float *)((global char *)dst + offsetd);
+
     int n_4  = n >> 2;
     int gx   = get_global_id(0);     // 4-row group
     int sg   = get_local_id(1);
@@ -388,12 +396,15 @@ kernel void kernel_gemm_noshuffle_q4_0_f32_cok_r4_splitk(
         global const half   * src0_d,
         __read_only image1d_buffer_t src1,
         global float * partial,          // [ksplit][n_no_padding][m]
+        ulong offsetd,                      // dst byte offset
         int m,
         int n,
         int k,
         int n_no_padding,
         int ksplit
 ) {
+    partial = (global float *)((global char *)partial + offsetd);
+
     int n_4  = n >> 2;
     int gx   = get_global_id(0);     // 4-row group
     int sg   = get_local_id(1);

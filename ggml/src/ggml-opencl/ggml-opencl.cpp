@@ -3,6 +3,10 @@
 
 #include <climits>
 
+#if GGML_OPENCL_TARGET_VERSION >= 210 && !defined(_WIN32) && !defined(GGML_OPENCL_STATIC)
+#include "libdl.h"
+#endif
+
 #ifdef GGML_OPENCL_USE_ADRENO_BIN_KERNELS
 // directory of the module this code is in: the ggml-opencl library, or the executable in a static build
 static fs::path ggml_opencl_module_dir() {
@@ -1367,6 +1371,22 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
                       "Allocations over the device cap will fall back to host memory.\n");
         backend_ctx->adreno_use_large_buffer = false;
     }
+
+#if GGML_OPENCL_TARGET_VERSION >= 210
+#if defined(_WIN32) || defined(GGML_OPENCL_STATIC)
+    backend_ctx->get_kernel_sub_group_info = clGetKernelSubGroupInfo;
+#else
+    backend_ctx->get_kernel_sub_group_info = reinterpret_cast<decltype(&clGetKernelSubGroupInfo)>(dl_get_sym(RTLD_DEFAULT, "clGetKernelSubGroupInfo"));
+#endif
+#endif
+
+#if GGML_OPENCL_TARGET_VERSION >= 300
+#if defined(_WIN32) || defined(GGML_OPENCL_STATIC)
+    backend_ctx->create_buffer_with_properties = clCreateBufferWithProperties;
+#else
+    backend_ctx->create_buffer_with_properties = reinterpret_cast<decltype(&clCreateBufferWithProperties)>(dl_get_sym(RTLD_DEFAULT, "clCreateBufferWithProperties"));
+#endif
+#endif
 
     // Every input to the shared compile-option prefix is known by now, so populate it
     // here rather than in load_cl_kernels(): that function only runs on the first
@@ -6999,6 +7019,8 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
 #else // GGML_OPENCL_SOA_Q
                     return true;
 #endif // GGML_OPENCL_SOA_Q
+                case GGML_TYPE_Q8_0:
+                    return true;
                 default:
                     return false;
             }
@@ -7191,6 +7213,20 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                 default:
                     return false;
             }
+        case GGML_OP_PAD_REFLECT_1D: {
+            const ggml_tensor * src0 = op->src[0];
+            const int32_t left = ggml_get_op_params_i32(op, 0);
+            const int32_t right = ggml_get_op_params_i32(op, 1);
+            if (src0->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
+                !ggml_is_contiguous(src0) || !ggml_is_contiguous(op) ||
+                left < 0 || right < 0 || left >= src0->ne[0] || right >= src0->ne[0] ||
+                op->ne[0] < src0->ne[0] || op->ne[0] - src0->ne[0] != (int64_t) left + right ||
+                op->ne[1] != src0->ne[1] || op->ne[2] != src0->ne[2] || op->ne[3] != src0->ne[3]) {
+                return false;
+            }
+            ggml_cl_load_kernels_pad(backend_ctx);
+            return backend_ctx->pad.kernel_pad_reflect_1d != nullptr;
+        }
         case GGML_OP_PAD:
             // TODO: add circular padding support for opencl, see https://github.com/ggml-org/llama.cpp/pull/16985
             if (ggml_get_op_params_i32(op, 8) != 0) {
@@ -7749,6 +7785,23 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             ggml_cl_top_k_plan plan;
             return ggml_cl_top_k_plan_for(backend_ctx, ncols, k, &plan);
         }
+        case GGML_OP_POOL_1D: {
+            const int32_t mode = ggml_get_op_params_i32(op, 0);
+            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op) &&
+                   // CPU POOL_1D steps through flattened rows using nb[1]. A singleton
+                   // dimension can otherwise hide a different row stride from is_contiguous.
+                   (ggml_nrows(op->src[0]) == 1 ||
+                    op->src[0]->nb[1] == ggml_row_size(op->src[0]->type, op->src[0]->ne[0])) &&
+                   ggml_get_op_params_i32(op, 1) > 0 && ggml_get_op_params_i32(op, 2) > 0 &&
+                   (mode == GGML_OP_POOL_AVG || mode == GGML_OP_POOL_MAX);
+        }
+        case GGML_OP_POOL_2D: {
+            const int32_t mode = ggml_get_op_params_i32(op, 0);
+            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op) &&
+                   (mode == GGML_OP_POOL_AVG || mode == GGML_OP_POOL_MAX);
+        }
         case GGML_OP_ARGMAX:
             ggml_cl_load_kernels_argmax(backend_ctx);
             return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_I32 &&
@@ -8217,18 +8270,6 @@ static void ggml_opencl_maybe_enable_large_buffer(ggml_backend_opencl_context * 
 
 static ggml_backend_buffer_t ggml_backend_opencl_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buffer_type, size_t size) {
     ggml_backend_opencl_context *backend_ctx = ggml_cl_init(buffer_type->device);
-
-    // On-disk cl_program binary cache — opt-in via GGML_OPENCL_KERNEL_CACHE_DIR.
-    // Must be initialised before load_cl_kernels() so it can intercept the
-    // build_program_from_source path that load_cl_kernels triggers.
-    //
-    // ONCE, not per allocation: this queries the device and touches the filesystem,
-    // and this function runs on every buffer allocation.
-    if (!backend_ctx->program_cache_initialised) {
-        backend_ctx->program_cache = cl_program_cache_init(backend_ctx->device);
-        backend_ctx->program_cache_initialised = true;
-    }
-
     // Must precede load_cl_kernels(): the large-buffer compile option cannot be retrofitted.
     ggml_opencl_maybe_enable_large_buffer(backend_ctx, size);
 
@@ -8255,13 +8296,9 @@ static ggml_backend_buffer_t ggml_backend_opencl_buffer_type_alloc_buffer(ggml_b
         mem = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, size, NULL, &err);
     }
 #if GGML_OPENCL_TARGET_VERSION >= 300
-    // clCreateBufferWithProperties and cl_mem_properties are OpenCL 3.0. Drivers older than
-    // that do not export the symbol, so a build targeting them fails to link. The large
-    // buffer extension is only ever enabled on drivers that are well past 3.0, so this path
-    // is dead there anyway.
-    if (err != CL_SUCCESS && backend_ctx->adreno_use_large_buffer) {
+    if (err != CL_SUCCESS && backend_ctx->adreno_use_large_buffer && backend_ctx->create_buffer_with_properties) {
         cl_mem_properties props[] = { 0x41A6 /* CL_LARGE_BUFFER_QCOM */, 1, 0 };
-        mem = clCreateBufferWithProperties(backend_ctx->context, props, CL_MEM_READ_WRITE, size, NULL, &err);
+        mem = backend_ctx->create_buffer_with_properties(backend_ctx->context, props, CL_MEM_READ_WRITE, size, NULL, &err);
         // Say so the first time it actually fires. Enabling the extension costs throughput
         // on every kernel -- it puts -qcom-enable-large-buffer on every program, which
         // widens address arithmetic -- while this retry only runs when a single allocation
@@ -8981,6 +9018,14 @@ bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor
             }
             func = ggml_cl_repeat;
             break;
+        case GGML_OP_PAD_REFLECT_1D: {
+            const auto * ctx = static_cast<const ggml_backend_opencl_context *>(backend->context);
+            if (!any_on_device || !ctx->pad.kernel_pad_reflect_1d) {
+                return false;
+            }
+            ggml_cl_pad_reflect_1d(backend, tensor->src[0], tensor);
+            return true;
+        }
         case GGML_OP_PAD:
             if (!any_on_device) {
                 return false;
@@ -9119,6 +9164,18 @@ bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor
                 return false;
             }
             func = ggml_cl_col2im_1d;
+            break;
+        case GGML_OP_POOL_1D:
+            if (!any_on_device) {
+                return false;
+            }
+            func = ggml_cl_pool_1d;
+            break;
+        case GGML_OP_POOL_2D:
+            if (!any_on_device) {
+                return false;
+            }
+            func = ggml_cl_pool_2d;
             break;
         case GGML_OP_ARGMAX:
             if (!any_on_device) {

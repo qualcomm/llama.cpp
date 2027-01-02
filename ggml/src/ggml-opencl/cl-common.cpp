@@ -2,7 +2,7 @@
 #include "ops.h"
 
 std::string read_file(const std::string &path) {
-    std::ifstream ifs(path);
+    std::ifstream ifs(path, std::ios::binary);
     if (!ifs) {
         return "";
     }
@@ -86,7 +86,8 @@ static bool ggml_cl_want_sg_arith_compat() {
     return g_cl_sg_arith_compat;
 }
 
-cl_program build_program_from_source_ex(cl_context ctx, cl_device_id dev, const char* program_buffer, const std::string &compile_opts, bool fatal, const char *tag, size_t bin_size, cl_command_queue retry_queue) {
+cl_program build_program_from_source_ex(cl_context ctx, cl_device_id dev, const char* program_buffer, const std::string &compile_opts, bool fatal, const char *tag, size_t bin_size, cl_command_queue retry_queue, cl_int *build_err) {
+    if (build_err) { *build_err = CL_SUCCESS; }
     g_cl_programs_built++;
     // Substitute the mis-lowered subgroup arithmetic builtins before anything else
     // looks at the source: the program cache below keys on it, so the key has to
@@ -124,6 +125,7 @@ cl_program build_program_from_source_ex(cl_context ctx, cl_device_id dev, const 
             program_size = strlen(program_buffer);
             p = clCreateProgramWithSource(ctx, 1, (const char**)&program_buffer, &program_size, &err);
             if(err < 0) {
+                if (build_err) { *build_err = err; }
                 GGML_LOG_ERROR("OpenCL error creating program");
                 if (fatal) exit(1);
                 return NULL;
@@ -131,6 +133,7 @@ cl_program build_program_from_source_ex(cl_context ctx, cl_device_id dev, const 
         } else {
             p = clCreateProgramWithBinary(ctx, 1, &dev, &bin_size, (const unsigned char**)&program_buffer, NULL, &err);
             if(err < 0) {
+                if (build_err) { *build_err = err; }
                 GGML_LOG_ERROR("OpenCL error creating program from binary");
                 if (fatal) exit(1);
                 return NULL;
@@ -154,6 +157,7 @@ cl_program build_program_from_source_ex(cl_context ctx, cl_device_id dev, const 
             continue;
         }
 
+        if (build_err) { *build_err = err; }
         clGetProgramBuildInfo(p, dev, CL_PROGRAM_BUILD_LOG, 0, NULL, &log_size);
         program_log = (char*) malloc(log_size + 1);
         program_log[log_size] = '\0';
@@ -176,10 +180,12 @@ cl_program build_program_from_source(ggml_backend_opencl_context * backend_ctx, 
     cl_context   ctx = backend_ctx->context;
     cl_device_id dev = backend_ctx->device;
 
+    const cl_program_cache_state & cache = backend_ctx->get_program_cache();
+
     // Try the on-disk binary cache first. Falls through silently on miss or
     // any failure; never blocks the build path. Disabled cache => nullptr.
     cl_program p_cached = cl_program_cache_try_load(
-        backend_ctx->program_cache, ctx, dev, program_buffer, compile_opts);
+        cache, ctx, dev, program_buffer, compile_opts);
     if (p_cached != nullptr) {
         return p_cached;
     }
@@ -188,7 +194,7 @@ cl_program build_program_from_source(ggml_backend_opencl_context * backend_ctx, 
 
     // Best-effort save of the freshly-built binary (no-op if cache disabled).
     if (p != nullptr) {
-        cl_program_cache_try_save(backend_ctx->program_cache, p, dev, program_buffer, compile_opts);
+        cl_program_cache_try_save(cache, p, dev, program_buffer, compile_opts);
     }
     return p;
 }
@@ -305,22 +311,36 @@ cl_program build_program_from_source_ex_cached(
         ggml_backend_opencl_context * backend_ctx, const char * program_buffer,
         const std::string & compile_opts, bool fatal, const char * tag,
         size_t bin_size, cl_command_queue retry_queue) {
+    const cl_program_cache_state & cache = backend_ctx->get_program_cache();
     cl_program p_cached = cl_program_cache_try_load(
-        backend_ctx->program_cache, backend_ctx->context, backend_ctx->device,
-        program_buffer, compile_opts);
+        cache, backend_ctx->context, backend_ctx->device, program_buffer, compile_opts);
     if (p_cached != nullptr) {
         return p_cached;
     }
 
+    // An optional variant this compiler rejects is not built again in every process.
+    // The sentinel cannot collide with a kernel name or with "" (wg-reject).
+    static constexpr const char * k_build_fail = "!build_fail";
+    const bool optional_src = !fatal && bin_size == 0;
+    if (optional_src && cl_program_cache_wg_reject_load(cache, program_buffer, compile_opts, k_build_fail, 0)) {
+        GGML_LOG_WARN("ggml_opencl: skipping %s due to cached build failure (delete the cache at '%s' to retry)\n",
+            (tag && tag[0]) ? tag : "program", cache.dir.c_str());
+        return nullptr;
+    }
+
+    cl_int build_err = CL_SUCCESS;
     cl_program p = build_program_from_source_ex(
         backend_ctx->context, backend_ctx->device, program_buffer, compile_opts,
-        fatal, tag, bin_size, retry_queue);
+        fatal, tag, bin_size, retry_queue, &build_err);
 
     // A variant that fails to compile is expected here (fatal=false); only save
     // what actually built.
     if (p != nullptr) {
-        cl_program_cache_try_save(backend_ctx->program_cache, p, backend_ctx->device,
-                                  program_buffer, compile_opts);
+        cl_program_cache_try_save(cache, p, backend_ctx->device, program_buffer, compile_opts);
+    } else if (optional_src && (build_err == CL_BUILD_PROGRAM_FAILURE ||
+                                build_err == CL_INVALID_BUILD_OPTIONS ||
+                                build_err == CL_COMPILER_NOT_AVAILABLE)) {
+        cl_program_cache_wg_reject_save(cache, program_buffer, compile_opts, k_build_fail, 0);
     }
     return p;
 }
@@ -353,7 +373,7 @@ cl_program cl_program_for_kernel(ggml_backend_opencl_context * backend_ctx,
                                      opts + " -DGGML_CL_ONLY=" + std::to_string(idx));
 }
 
-cl_program build_program_from_binary(cl_context ctx, cl_device_id dev, const char* program_buffer, const std::string &compile_opts, size_t bin_size) {
+cl_program build_program_from_binary(cl_context ctx, cl_device_id dev, const char* program_buffer, const std::string &compile_opts, size_t bin_size, bool fatal) {
     // Deliberately NOT counted in g_cl_programs_built. The QPM/ILA kernels are prebuilt with
     // fixed codegen and cannot accept compile options at all, so -qcom-enable-large-buffer
     // never applies to them: loading one neither constrains the large-buffer decision nor is
@@ -371,12 +391,19 @@ cl_program build_program_from_binary(cl_context ctx, cl_device_id dev, const cha
 
     p = clCreateProgramWithBinary(ctx, 1, &dev, &bin_size, (const unsigned char**)&program_buffer, NULL, &err);
     if(err < 0) {
+        if (!fatal) {
+            return nullptr;
+        }
         GGML_LOG_ERROR("OpenCL error creating program from binary");
         exit(1);
     }
 
     err = clBuildProgram(p, 0, NULL, compile_opts.c_str(), NULL, NULL);
     if(err < 0) {
+        if (!fatal) {
+            CL_CHECK(clReleaseProgram(p));
+            return nullptr;
+        }
         clGetProgramBuildInfo(p, dev, CL_PROGRAM_BUILD_LOG, 0, NULL, &log_size);
         program_log = (char*) malloc(log_size + 1);
         program_log[log_size] = '\0';
@@ -1675,7 +1702,7 @@ static bool ggml_cl_lm_half(const ggml_backend_opencl_context * backend_ctx) {
 }
 
 
-std::string ggml_opencl_make_compile_opts(ggml_backend_opencl_context *backend_ctx) {
+std::string ggml_opencl_make_compile_opts(ggml_backend_opencl_context *backend_ctx, bool fast_math) {
     auto opencl_c_std =
         std::string("CL") + std::to_string(backend_ctx->opencl_c_version.major) + "." + std::to_string(backend_ctx->opencl_c_version.minor);
     std::string compile_opts = std::string("-cl-std=") + opencl_c_std;
@@ -1684,7 +1711,7 @@ std::string ggml_opencl_make_compile_opts(ggml_backend_opencl_context *backend_c
     // particular lets the compiler assume no inf or NaN, so an inf result under it
     // is undefined - worth being able to take out when chasing one.
     static const bool no_fast_math = getenv("GGML_OPENCL_NO_FAST_MATH") != nullptr;
-    if (!no_fast_math) {
+    if (fast_math && !no_fast_math) {
         compile_opts += " -cl-mad-enable -cl-unsafe-math-optimizations"
                         " -cl-finite-math-only -cl-fast-relaxed-math";
     }
@@ -1787,6 +1814,8 @@ void load_cl_kernels(ggml_backend_opencl_context * backend_ctx) {
     ggml_cl_load_kernels_im2col(backend_ctx);
     ggml_cl_load_kernels_im2col_3d(backend_ctx);
     ggml_cl_load_kernels_col2im_1d(backend_ctx);
+    ggml_cl_load_kernels_pool_1d(backend_ctx);
+    ggml_cl_load_kernels_pool_2d(backend_ctx);
     ggml_cl_load_kernels_mul_mat(backend_ctx);
     ggml_cl_load_kernels_mul(backend_ctx);
     ggml_cl_load_kernels_norm(backend_ctx);

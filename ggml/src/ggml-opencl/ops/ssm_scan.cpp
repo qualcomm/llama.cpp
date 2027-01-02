@@ -68,11 +68,13 @@ void ggml_cl_load_kernels_ssm_scan(ggml_backend_opencl_context * backend_ctx) {
             }
             size_t subgroup_size = 0;
 #if CL_TARGET_OPENCL_VERSION >= 210
-            const size_t local_work_size[] = { 64, 1 };
-            const cl_int subgroup_err = clGetKernelSubGroupInfo(*k, backend_ctx->device, CL_KERNEL_MAX_SUB_GROUP_SIZE_FOR_NDRANGE,
-                    sizeof(local_work_size), local_work_size, sizeof(subgroup_size), &subgroup_size, nullptr);
-            if (subgroup_err != CL_SUCCESS) {
-                subgroup_size = 0;
+            if (backend_ctx->get_kernel_sub_group_info) {
+                const size_t local_work_size[] = { 64, 1 };
+                const cl_int subgroup_err = backend_ctx->get_kernel_sub_group_info(*k, backend_ctx->device, CL_KERNEL_MAX_SUB_GROUP_SIZE_FOR_NDRANGE,
+                        sizeof(local_work_size), local_work_size, sizeof(subgroup_size), &subgroup_size, nullptr);
+                if (subgroup_err != CL_SUCCESS) {
+                    subgroup_size = 0;
+                }
             }
 #endif
             if (subgroup_size != 64) {

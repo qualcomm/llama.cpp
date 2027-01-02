@@ -3877,6 +3877,63 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
         CL_CHECK((backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_K_f32_tiled_dp4a_imga =
             clCreateKernel(prog_imga, "kernel_gemm_noshuffle_q6_K_f32_tiled_dp4a", &err), err));
         CL_CHECK(clReleaseProgram(prog_imga));
+
+        // NTILES=4 launches local {64,4,1} = 256 threads. Some compilers reject
+        // that with CL_INVALID_WORK_GROUP_SIZE. NTILES is compile-time, so the
+        // smaller launches are separate programs, built only when 256 is illegal.
+        backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_K_f32_tiled_nt2 = nullptr;
+        backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_K_f32_tiled_nt1 = nullptr;
+        backend_ctx->mul_mat.q6k_tiled_gemm_ntiles = 4;
+        const size_t max4 = backend_ctx->get_kernel_workgroup_size(
+            backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_K_f32_tiled);
+        if (max4 < 256) {
+            const auto build_ntiles = [&](int ntiles) -> cl_kernel {
+                const std::string opts = compile_opts + " -DNTILES=" + std::to_string(ntiles);
+                cl_program variant = build_program_from_source(
+                    backend_ctx, kernel_src.c_str(), opts);
+                if (variant == nullptr) {
+                    return nullptr;
+                }
+                cl_int variant_err = CL_SUCCESS;
+                cl_kernel variant_kernel = clCreateKernel(variant, "kernel_gemm_noshuffle_q6_K_f32_tiled", &variant_err);
+                CL_CHECK(clReleaseProgram(variant));
+                if (variant_err != CL_SUCCESS) {
+                    if (variant_kernel) {
+                        clReleaseKernel(variant_kernel);
+                    }
+                    return nullptr;
+                }
+                return variant_kernel;
+            };
+
+            int chosen = 0;
+            size_t max2 = 0;
+            size_t max1 = 0;
+            backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_K_f32_tiled_nt2 = build_ntiles(2);
+            if (backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_K_f32_tiled_nt2 != nullptr) {
+                max2 = backend_ctx->get_kernel_workgroup_size(backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_K_f32_tiled_nt2);
+                if (max2 >= 128) {
+                    chosen = 2;
+                }
+            }
+            if (chosen == 0) {
+                backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_K_f32_tiled_nt1 = build_ntiles(1);
+                if (backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_K_f32_tiled_nt1 != nullptr) {
+                    max1 = backend_ctx->get_kernel_workgroup_size(backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_K_f32_tiled_nt1);
+                    if (max1 >= 64) {
+                        chosen = 1;
+                    }
+                }
+            }
+            backend_ctx->mul_mat.q6k_tiled_gemm_ntiles = chosen;
+            if (chosen == 0) {
+                GGML_LOG_ERROR("ggml_opencl: q6_K tiled GEMM has no legal work-group (max4=%zu max2=%zu max1=%zu)\n",
+                               max4, max2, max1);
+            } else {
+                GGML_LOG_WARN("ggml_opencl: q6_K tiled GEMM NTILES=4 local {64,4,1} exceeds kernel max work-group; selected NTILES=%d (max4=%zu max2=%zu max1=%zu)\n",
+                              chosen, max4, max2, max1);
+            }
+        }
         GGML_LOG_CONT(".");
     }
 
@@ -3904,6 +3961,9 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
         backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_K_f32_cok_r4 =
             clCreateKernel(prog, "kernel_gemm_noshuffle_q6_K_f32_cok_r4", &err);
         if (err != CL_SUCCESS) { backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_K_f32_cok_r4 = nullptr; }
+        backend_ctx->mul_mat.q6k_noshuffle_gemm_max_wg =
+            backend_ctx->get_kernel_workgroup_size(backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_K_f32);
+        CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
 
@@ -6675,7 +6735,6 @@ void ggml_cl_mul_mat_q4_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         cl_mem b_sub_buf_trans = nullptr;
         cl_mem b_img = nullptr;
         cl_mem b_img_trans = nullptr;
-        cl_mem d_sub_buf = nullptr;
 
         // subbuffer for activations
         region.origin = offset1;
@@ -6710,11 +6769,6 @@ void ggml_cl_mul_mat_q4_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         img_desc.image_width = K * (N + padding) / 4;
         img_desc.buffer = b_sub_buf_trans;
         CL_CHECK((b_img_trans = clCreateImage(context, 0, &img_fmt, &img_desc, NULL, &err), err));
-
-        // subbuffer for output
-        region.origin = extrad->offset; // Specify the starting offset (in bytes)
-        region.size = M * N * sizeof(float); // Specify the size of the sub-buffer
-        CL_CHECK((d_sub_buf = clCreateSubBuffer(extrad->data_device, CL_MEM_WRITE_ONLY, CL_BUFFER_CREATE_TYPE_REGION, &region, &err), err));
 
         // transpose activations
         int height_B = N/4;
@@ -6836,13 +6890,16 @@ void ggml_cl_mul_mat_q4_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &extra0_q4_0->q));
         CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_mem),   &extra0_q4_0->d));
         CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem),   &b_img_trans));
-        CL_CHECK(clSetKernelArg(kernel, 3, sizeof(cl_mem),   use_q40_cok_splitk ? &cok_partial : &d_sub_buf));
-        CL_CHECK(clSetKernelArg(kernel, 4, sizeof(cl_int),   &ne01));
-        CL_CHECK(clSetKernelArg(kernel, 5, sizeof(cl_int),   &padded_N));
-        CL_CHECK(clSetKernelArg(kernel, 6, sizeof(cl_int),   &ne00));
-        CL_CHECK(clSetKernelArg(kernel, 7, sizeof(cl_int),   &ne1));
+        // the parent buffer and an offset, not a sub-buffer: the A6x drops some stores to a dst sub-buffer
+        const cl_ulong gemm_offd = use_q40_cok_splitk ? 0 : offsetd;
+        CL_CHECK(clSetKernelArg(kernel, 3, sizeof(cl_mem),   use_q40_cok_splitk ? &cok_partial : &extrad->data_device));
+        CL_CHECK(clSetKernelArg(kernel, 4, sizeof(cl_ulong), &gemm_offd));
+        CL_CHECK(clSetKernelArg(kernel, 5, sizeof(cl_int),   &ne01));
+        CL_CHECK(clSetKernelArg(kernel, 6, sizeof(cl_int),   &padded_N));
+        CL_CHECK(clSetKernelArg(kernel, 7, sizeof(cl_int),   &ne00));
+        CL_CHECK(clSetKernelArg(kernel, 8, sizeof(cl_int),   &ne1));
         if (use_q40_cok_splitk) {
-            CL_CHECK(clSetKernelArg(kernel, 8, sizeof(cl_int), &cok_ksplit));
+            CL_CHECK(clSetKernelArg(kernel, 9, sizeof(cl_int), &cok_ksplit));
         }
 
         size_t global_work_size[3] = {(size_t)CEIL_DIV(ne1, 8), (size_t)CEIL_DIV(ne01, 4), 1};
@@ -6881,14 +6938,12 @@ void ggml_cl_mul_mat_q4_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         if (use_q40_cok_splitk) {
             // Sum the per-slice partials. The output region is [ne1][ne01] with the same
             // row-contiguous layout the non-split kernel writes, so the GEMV reduce is reused
-            // verbatim with ne01 = ne1 * ne01 and offsetd = 0 -- d_sub_buf is already the
-            // output's sub-region.
-            const cl_int   rows = (cl_int)(ne01 * ne1);
-            const cl_ulong zero = 0;
+            // verbatim with ne01 = ne1 * ne01.
+            const cl_int rows = (cl_int)(ne01 * ne1);
             cl_kernel kr = backend_ctx->mul_mat.kernel_gemv_splitk_reduce_f32;
             CL_CHECK(clSetKernelArg(kr, 0, sizeof(cl_mem),   &cok_partial));
-            CL_CHECK(clSetKernelArg(kr, 1, sizeof(cl_mem),   &d_sub_buf));
-            CL_CHECK(clSetKernelArg(kr, 2, sizeof(cl_ulong), &zero));
+            CL_CHECK(clSetKernelArg(kr, 1, sizeof(cl_mem),   &extrad->data_device));
+            CL_CHECK(clSetKernelArg(kr, 2, sizeof(cl_ulong), &offsetd));
             CL_CHECK(clSetKernelArg(kr, 3, sizeof(cl_int),   &rows));
             CL_CHECK(clSetKernelArg(kr, 4, sizeof(cl_int),   &cok_ksplit));
             size_t lr[3] = {64, 1, 1};
@@ -6900,7 +6955,6 @@ void ggml_cl_mul_mat_q4_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         CL_CHECK(clReleaseMemObject(b_sub_buf_trans));
         CL_CHECK(clReleaseMemObject(b_img));
         CL_CHECK(clReleaseMemObject(b_img_trans));
-        CL_CHECK(clReleaseMemObject(d_sub_buf));
     }
 }
 #endif // GGML_OPENCL_USE_ADRENO_KERNELS
@@ -13369,7 +13423,8 @@ void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
                 const char * e = std::getenv("GGML_OPENCL_Q6K_LMHEAD_GEMM_DP4A");
                 return !e || e[0] == '\0' || e[0] != '0';
             }();
-            if (lmhead_gemm_dp4a && (ne00 % 32 == 0)) {
+            // the dp4a kernel exists only as NTILES=4
+            if (lmhead_gemm_dp4a && (ne00 % 32 == 0) && backend_ctx->mul_mat.q6k_tiled_gemm_ntiles == 4) {
                 const size_t n_blocks = (size_t)ne1 * (ne00 / 32);
                 backend_ctx->prealloc_moe_qa.allocate(context, (size_t)ne1 * ne00 * sizeof(cl_char));
                 backend_ctx->prealloc_moe_da.allocate(context, n_blocks * sizeof(cl_half));
@@ -13444,7 +13499,19 @@ void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             img_desc.buffer = b_sub_buf_t;
             CL_CHECK((b_img_t = clCreateImage(context, CL_MEM_READ_ONLY, &img_fmt, &img_desc, NULL, &err), err));
 
+            const int ntiles = backend_ctx->mul_mat.q6k_tiled_gemm_ntiles;
             cl_kernel kt = backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_K_f32_tiled;
+            if (ntiles == 2) {
+                kt = backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_K_f32_tiled_nt2;
+            } else if (ntiles == 1) {
+                kt = backend_ctx->mul_mat.kernel_gemm_noshuffle_q6_K_f32_tiled_nt1;
+            }
+            if (kt == nullptr || ntiles < 1) {
+                GGML_LOG_ERROR("ggml_opencl: q6_K tiled GEMM has no launch for ne01=%d ne1=%d ntiles=%d\n", ne01, ne1, ntiles);
+                CL_CHECK(clReleaseMemObject(b_img_t));
+                CL_CHECK(clReleaseMemObject(b_sub_buf_t));
+                GGML_ASSERT(0);
+            }
             CL_CHECK(clSetKernelArg(kt, 0, sizeof(cl_mem),   &extra0_q6_K->ql));
             CL_CHECK(clSetKernelArg(kt, 1, sizeof(cl_mem),   &extra0_q6_K->qh));
             CL_CHECK(clSetKernelArg(kt, 2, sizeof(cl_mem),   &extra0_q6_K->s));
@@ -13456,12 +13523,11 @@ void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             CL_CHECK(clSetKernelArg(kt, 8, sizeof(int),      &ne01));
             CL_CHECK(clSetKernelArg(kt, 9, sizeof(int),      &ne1));
 
-            // Must match the kernel: NTILES=4 64-row tiles per work-group (256 rows),
-            // BN=8 output columns per work-group.
+            // Local size is the compiled NTILES. BN is 16 in the kernel.
             const int BN_T  = 16;
-            const int WROWS = 4 * 64; // NTILES * TILE_ROWS
-            size_t local_work_size[3]  = {64, 4, 1};
-            size_t global_work_size[3] = {(size_t)CEIL_DIV(ne01, WROWS) * 64, 4, (size_t)CEIL_DIV(ne1, BN_T)};
+            const int WROWS = ntiles * 64;
+            size_t local_work_size[3]  = {64, (size_t) ntiles, 1};
+            size_t global_work_size[3] = {(size_t)CEIL_DIV(ne01, WROWS) * 64, (size_t) ntiles, (size_t)CEIL_DIV(ne1, BN_T)};
             backend_ctx->enqueue_ndrange_kernel(kt, 3, global_work_size, local_work_size, dst);
 
             CL_CHECK(clReleaseMemObject(b_img_t));
@@ -13705,7 +13771,25 @@ void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         // pays 8x the columns and is why the first 2..8 probe lost.
         static const char * q6k_dp4a_minn_env = getenv("GGML_OPENCL_Q6K_DP4A_MINN");
         const int           q6k_dp4a_minn     = q6k_dp4a_minn_env ? atoi(q6k_dp4a_minn_env) : 9;
-        if (q6k_dense_dp4a_on && !is_output_w_dp4a && ne1 >= q6k_dp4a_minn && (ne00 % 32 == 0) && (ne01 % 64 == 0)) {
+
+        // The noshuffle GEMM is launched at local {2, 128, 1} (256 threads).
+        // Skip it when that exceeds the kernel work-group limit.
+        const size_t q6k_gemm_max_wg = backend_ctx->mul_mat.q6k_noshuffle_gemm_max_wg;
+        const bool dp4a_aligned = (ne00 % 32 == 0) && (ne01 % 64 == 0);
+        const bool dp4a_possible = dp4a_aligned && backend_ctx->has_integer_dot_product;
+        // Below 128 the kernel cannot form its required full subgroup.
+        const bool skip_full_sg_gemm = dp4a_possible && q6k_gemm_max_wg < 256 &&
+            (q6k_dense_dp4a_on || q6k_gemm_max_wg < 128);
+        if (skip_full_sg_gemm && (is_output_w_dp4a || ne1 < q6k_dp4a_minn || !q6k_dense_dp4a_on)) {
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                GGML_LOG_WARN("ggml_opencl: q6_K noshuffle GEMM local {2,128,1} exceeds kernel max work-group %zu; falling back to dp4a\n",
+                              q6k_gemm_max_wg);
+            }
+        }
+        if (dp4a_aligned &&
+            ((q6k_dense_dp4a_on && (!is_output_w_dp4a && ne1 >= q6k_dp4a_minn)) || skip_full_sg_gemm)) {
             const int M = ne01, N = ne1, K = ne00;
             const size_t n_blocks = (size_t)N * (K / 32);
             backend_ctx->prealloc_moe_qa.allocate(context, (size_t)N * K * sizeof(cl_char));
@@ -13924,7 +14008,15 @@ void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
         CL_CHECK(clSetKernelArg(kernel, 3, sizeof(int),    &width_B));
         CL_CHECK(clSetKernelArg(kernel, 4, sizeof(int),    &padded_height_B));
 
-        size_t local_size_t[2] = { 1, 16 };
+        // The transpose kernel uses only global ids. local {1, 16} is illegal
+        // when the padded height is not a multiple of 16.
+        int local_y = 16;
+        if (padded_height_B > 0) {
+            while (local_y > 1 && (padded_height_B % local_y) != 0) {
+                local_y >>= 1;
+            }
+        }
+        size_t local_size_t[2] = { 1, (size_t)local_y };
         size_t global_size_t[2] = { (size_t)width_B, (size_t)padded_height_B };
         backend_ctx->enqueue_ndrange_kernel(kernel, 2, global_size_t, local_size_t, dst);
 
@@ -13998,11 +14090,26 @@ void ggml_cl_mul_mat_q6_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
             local_work_size[1] = (size_t)backend_ctx->q6k_cok_nsg_eff;    // COK_NSG
             local_work_size[2] = 1;
         } else {
-            global_work_size[0] = (size_t)CEIL_DIV(ne1, 8);
-            global_work_size[1] = (size_t)CEIL_DIV(ne01, 4);
+            // Full-subgroup kernel (128 on Adreno). Keep {2, 128} when 256 is legal,
+            // including a partial last work-group. Only shrink when the kernel limit
+            // is below 256.
+            const size_t g0 = (size_t)CEIL_DIV(ne1, 8);
+            const size_t g1 = (size_t)CEIL_DIV(ne01, 4);
+            size_t l0 = 2;
+            size_t l1 = 128;
+            const size_t max_wg = backend_ctx->mul_mat.q6k_noshuffle_gemm_max_wg;
+            if (max_wg < 256 && max_wg >= 128) {
+                l0 = 1;
+                l1 = 128;
+            } else if (max_wg < 128) {
+                GGML_ABORT("ggml_opencl: q6_K noshuffle GEMM kernel max work-group %zu is below the required subgroup size 128",
+                           max_wg);
+            }
+            global_work_size[0] = g0;
+            global_work_size[1] = g1;
             global_work_size[2] = 1;
-            local_work_size[0] = 2;
-            local_work_size[1] = 128;
+            local_work_size[0] = l0;
+            local_work_size[1] = l1;
             local_work_size[2] = 1;
         }
         backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);

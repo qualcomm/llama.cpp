@@ -446,7 +446,7 @@ static bool ggml_opencl_fa_kernel_fits_wg(ggml_backend_opencl_context * backend_
     if (stable_reject) { *stable_reject = false; }
     if (kernel == NULL) { return false; }
     if (src && opts &&
-        cl_program_cache_wg_reject_load(backend_ctx->program_cache, src, *opts, name, required_wg)) {
+        cl_program_cache_wg_reject_load(backend_ctx->get_program_cache(), src, *opts, name, required_wg)) {
         if (stable_reject) { *stable_reject = true; }
         return false;
     }
@@ -455,7 +455,7 @@ static bool ggml_opencl_fa_kernel_fits_wg(ggml_backend_opencl_context * backend_
         GGML_LOG_INFO("ggml_opencl: %s DK=%d DV=%d requires WG %zu > device max %zu; skipping registration (will fall back)\n",
                       name, dk, dv, required_wg, dev_max);
         if (src && opts) {
-            cl_program_cache_wg_reject_save(backend_ctx->program_cache, src, *opts, name, required_wg);
+            cl_program_cache_wg_reject_save(backend_ctx->get_program_cache(), src, *opts, name, required_wg);
         }
         if (stable_reject) { *stable_reject = true; }
         return false;
@@ -473,7 +473,7 @@ static bool ggml_opencl_fa_kernel_fits_wg(ggml_backend_opencl_context * backend_
         GGML_LOG_INFO("ggml_opencl: %s DK=%d DV=%d per-kernel max %zu < required %zu; skipping registration (will fall back)\n",
                       name, dk, dv, kwg, required_wg);
         if (src && opts) {
-            cl_program_cache_wg_reject_save(backend_ctx->program_cache, src, *opts, name, required_wg);
+            cl_program_cache_wg_reject_save(backend_ctx->get_program_cache(), src, *opts, name, required_wg);
         }
         if (stable_reject) { *stable_reject = true; }
         return false;
@@ -485,7 +485,7 @@ static bool ggml_opencl_fa_kernel_fits_wg(ggml_backend_opencl_context * backend_
 // A previous run that registered none of them left a marker; skip the build.
 static cl_program ggml_opencl_fa_build_optional(ggml_backend_opencl_context * backend_ctx,
                                                 const char * src, const std::string & opts, const char * tag) {
-    if (cl_program_cache_wg_reject_load(backend_ctx->program_cache, src, opts, "", 0)) {
+    if (cl_program_cache_wg_reject_load(backend_ctx->get_program_cache(), src, opts, "", 0)) {
         static const bool debug = [] {
             const char * e = std::getenv("GGML_OPENCL_KERNEL_CACHE_DEBUG");
             return e && *e;
@@ -521,7 +521,7 @@ static void ggml_opencl_fa_cache_unused_program(ggml_backend_opencl_context * ba
                                                 const char * src, const std::string & opts,
                                                 bool any_kept, bool any_stable_reject) {
     if (!any_kept && any_stable_reject) {
-        cl_program_cache_wg_reject_save(backend_ctx->program_cache, src, opts, "", 0);
+        cl_program_cache_wg_reject_save(backend_ctx->get_program_cache(), src, opts, "", 0);
     }
 }
 
@@ -997,6 +997,58 @@ static bool ggml_opencl_ensure_fa_mq_narrow_q8(ggml_backend_opencl_context * bac
     return false;
 }
 
+// GQA 2 at head size 128 (Qwen3-1.7B): the cluster kernel as two workgroups per KV head, one query
+// head each (FA_HEAD_SUB=2, MQ_GQA=1, FA_CL_C=16), as upstream's mq decode builds it (#36408).
+// Returns nullptr when the kernel cannot be used; it is tried only once.
+static cl_kernel ggml_opencl_ensure_fa_gqa2_c8(ggml_backend_opencl_context * backend_ctx, int dk, int dv,
+                                               ggml_opencl_fa_variant variant) {
+    auto & kernels = variant == FA_VARIANT_Q8_0 ? backend_ctx->fa.f32_q8_0_mq_decode_g2 :
+                     variant == FA_VARIANT_Q4_0 ? backend_ctx->fa.f32_q4_0_mq_decode_g2 :
+                                                  backend_ctx->fa.f32_f16_mq_decode_g2;
+    const auto it = kernels.find({dk, dv});
+    if (it != kernels.end()) {
+        return it->second;
+    }
+    kernels[{dk, dv}] = nullptr;
+    const ggml_opencl_fa_dim * cfg = nullptr;
+    for (const auto & d : g_opencl_fa_dims) {
+        if (d.dk == dk && d.dv == dv) { cfg = &d; break; }
+    }
+    if (cfg == nullptr) {
+        return nullptr;
+    }
+
+    const char * kernel_name = variant == FA_VARIANT_Q8_0 ? "flash_attn_f32_q8_0_q1_vec_mq_split_c8" :
+                               variant == FA_VARIANT_Q4_0 ? "flash_attn_f32_q4_0_q1_vec_mq_split_c8" :
+                                                            "flash_attn_f32_f16_q1_vec_mq_split_c8";
+    const char * tag = variant == FA_VARIANT_Q8_0 ? "fa q8_0 gqa2 c16 hs2" :
+                       variant == FA_VARIANT_Q4_0 ? "fa q4_0 gqa2 c16 hs2" : "fa f32_f16 gqa2 c16 hs2";
+    const std::string src  = ggml_opencl_fa_kernel_src(variant);
+    std::string opts = ggml_opencl_fa_compile_opts(backend_ctx, cfg, variant);
+    if (variant == FA_VARIANT_F32_F16) {
+        opts += " -D FA_MQ_ONLY -D MQ_NSG=2";
+    } else {
+        opts += backend_ctx->has_qcom_subgroup_shuffle ? " -D cl_qcom_subgroup_shuffle=1"
+                                                       : " -D cl_khr_subgroup_shuffle=1";
+    }
+    opts += " -D MQ_GQA=1 -D FA_HEAD_SUB=2 -D MQ_NSG_SPLIT=2 -D FA_CL_C=16";
+    cl_program prog = ggml_opencl_fa_build_optional(backend_ctx, src.c_str(), opts, tag);
+    if (!prog) {
+        return nullptr;
+    }
+    ggml_opencl_fa_wg_keep keep;
+    cl_int err;
+    cl_kernel kernel = clCreateKernel(prog, kernel_name, &err);
+    if (err == CL_SUCCESS &&
+        (kernel = ggml_opencl_fa_keep_if_fits(keep, backend_ctx, kernel, 128, kernel_name, dk, dv, src.c_str(), opts))) {
+        kernels[{dk, dv}] = kernel;
+        ggml_opencl_log_fa_kernel_spill(backend_ctx, kernel, tag, dk, dv);
+    }
+    ggml_opencl_fa_cache_unused_program(backend_ctx, src.c_str(), opts, keep.kept, keep.stable);
+    clReleaseProgram(prog);
+    return kernels[{dk, dv}];
+}
+
 // DK=512 (Gemma-4 global layers) prefill BM-tile, built in its own minimal
 // FA_PREFILL_ONLY program. The full f32_f16 program OOMs the Adreno compiler at
 // DK=512; isolating the tile keeps it under the host-memory ceiling (see
@@ -1194,7 +1246,7 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
     const bool fa_decode_only = (variant == FA_VARIANT_F32_F16 && dk == 512) || fa_e17_split;
     if (fa_e17_split) {
         opts += " -D FA_DECODE_ONLY";
-    } else if (variant == FA_VARIANT_F32_F16_SPLIT && adreno_art_compiler_quirks(backend_ctx)) {
+    } else if (variant == FA_VARIANT_F32_F16_SPLIT) {
         // The split variant only registers the BM tile (and its K-split twin).
         opts += " -D FA_PREFILL_ONLY";
     } else if (fa_decode_only) {
@@ -5701,6 +5753,17 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
     } else {
         ggml_opencl_ensure_fa_variant(backend_ctx, d_head_q, d_head_v, FA_VARIANT_F32);
     }
+    // q4_0 KV had no MQ kernel at this shape. f16 and q8_0 KV keep the MQ_GQA=2 split program until
+    // the two are compared. GGML_OPENCL_FA_GQA2_C8=1 takes the cluster kernel for all three, 0 for none.
+    cl_kernel fa_gqa2_c8 = nullptr;
+    static const int gqa2_c8_env = ggml_cl_env_int("GGML_OPENCL_FA_GQA2_C8", -1);
+    if (n_q == 1 && backend_ctx->gpu_family == ADRENO && !adreno_art_compiler_quirks(backend_ctx) &&
+        d_head_q == 128 && d_head_v == 128 && n_head == 2 * n_head_kv && ggml_opencl_fa_shuffle_ok(backend_ctx) &&
+        gqa2_c8_env != 0 && ((is_q4_0 && backend_ctx->has_integer_dot_product) ||
+                             (gqa2_c8_env == 1 && (is_q8_0 || is_mixed)))) {
+        fa_gqa2_c8 = ggml_opencl_ensure_fa_gqa2_c8(backend_ctx, d_head_q, d_head_v,
+                                                   is_q4_0 ? FA_VARIANT_Q4_0 : is_q8_0 ? FA_VARIANT_Q8_0 : FA_VARIANT_F32_F16);
+    }
 
     // Narrow (one-kernel) MQ split programs for the shapes where the shared
     // program cannot serve decode: gemma-4's DK=512 global layers (the MQ
@@ -6535,9 +6598,14 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
         if (mq_enabled && mq_kv_ok && nq_in_vec_range && !is_causal &&
             backend_ctx->gpu_family != INTEL &&  // MQ FD-split is 64-wide-subgroup tuned; Intel uses basic q1
             !use_local_tile &&  // local-tile dispatches its own grid, skip MQ FD-split
-            n_kv >= mq_n_kv_floor &&
+            n_kv >= (fa_gqa2_c8 ? 32 : mq_n_kv_floor) &&
             backend_ctx->fa.f32_merge.count(dk_dv) > 0) {
-            if (nq1_only && lmq_on && is_mixed && d_head_q == 128 && d_head_v == 128 &&
+            if (fa_gqa2_c8) {
+                fd_k_split  = fa_gqa2_c8;
+                use_fd_mq   = true;
+                fd_mq_wg    = 128;
+                fd_head_sub = 2;
+            } else if (nq1_only && lmq_on && is_mixed && d_head_q == 128 && d_head_v == 128 &&
                 gqa_ratio_dispatch == 8 &&
                 backend_ctx->fa.f32_f16_q1_local_mq_split_g8.count(dk_dv) > 0) {
                 fd_k_split = backend_ctx->fa.f32_f16_q1_local_mq_split_g8.at(dk_dv);
@@ -7340,7 +7408,8 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
 
         // MQ split kernel uses MQ_NSG_SPLIT subgroups and one WG per (kv_head, batch, split)
         // matches Q1_WG_SIZE * NSG (MQ_GQA=4 -> 256; MQ_GQA=8 -> 192)
-        const size_t fd_wg = use_fd_mq ? fd_mq_wg : 64;
+        // the non-MQ split kernels run one Q1_WG_SIZE (= FA_SG) work-group: 32 on Intel, 64 otherwise
+        const size_t fd_wg = use_fd_mq ? fd_mq_wg : (backend_ctx->gpu_family == INTEL ? 32 : 64);
         const size_t fd_head_dim = use_fd_mq
             ? (size_t)(n_head_kv * fd_head_sub * n_batch)
             : (size_t)(n_head     * n_batch);
