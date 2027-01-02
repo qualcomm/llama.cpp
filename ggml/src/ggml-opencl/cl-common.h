@@ -1114,6 +1114,7 @@ struct ggml_backend_opencl_context {
     bool fuse_rms_rope = true;       // opt-out GGML_OPENCL_FUSE_RMS_ROPE=0
     bool fuse_rope_2d = true;        // opt-out GGML_OPENCL_FUSE_ROPE_2D=0 (two ropes on disjoint dims)
     bool fuse_add_norm = true;       // opt-out GGML_OPENCL_FUSE_ADD_NORM=0 (residual add and its bias add fused into norm*w + b)
+    bool fuse_qkv_rope = true;       // opt-out GGML_OPENCL_FUSE_QKV_ROPE=0 (qkv bias add fused into the rope of Q and K)
     bool fuse_gdn_cache = true;      // opt-out GGML_OPENCL_FUSE_GDN_CACHE=0
     bool fuse_gdn_state = true;      // opt-out GGML_OPENCL_FUSE_GDN_STATE=0 (read the input state from the cache)
     bool fuse_clamp = true;                      // opt-out GGML_OPENCL_FUSE_CLAMP=0 (a CLAMP applied by the op that reads it)

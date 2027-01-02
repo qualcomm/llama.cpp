@@ -1153,6 +1153,9 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     if (const char * env = getenv("GGML_OPENCL_FUSE_GDN_CACHE")) {
         backend_ctx->fuse_gdn_cache = atoi(env) != 0;
     }
+    if (const char * env = getenv("GGML_OPENCL_FUSE_QKV_ROPE")) {
+        backend_ctx->fuse_qkv_rope = atoi(env) != 0;
+    }
     if (const char * env = getenv("GGML_OPENCL_FUSE_GDN_STATE")) {
         backend_ctx->fuse_gdn_state = atoi(env) != 0;
     }
@@ -6616,6 +6619,74 @@ static bool ggml_opencl_clamp_reader_fused(const ggml_backend_opencl_context * b
     return false;
 }
 
+// ADD(x, bias row) -> VIEW -> ROPE -> VIEW -> ROPE: the bias add of a fused qkv projection.
+// Its only readers are the views of its thirds; the first two are read by one vision ROPE each
+// and by nothing else, so only the last third of the add is needed.
+static bool ggml_opencl_can_fuse_qkv_rope(const ggml_backend_opencl_context * backend_ctx, const struct ggml_cgraph * cgraph, int i) {
+    if (backend_ctx->rope.kernel_rope_vision_f32_qkv == nullptr || i + 5 >= cgraph->n_nodes) {
+        return false;
+    }
+    const ggml_tensor * add = cgraph->nodes[i];
+    if (add->op != GGML_OP_ADD || add->type != GGML_TYPE_F32 || !ggml_is_contiguous(add) || add->view_src != nullptr ||
+        add->ne[0] % 3 != 0 || add->ne[2] != 1 || add->ne[3] != 1 || (add->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+        ggml_node_get_use_count(cgraph, i) != 3) {
+        return false;
+    }
+    const ggml_tensor * x    = add->src[0];
+    const ggml_tensor * bias = add->src[1];
+    if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || !ggml_are_same_shape(x, add) ||
+        bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) || bias->ne[0] != add->ne[0] || ggml_nrows(bias) != 1) {
+        return false;
+    }
+    const size_t n = add->ne[0] / 3;
+    // the third reader of the add
+    const ggml_tensor * view_v = nullptr;
+    for (int j = i + 5; j < cgraph->n_nodes && view_v == nullptr; ++j) {
+        if (cgraph->nodes[j]->src[0] == add) {
+            view_v = cgraph->nodes[j];
+        }
+    }
+    const ggml_tensor * views[3] = { cgraph->nodes[i + 1], cgraph->nodes[i + 3], view_v };
+    for (int j = 0; j < 3; ++j) {
+        const ggml_tensor * view = views[j];
+        if (view == nullptr || view->op != GGML_OP_VIEW || view->view_src != add || view->view_offs != j * n * sizeof(float) ||
+            (view->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || (size_t) (view->ne[0] * view->ne[1]) != n ||
+            view->ne[2] != add->ne[1] || view->ne[3] != 1 || view->nb[1] != view->ne[0] * sizeof(float) ||
+            view->nb[2] != add->nb[1]) {
+            return false;
+        }
+    }
+    const ggml_tensor * rope_q = cgraph->nodes[i + 2];
+    const ggml_tensor * rope_k = cgraph->nodes[i + 4];
+    for (int j = 0; j < 2; ++j) {
+        const ggml_tensor * view = cgraph->nodes[i + 1 + 2*j];
+        const ggml_tensor * rope = cgraph->nodes[i + 2 + 2*j];
+        if (rope->op != GGML_OP_ROPE || rope->src[0] != view || rope->src[2] != nullptr || rope->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(rope) || !ggml_are_same_shape(rope, view) || (rope->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+            ggml_node_get_use_count(cgraph, i + 1 + 2*j) != 1 || rope->src[1] != rope_q->src[1] ||
+            memcmp(rope->op_params, rope_q->op_params, sizeof(rope->op_params)) != 0) {
+            return false;
+        }
+        // written at the add: x is still read then
+        if (ggml_cl_tensors_overlap(rope, x) || ggml_cl_tensors_overlap(rope, add) || ggml_cl_tensors_overlap(rope, bias)) {
+            return false;
+        }
+    }
+    const ggml_tensor * pos = rope_q->src[1];
+    const int32_t * params = (const int32_t *) rope_q->op_params;
+    if (params[2] != GGML_ROPE_TYPE_VISION || rope_q->ne[0] % 2 != 0 || params[1] != rope_q->ne[0] / 2 || params[15] != 0 ||
+        pos->type != GGML_TYPE_I32 || pos->ne[0] < 2 * rope_q->ne[2] || ggml_cl_tensors_overlap(rope_q, rope_k)) {
+        return false;
+    }
+    // V is written where the add writes it: over x (a work-item reads its elements first) or apart from it
+    if (add->extra == nullptr || x->extra == nullptr || ggml_cl_tensors_overlap(add, bias) ||
+        (ggml_cl_tensors_overlap(add, x) &&
+         ((const ggml_tensor_extra_cl *) add->extra)->offset + add->view_offs != ((const ggml_tensor_extra_cl *) x->extra)->offset + x->view_offs)) {
+        return false;
+    }
+    return true;
+}
+
 // ADD -> NORM(that add) -> MUL(norm, w) -> ADD(mul, e), with a bias ADD in front when with_bias:
 // the residual add may have other readers (it is still written), the bias add only the residual
 // add. Operands contiguous f32 of one shape, the bias, w and e one row of ne00.
@@ -6803,6 +6874,13 @@ static void ggml_backend_opencl_exec_graph_nodes(ggml_backend_t backend, ggml_cg
         if (!backend_ctx->disable_fusion && ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_NORM, GGML_OP_MUL, GGML_OP_ADD })) {
             ggml_opencl_op_norm_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
             i += 2;
+            continue;
+        }
+        // add (qkv bias) + rope (Q) + rope (K): the bias is added where Q and K are rotated.
+        // Opt out GGML_OPENCL_FUSE_QKV_ROPE=0.
+        if (!backend_ctx->disable_fusion && backend_ctx->fuse_qkv_rope && ggml_opencl_can_fuse_qkv_rope(backend_ctx, cgraph, i)) {
+            ggml_opencl_op_add_rope_fused(backend, node, cgraph->nodes[i+2], cgraph->nodes[i+4]);
+            i += 4;
             continue;
         }
         if (!backend_ctx->disable_fusion && ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_GROUP_NORM, GGML_OP_MUL, GGML_OP_ADD })) {
